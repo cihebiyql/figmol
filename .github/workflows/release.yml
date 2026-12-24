@@ -116,11 +116,14 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
       - name: Publish figmol to npm (runs when NPM_TOKEN secret is configured)
-        if: ${{ secrets.NPM_TOKEN != '' }}
         working-directory: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret not configured; skipping npm publish."
+            exit 0
+          fi
           cp ../README.md ./README.md
           cp ../LICENSE ./LICENSE
           npm publish --provenance --access public
