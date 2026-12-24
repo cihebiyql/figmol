@@ -3,8 +3,7 @@
 > Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), and a 12-tool Model Context Protocol (MCP) server.
 
 - Repository: https://github.com/cihebiyql/figmol
-- PyPI package: https://pypi.org/project/figmol/ (`pip install figmol`)
-- npm package: https://www.npmjs.com/package/figmol (`npx figmol` / `npx -y figmol-mcp`)
+- PyPI package: https://pypi.org/project/figmol/ (`pip install figmol` / `uvx figmol`)
 - License: MIT (zero GPL runtime dependencies)
 - Privacy: 100% local-first on `127.0.0.1` (`--offline` air-gapped mode supported)
 

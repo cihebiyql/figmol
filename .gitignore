@@ -9,7 +9,6 @@ __pycache__/
 
 # Packaging & build artifacts (built cleanly during release/CI, never committed to Git)
 dist/
-dist-npm/
 build/
 *.egg-info/
 src/figmol/static_ui/

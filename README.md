@@ -4,7 +4,6 @@
 [![CI](https://github.com/cihebiyql/figmol/actions/workflows/ci.yml/badge.svg)](https://github.com/cihebiyql/figmol/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/badge/PyPI-figmol-3776AB.svg)](https://pypi.org/project/figmol/)
-[![npm](https://img.shields.io/badge/npm-figmol-CB3837.svg)](https://www.npmjs.com/package/figmol)
 [![MCP 12 Tools](https://img.shields.io/badge/MCP-12%20Tools%20%7C%20Claude%20%7C%20Cursor%20%7C%20WorkBuddy-0EA5E9.svg)](https://modelcontextprotocol.io/)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20Local--First%20127.0.0.1-10B981.svg)](https://github.com/cihebiyql/figmol/blob/main/SECURITY.md)
 
@@ -12,7 +11,7 @@
 
 Built on **Mol\* v5.14 WebGL2** and **MolViewSpec (MVS) v1.8** with a minimalist local desktop/web UI, FigMOL exports **300/600 DPI composite PNGs, transparent 3D PNGs, editable vector SVGs, reproducible YAML recipes, paper Methods paragraphs, and 44 KB zero-CDN standalone offline HTML share files**—while keeping unpublished protein coordinates strictly on `127.0.0.1`.
 
-> **中文简介**：**FigMOL** 是一款开源（MIT）、本地优先的新一代类 PyMOL 蛋白/多肽可视化与论文出图工作台。内置 **8 套 *Nature / J. Med. Chem.* 论文母版**、**6 种蛋白表面直控（电荷/疏水/分子/高斯/半透明/插画 + Slab 切面 + 自由测距 + 自定义选区 + `align` 叠合）**、**3D+2D 联动纯矢量可编辑 SVG 互作图**、**AF3/Boltz-2 批量分诊台（实算 `ipSAE` / `pDockQ2` / `ΔSASA` + IFP 热图）**、**环肽透膜雷达**、**44 KB 零联网单文件离线 HTML 分享**与 **12 工具标准 MCP 服务**，支持 `pip install figmol` 与 `npx figmol` 一键接入。
+> **中文简介**：**FigMOL** 是一款开源（MIT）、本地优先的新一代类 PyMOL 蛋白/多肽可视化与论文出图工作台。内置 **8 套 *Nature / J. Med. Chem.* 论文母版**、**6 种蛋白表面直控（电荷/疏水/分子/高斯/半透明/插画 + Slab 切面 + 自由测距 + 自定义选区 + `align` 叠合）**、**3D+2D 联动纯矢量可编辑 SVG 互作图**、**AF3/Boltz-2 批量分诊台（实算 `ipSAE` / `pDockQ2` / `ΔSASA` + IFP 热图）**、**环肽透膜雷达**、**44 KB 零联网单文件离线 HTML 分享**与 **12 工具标准 MCP 服务**，支持 `pip install figmol` 一键安装即用。
 
 ---
 
@@ -92,13 +91,9 @@ pip install figmol
 - **Browser**: Automatically discovers local Microsoft Edge / Google Chrome / Chromium; on headless Linux servers without a browser, run `playwright install chromium`.
 - **Optional Extras**: `pip install "figmol[desktop]"` (`pywebview` native window) · `pip install "figmol[hydrogens]"` (`hydride` explicit hydrogen placement).
 
-### npm (`npx` / Global CLI & MCP Launcher)
+### Zero-Install Run with `uvx`
 ```bash
-# Run directly with npx (auto-bridges to local figmol or uvx)
-npx figmol open 1M17
-
-# Or install globally for CLI & MCP clients
-npm install -g figmol
+uvx figmol open 1M17
 ```
 
 ### Build from Source
@@ -176,7 +171,7 @@ figmol mcp install claude-code      # ~/.claude.json
 figmol mcp install cursor           # ~/.cursor/mcp.json
 ```
 
-### Manual MCP JSON (Python or `npx`)
+### Manual MCP JSON (Python or `uvx`)
 ```json
 {
   "mcpServers": {
@@ -187,13 +182,13 @@ figmol mcp install cursor           # ~/.cursor/mcp.json
   }
 }
 ```
-Or via npm/npx:
+Or zero-install via `uvx`:
 ```json
 {
   "mcpServers": {
     "figmol": {
-      "command": "npx",
-      "args": ["-y", "figmol-mcp"]
+      "command": "uvx",
+      "args": ["--from", "figmol", "figmol-mcp"]
     }
   }
 }

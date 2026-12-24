@@ -7,6 +7,7 @@ import io
 import os
 import shutil
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -66,6 +67,9 @@ def build_browser_launch_options(executable_path: str | None = None) -> dict[str
         "--ignore-gpu-blocklist",
         "--disable-dev-shm-usage",
     ]
+    # On GPU-less headless Linux servers / CI runners, Chromium >=137 requires SwiftShader opt-in for WebGL2.
+    if sys.platform.startswith("linux") or os.environ.get("FIGMOL_SWIFTSHADER") == "1":
+        args.extend(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
     opts: dict[str, Any] = {
         "headless": True,
         "chromium_sandbox": not disable_sandbox,

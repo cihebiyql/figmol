@@ -3,6 +3,12 @@
 All notable changes to **FigMOL** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-24
+
+### Fixed & Changed
+- Enabled SwiftShader software WebGL2 (`--use-angle=swiftshader`, `--enable-unsafe-swiftshader`) on GPU-less headless Linux servers and CI runners so `figmol render` works reliably out-of-the-box on Ubuntu/HPC/Docker without a physical GPU.
+- Streamlined distribution strictly to Python (`pip install figmol` / `uvx figmol`) and GitHub Releases; removed unused npm launcher wrapper.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

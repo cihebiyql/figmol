@@ -689,9 +689,11 @@ def test_gate5_batch_triage_ifp_and_standalone_html(tmp_path: Path):
     eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
     html_file = export_standalone_interactive_html(eng, tmp_path / "share_1m17.html")
     html_txt = html_file.read_text(encoding="utf-8")
+    from figmol._version import __version__
+
     assert "<!doctype html>" in html_txt.lower()
     assert "100% Offline Standalone HTML" in html_txt
-    assert "FigMOL v0.2.0" in html_txt and "pocket_atoms" in html_txt
+    assert f"FigMOL v{__version__}" in html_txt and "pocket_atoms" in html_txt
     assert "<script src=" not in html_txt.lower() and "https://" not in html_txt
     assert "<svg" in html_txt and "SCENE =" in html_txt
 
