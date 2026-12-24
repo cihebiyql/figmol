@@ -1,0 +1,372 @@
+"""Standard MCP Server (stdio / streamable-http) with 10 high-semantic tools, session isolation, and WorkBuddy installer."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # mcp 1.x fallback
+    from mcp.server.fastmcp import FastMCP as MCPServer
+
+from figmol.adapters.headless_renderer import HeadlessRenderer
+from figmol.engine import StudioEngine, validate_safe_out_dir, validate_safe_stem
+
+
+class _SessionPool:
+    """Thread-safe per-session StudioEngine + HeadlessRenderer registry (prevents concurrent Agent collisions)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._engines: dict[str, StudioEngine] = {}
+        self._renderers: dict[str, HeadlessRenderer] = {}
+
+    def engine(self, session_id: str = "default") -> StudioEngine:
+        with self._lock:
+            if session_id not in self._engines:
+                self._engines[session_id] = StudioEngine()
+            return self._engines[session_id]
+
+    def renderer(self, session_id: str = "default") -> HeadlessRenderer:
+        with self._lock:
+            eng = self.engine(session_id)
+            if session_id not in self._renderers:
+                self._renderers[session_id] = HeadlessRenderer(eng)
+            return self._renderers[session_id]
+
+
+def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
+    """Create the FigMOL MCPServer exposing 10 thread-safe, session-isolated, schema-validated tools."""
+    pool = _SessionPool()
+    if default_engine is not None:
+        pool._engines["default"] = default_engine
+
+    mcp = MCPServer("figmol")
+
+    @mcp.tool()
+    def inspect_structure(path_or_id: str, session_id: str = "default") -> dict[str, Any]:
+        """Inspect a local PDB/mmCIF structure or 4-char PDB ID before drawing (strictly read-only)."""
+        with pool._lock:
+            cpx = pool.engine(session_id).store.load(path_or_id)
+            return cpx.to_inspect_dict()
+
+    @mcp.tool()
+    def list_templates(session_id: str = "default") -> list[dict[str, Any]]:
+        """List all built-in T1–T8 publication figure templates and user-saved custom YAML recipes."""
+        with pool._lock:
+            return [
+                {
+                    "id": r.id,
+                    "name": r.name,
+                    "name_zh": r.name_zh,
+                    "description": r.description,
+                    "journal_ref": r.journal_ref,
+                    "layout_mode": r.layout.mode,
+                    "palette": r.palette,
+                }
+                for r in pool.engine(session_id).templates.list_recipes()
+            ]
+
+    @mcp.tool()
+    def get_state(session_id: str = "default") -> dict[str, Any]:
+        """Inspect the active session's FigureSpec state, loaded structure, undo depth, and equivalent CLI."""
+        with pool._lock:
+            p = pool.engine(session_id).build_view_payload()
+            return {
+                "session_id": session_id,
+                "loaded": p["loaded"],
+                "template_id": p["spec"]["template_id"],
+                "palette": p["spec"]["palette"],
+                "numbering": p["spec"]["numbering"],
+                "dpi": p["spec"]["layout"]["dpi"],
+                "history": p["history"],
+                "equivalent_cli": p.get("equivalent_cli"),
+                "source_name": p.get("inspect", {}).get("source_name"),
+            }
+
+    @mcp.tool()
+    def undo(session_id: str = "default") -> dict[str, Any]:
+        """Undo the most recent edit in the active session (O(1) immutable FigureSpec rollback)."""
+        with pool._lock:
+            p = pool.engine(session_id).undo()
+            return {
+                "session_id": session_id,
+                "template_id": p["spec"]["template_id"],
+                "palette": p["spec"]["palette"],
+                "can_undo": p["history"]["can_undo"],
+                "can_redo": p["history"]["can_redo"],
+            }
+
+    @mcp.tool()
+    def apply_template(
+        path_or_id: str,
+        template_id: str = "T1_overview_inset",
+        receptor_chain: str | None = None,
+        partner_chain: str | None = None,
+        partner_resname: str | None = None,
+        mobile_path_or_id: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Load a structure (and optional comparison structure for T4 superposition) and apply a publication template."""
+        with pool._lock:
+            payload = pool.engine(session_id).open_structure(
+                path_or_id=path_or_id,
+                template_id=template_id,
+                receptor_chain=receptor_chain,
+                partner_chain=partner_chain,
+                partner_resname=partner_resname,
+                mobile_path_or_id=mobile_path_or_id,
+            )
+            return {
+                "session_id": session_id,
+                "loaded": payload["loaded"],
+                "template_id": payload["spec"]["template_id"],
+                "palette": payload["spec"]["palette"],
+                "inspect": payload["inspect"],
+                "interaction_counts": payload["interactions"]["summary_counts"],
+                "equivalent_cli": payload["equivalent_cli"],
+                "methods_snippet": payload["methods_snippet"],
+            }
+
+    @mcp.tool()
+    def write_template(
+        recipe_id: str,
+        name: str,
+        description: str = "",
+        base_template_id: str | None = None,
+        updates: dict[str, Any] | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Create and persist a reusable YAML publication template from the active state or a base template + updates."""
+        with pool._lock:
+            return pool.engine(session_id).write_template(
+                recipe_id=recipe_id,
+                name=name,
+                description=description,
+                base_template_id=base_template_id,
+                updates=updates,
+            )
+
+    @mcp.tool()
+    def analyze_interactions(
+        path_or_id: str,
+        receptor_chain: str | None = None,
+        partner_chain: str | None = None,
+        hbond_cutoff: float = 3.5,
+        numbering: str = "auth",
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Pure read-only contact analysis (never mutates session state). Computes donor-acceptor H-bonds, salt bridges, pi-pi, cation-pi, water bridges, IMHB, cyclic bridges."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            cpx = eng.store.load(path_or_id)
+            # STRICTLY copy InteractionRuleSpec so this read-only tool NEVER mutates session state!
+            local_rules = eng.spec.interactions.model_copy(deep=True)
+            local_rules.hbond_cutoff = max(2.2, min(4.5, float(hbond_cutoff)))
+            report = eng.interactions.analyze(
+                cpx,
+                local_rules,
+                receptor_chain=receptor_chain,
+                partner_chain=partner_chain,
+                numbering=numbering,
+            )
+            data = report.to_dict(numbering=numbering)
+            return {
+                "partner_chain": data["partner_chain"],
+                "partner_resname": data["partner_resname"],
+                "receptor_chain": data["receptor_chain"],
+                "summary_counts": data["summary_counts"],
+                "top_contacts": data["contacts"][:20],
+                "top_receptor_hotspots": data["interface_receptor_residues"][:10],
+                "engine_meta": data["engine_meta"],
+            }
+
+    @mcp.tool()
+    def natural_language_edit(instruction: str, session_id: str = "default") -> dict[str, Any]:
+        """Apply a spoken Chinese or English visual edit with Schema validation and Undo support."""
+        with pool._lock:
+            payload = pool.engine(session_id).apply_nl_command(instruction)
+            return {
+                "session_id": session_id,
+                "explanation": payload.get("nl_explanation", ""),
+                "template_id": payload["spec"]["template_id"],
+                "palette": payload["spec"]["palette"],
+                "dpi": payload["spec"]["layout"]["dpi"],
+                "can_undo": payload["history"]["can_undo"],
+                "equivalent_cli": payload["equivalent_cli"],
+            }
+
+    @mcp.tool()
+    def query_modifications(
+        chain: str,
+        auth_seq_id: int,
+        goal: str = "",
+        export_boltz2_ccd: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Check 3D interface risk for a residue and query the read-only local verified peptide modification database."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            res = eng.query_modifications(chain=chain, auth_seq_id=auth_seq_id, goal=goal)
+            if export_boltz2_ccd:
+                res["boltz2_yaml"] = eng.export_boltz2_modification(
+                    chain=chain, auth_seq_id=auth_seq_id, ccd_code=export_boltz2_ccd
+                )
+            return res
+
+    @mcp.tool()
+    def render_figure(
+        out_dir: str,
+        stem: str = "figure",
+        dpi: int | None = None,
+        include_escape_hatches: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Render publication-grade composite PNG + transparent 3D PNG + editable vector SVG + YAML + provenance + Methods."""
+        safe_dir = validate_safe_out_dir(out_dir)
+        safe_stem = validate_safe_stem(stem)
+        with pool._lock:
+            r = pool.renderer(session_id)
+            return r.render_figure_bundle(
+                out_dir=safe_dir,
+                stem=safe_stem,
+                dpi_override=dpi,
+                include_escape_hatches=include_escape_hatches,
+                generate_preview=True,
+            )
+
+    @mcp.tool()
+    def triage_folder(
+        folder: str,
+        anchor_residues: list[str] | None = None,
+        out_dir: str | None = None,
+        max_files: int = 100,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap."""
+        from figmol.science.batch_triage import export_triage_csv
+        from figmol.science.batch_triage import triage_folder as _triage_folder
+
+        safe_in = validate_safe_out_dir(folder)
+        with pool._lock:
+            eng = pool.engine(session_id)
+            res = _triage_folder(
+                safe_in,
+                store=eng.store,
+                interaction_engine=eng.interactions,
+                anchor_residues=anchor_residues,
+                max_files=max_files,
+            )
+        out_files: dict[str, str] = {}
+        if out_dir:
+            safe_out = validate_safe_out_dir(out_dir)
+            safe_out.mkdir(parents=True, exist_ok=True)
+            csv_p = safe_out / "triage_summary.csv"
+            svg_p = safe_out / "ifp_heatmap.svg"
+            csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
+            svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
+            out_files = {"csv": str(csv_p), "ifp_heatmap_svg": str(svg_p)}
+        return {
+            "folder": res["folder"],
+            "scanned_count": res["scanned_count"],
+            "succeeded_count": res["succeeded_count"],
+            "hotspots": res["hotspots"],
+            "top_candidates": res["candidates"][:20],
+            "exported_files": out_files,
+        }
+
+    @mcp.tool()
+    def export_interactive_html(
+        out_dir: str,
+        stem: str = "figmol_share",
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Export a 100% self-contained single-file offline interactive HTML (3D rotatable + 2D vector SVG + metrics)."""
+        from figmol.compiler.html_exporter import export_standalone_interactive_html
+
+        safe_dir = validate_safe_out_dir(out_dir)
+        safe_stem = validate_safe_stem(stem)
+        with pool._lock:
+            eng = pool.engine(session_id)
+            html_path = export_standalone_interactive_html(eng, safe_dir / f"{safe_stem}.html")
+        return {"html_path": str(html_path), "size_bytes": html_path.stat().st_size}
+
+    return mcp
+
+
+def get_mcp_config_snippet() -> dict[str, Any]:
+    """Return a ready-to-paste stdio MCP server entry for WorkBuddy / Claude / Codex / Cursor."""
+    exe_dir = Path(sys.executable).parent
+    figmol_mcp = exe_dir / ("figmol-mcp.exe" if sys.platform == "win32" else "figmol-mcp")
+    if figmol_mcp.exists():
+        return {"command": str(figmol_mcp), "args": []}
+    return {"command": sys.executable, "args": ["-m", "figmol.mcp_server"]}
+
+
+def _claude_desktop_config_path() -> Path:
+    if sys.platform == "win32":
+        import os
+
+        appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        return appdata / "Claude" / "claude_desktop_config.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def install_mcp_config(client: str = "workbuddy", config_path_override: Path | None = None, dry_run: bool = False) -> dict[str, Any]:
+    """Safely register figmol MCP entry into WorkBuddy, Claude Code, Claude Desktop, or Cursor without clobbering existing servers."""
+    client_key = client.lower().strip()
+    targets = {
+        "workbuddy": Path.home() / ".workbuddy" / "mcp.json",
+        "claude": Path.home() / ".claude.json",
+        "claude-code": Path.home() / ".claude.json",
+        "claude-desktop": _claude_desktop_config_path(),
+        "cursor": Path.home() / ".cursor" / "mcp.json",
+    }
+    target_path = config_path_override or targets.get(client_key)
+    if target_path is None:
+        raise ValueError(f"Unsupported client '{client}'. Supported: {', '.join(targets)}")
+
+    snippet = get_mcp_config_snippet()
+    existing: dict[str, Any] = {}
+    backup_path: Path | None = None
+    if target_path.exists():
+        raw = target_path.read_text(encoding="utf-8")
+        if raw.strip():
+            existing = json.loads(raw)
+        if not dry_run:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = target_path.with_suffix(f".bak_{ts}.json")
+            shutil.copy2(target_path, backup_path)
+
+    if "mcpServers" not in existing or not isinstance(existing["mcpServers"], dict):
+        existing["mcpServers"] = {}
+    existing["mcpServers"]["figmol"] = snippet
+
+    if not dry_run:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return {
+        "client": client_key,
+        "config_path": str(target_path),
+        "backup_path": str(backup_path) if backup_path else None,
+        "entry": {"figmol": snippet},
+        "dry_run": dry_run,
+    }
+
+
+def main() -> None:
+    mcp = build_mcp_server()
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

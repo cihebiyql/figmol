@@ -1,0 +1,58 @@
+id: T6_cyclic_modification
+name: "Cyclic Peptide & Modification Detail"
+name_zh: "T6 · 环肽闭环与化学修饰特写"
+description: "专为环肽与非天然修饰肽打造：高亮关环共价桥（硫醚/二硫/内酰胺，自动修复缺失 _struct_conn）、标出分子内氢键 IMHB 与界面关键互作。"
+journal_ref: "JACS / J. Med. Chem. / Nat. Chem. Biol."
+category: peptide
+palette: nature_clean
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.76
+  outline_enabled: true
+  outline_scale: 0.9
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: cartoon_surface
+  receptor_surface_opacity: 0.20
+  partner_repr: ball_and_stick
+  show_interface_sidechains: true
+  interface_cutoff_angstrom: 4.5
+  show_waters: true
+  show_metals: true
+  show_glycans: false
+  color_by_plddt: false
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge, PiStacking, CationPi, CovalentBridge, IMHB, WaterBridge]
+  show_types_2d: [HBond, SaltBridge, PiStacking, CationPi, Hydrophobic, CovalentBridge, IMHB, WaterBridge]
+  show_imhb: true
+  max_3d_contacts: 20
+  dash_radius: 0.055
+  dash_length: 0.18
+annotations:
+  show_residue_labels: true
+  show_distance_badges: true
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: true
+  show_source_badge: true
+  max_labels: 12
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: cyclic_detail
+  journal_preset: jmc_double
+  width_mm: 175.0
+  height_mm: 96.0
+  dpi: 300
+  panel_gap_px: 26

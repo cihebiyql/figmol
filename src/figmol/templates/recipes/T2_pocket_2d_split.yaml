@@ -1,0 +1,58 @@
+id: T2_pocket_2d_split
+name: "3D Pocket + 2D Vector Interaction"
+name_zh: "T2 · 3D 口袋 + 2D 矢量互作双拼"
+description: "J. Med. Chem. 药化与多肽金标准：左屏 3D 半透明口袋与彩色虚线，右屏同色板可拖拽避让纯矢量 SVG 2D 互作图（小分子/短环肽走化学结构展平，PPI/VHH 走热点连线）。"
+journal_ref: "J. Med. Chem. / Nat. Chem. Biol."
+category: interaction
+palette: jmc_editorial
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.72
+  outline_enabled: true
+  outline_scale: 0.85
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: cartoon_surface
+  receptor_surface_opacity: 0.20
+  partner_repr: ball_and_stick
+  show_interface_sidechains: true
+  interface_cutoff_angstrom: 4.5
+  show_waters: true
+  show_metals: true
+  show_glycans: true
+  color_by_plddt: false
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge, PiStacking, CationPi, Halogen, CovalentBridge, WaterBridge, Metal]
+  show_types_2d: [HBond, SaltBridge, PiStacking, CationPi, Halogen, Hydrophobic, CovalentBridge, IMHB, WaterBridge, Metal]
+  show_imhb: true
+  max_3d_contacts: 16
+  dash_radius: 0.055
+  dash_length: 0.20
+annotations:
+  show_residue_labels: true
+  show_distance_badges: true
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: true
+  show_source_badge: true
+  max_labels: 10
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: split_3d_2d
+  journal_preset: jmc_double
+  width_mm: 175.0
+  height_mm: 96.0
+  dpi: 300
+  panel_gap_px: 26

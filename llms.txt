@@ -1,0 +1,35 @@
+# FigMOL
+
+> Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), and a 12-tool Model Context Protocol (MCP) server.
+
+- Repository: https://github.com/cihebiyql/figmol
+- PyPI package: https://pypi.org/project/figmol/ (`pip install figmol`)
+- npm package: https://www.npmjs.com/package/figmol (`npx figmol` / `npx -y figmol-mcp`)
+- License: MIT (zero GPL runtime dependencies)
+- Privacy: 100% local-first on `127.0.0.1` (`--offline` air-gapped mode supported)
+
+## Core Capabilities
+- **8 Publication Templates (`T1`–`T8`)**: `T1_overview_inset`, `T2_pocket_2d_split`, `T3_surface_physicochem`, `T4_epitope_superposition`, `T5_ai_confidence_pae`, `T6_cyclic_modification`, `T7_goodsell_illustrative`, `T8_pocket_single_col`.
+- **Direct Surface & PyMOL Controls**: 6 receptor representations (`cartoon`, `cartoon_surface`, `surface`, `surface_esp`, `surface_hydrophobicity`, `spacefill`), `molecular` vs `gaussian` surface toggle, live opacity/slab/fog sliders, orthographic/perspective camera, per-chain visibility & color, 3D free 2-point distance measurement, `within R Å` selection manager, and 2-structure Cα `align` superposition.
+- **Interaction & Quantification Engine**: Altloc-deduplicated, antibody `icode`-aware (`(chain, auth_seq, icode)`), embedded mmCIF `_chem_comp_bond` / optional CCD + RDKit `rdDetermineBonds` chemistry, hybridization lone-pair cone geometry (or Baker–Hubbard explicit-H when H present), residue-pair centroid salt bridges, metal coordination, asymmetric halogen σ-hole (`≥140°`), bifurcated water bridges (`72°–155°`), π–π / cation–π / CH–π / S–π / amide–π, single-structure Bondi vdW clash gating, vectorized Shrake–Rupley `ΔSASA`, Dunbrack 2025 `ipSAE`, `LIS`, `pDockQ2`, and cyclic peptide exposed-NH permeability radar.
+- **Outputs**: 300/600 DPI composite PNG + transparent 3D PNG + co-registered editable vector SVG + declarative YAML recipe + MolViewSpec v1.8 JSON + synced paper Methods text + 44 KB zero-CDN standalone offline interactive HTML + PyMOL (`.pml`) / ChimeraX (`.cxc`) escape hatches.
+
+## CLI Commands
+- `figmol open [structure] [--template ID] [--compare 2nd] [--app] [--offline]`
+- `figmol render <structure> [--template ID] [--dpi 300|600] [--ask "..."] [--html] [--escape-hatches] -o <dir>`
+- `figmol triage <folder> [--anchors Tyr56,Met769] [-o <dir>]`
+- `figmol inspect <structure>`
+- `figmol templates`
+- `figmol mcp serve [--transport stdio|streamable-http]`
+- `figmol mcp install <workbuddy|claude-desktop|claude-code|cursor>`
+
+## 12 MCP Tools (`figmol-mcp`)
+`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`.
+
+## Key Documentation
+- [README.md](https://github.com/cihebiyql/figmol/blob/main/README.md)
+- [Architecture & Acceptance](https://github.com/cihebiyql/figmol/blob/main/docs/ARCHITECTURE_AND_ACCEPTANCE.md)
+- [Security Policy](https://github.com/cihebiyql/figmol/blob/main/SECURITY.md)
+- [Benchmark Attribution](https://github.com/cihebiyql/figmol/blob/main/benchmarks/ATTRIBUTION.md)
+- [Third-Party Notices](https://github.com/cihebiyql/figmol/blob/main/THIRD_PARTY_NOTICES.md)
+- [Changelog](https://github.com/cihebiyql/figmol/blob/main/CHANGELOG.md)

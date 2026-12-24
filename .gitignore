@@ -1,0 +1,27 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build artifacts (built cleanly during release/CI, never committed to Git)
+dist/
+dist-npm/
+build/
+*.egg-info/
+src/figmol/static_ui/
+
+# Frontend dependencies & incremental build cache
+web/node_modules/
+web/tsconfig.tsbuildinfo
+web/dist/
+
+# Local test/render outputs & agent scratch
+output/
+acceptance_evidence/
+.omx/
+.DS_Store
+Thumbs.db

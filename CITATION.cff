@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use FigMOL to generate figures or analyze macromolecular interfaces in a publication, please cite this software."
+title: "FigMOL: AI-First Publication-Grade Protein Visualization and MCP Studio"
+type: software
+version: "0.2.0"
+date-released: "2026-12-24"
+license: MIT
+repository-code: "https://github.com/cihebiyql/figmol"
+authors:
+  - name: "FigMOL Contributors"
+keywords:
+  - protein-visualization
+  - structural-biology
+  - molstar
+  - molviewspec
+  - model-context-protocol
+  - peptide-design

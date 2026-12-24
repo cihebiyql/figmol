@@ -1,0 +1,49 @@
+id: T7_goodsell_illustrative
+name: "Goodsell Illustrative Cover"
+name_zh: "T7 · Goodsell 期刊插画风"
+description: "柔和扁平色块 + 细腻手绘墨线描边 + Multi-Scale SSAO，适合综述 Graphical Abstract、科普配图与组会封面。"
+journal_ref: "Molecular Landscapes / Nature Reviews"
+category: editorial
+palette: goodsell_pastel
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.95
+  outline_enabled: true
+  outline_scale: 1.4
+  outline_color: "#1A202C"
+  shadow_enabled: false
+  goodsell_mode: true
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: spacefill
+  receptor_surface_opacity: 0.0
+  partner_repr: spacefill
+  show_interface_sidechains: false
+  interface_cutoff_angstrom: 4.5
+  show_waters: false
+  show_metals: true
+  show_glycans: true
+  color_by_plddt: false
+interactions:
+  enabled: false
+  show_types_3d: []
+  show_types_2d: [HBond, SaltBridge]
+  show_imhb: false
+annotations:
+  show_residue_labels: false
+  show_distance_badges: false
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: false
+  show_source_badge: true
+  max_labels: 6
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: single_3d
+  journal_preset: nature_single
+  width_mm: 110.0
+  height_mm: 95.0
+  dpi: 300
+  panel_gap_px: 20

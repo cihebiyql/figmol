@@ -1,0 +1,58 @@
+id: T1_overview_inset
+name: "Overview + Interface Inset"
+name_zh: "T1 · 总览 + 界面放大双联图"
+description: "Nature/Cell Fig 2 标配：左屏展示淡灰白整体结构与虚线放大框，右屏特写结合口袋、关键侧链、分级彩色互作虚线与防重叠矢量标注。"
+journal_ref: "Nature / Cell / Science Fig 2a–b"
+category: interaction
+palette: nature_clean
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.78
+  outline_enabled: true
+  outline_scale: 0.9
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: cartoon_surface
+  receptor_surface_opacity: 0.22
+  partner_repr: ball_and_stick
+  show_interface_sidechains: true
+  interface_cutoff_angstrom: 4.5
+  show_waters: true
+  show_metals: true
+  show_glycans: true
+  color_by_plddt: false
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge, PiStacking, CationPi, Halogen, CovalentBridge, WaterBridge, Metal]
+  show_types_2d: [HBond, SaltBridge, PiStacking, CationPi, Halogen, Hydrophobic, CovalentBridge, WaterBridge, Metal]
+  show_imhb: false
+  max_3d_contacts: 16
+  dash_radius: 0.055
+  dash_length: 0.20
+annotations:
+  show_residue_labels: true
+  show_distance_badges: true
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: true
+  show_source_badge: true
+  max_labels: 10
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: overview_inset
+  journal_preset: nature_double
+  width_mm: 175.0
+  height_mm: 92.0
+  dpi: 300
+  panel_gap_px: 26

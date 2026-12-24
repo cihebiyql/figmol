@@ -1,0 +1,126 @@
+name: Release (GitHub + PyPI + npm)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build static web UI & verify license notices
+        run: |
+          cd web && npm ci && npm run build && cd ..
+          python packaging/collect_third_party_notices.py --check
+
+      - name: Install package, lint, typecheck & test
+        run: |
+          python -m pip install --upgrade pip build twine
+          pip install -e ".[dev]"
+          ruff check src tests packaging
+          mypy src/figmol packaging
+          pytest tests -v -m "not browser"
+
+      - name: Build Python sdist & wheel + twine strict check
+        run: |
+          python -m build --sdist --wheel
+          twine check --strict dist/*
+
+      - name: Pack npm package tarball
+        working-directory: npm
+        run: |
+          mkdir -p ../dist-npm
+          cp ../README.md ./README.md
+          cp ../LICENSE ./LICENSE
+          npm pack --pack-destination ../dist-npm
+
+      - name: Upload Python release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+      - name: Upload npm release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: dist-npm/*
+
+  github-release:
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: release-files
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: release-files
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*
+
+  publish-pypi:
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/figmol
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+  publish-npm:
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish figmol to npm (runs when NPM_TOKEN secret is configured)
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          cp ../README.md ./README.md
+          cp ../LICENSE ./LICENSE
+          npm publish --provenance --access public

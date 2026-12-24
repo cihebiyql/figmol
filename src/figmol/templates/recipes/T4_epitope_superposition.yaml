@@ -1,0 +1,58 @@
+id: T4_epitope_superposition
+name: "Epitope Superposition & Blocking"
+name_zh: "T4 · 表位叠合与空间阻断对比图"
+description: "按共享受体自动叠加天然配体与候选设计（如 VHH/多肽），天然配体半透明幽灵化，清晰标出空间位阻重叠区与 RMSD。"
+journal_ref: "Nature / Immunity / mAbs"
+category: comparison
+palette: okabe_ito_safe
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.78
+  outline_enabled: true
+  outline_scale: 0.85
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: cartoon_surface
+  receptor_surface_opacity: 0.25
+  partner_repr: cartoon_sticks
+  show_interface_sidechains: true
+  interface_cutoff_angstrom: 4.5
+  show_waters: false
+  show_metals: false
+  show_glycans: true
+  color_by_plddt: false
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge]
+  show_types_2d: [HBond, SaltBridge, Hydrophobic]
+  show_imhb: false
+  max_3d_contacts: 10
+  dash_radius: 0.055
+  dash_length: 0.20
+annotations:
+  show_residue_labels: true
+  show_distance_badges: false
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: true
+  show_source_badge: true
+  max_labels: 8
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: superposition_compare
+  journal_preset: nature_double
+  width_mm: 175.0
+  height_mm: 94.0
+  dpi: 300
+  panel_gap_px: 26

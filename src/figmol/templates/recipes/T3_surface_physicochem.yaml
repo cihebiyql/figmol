@@ -1,0 +1,58 @@
+id: T3_surface_physicochem
+name: "Surface Charge & Hydrophobicity Mapping"
+name_zh: "T3 · 表面形式电荷 / 疏水斑块图"
+description: "受体按 pH 7.4 残基形式电荷（红酸/白中性/蓝碱）或 Kyte-Doolittle 疏水性着分子表面，多肽/配体高对比棒状悬浮其上（注：非 Poisson–Boltzmann 连续静电势）。"
+journal_ref: "Nature Structural & Molecular Biology"
+category: surface
+palette: nature_clean
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.85
+  outline_enabled: false
+  outline_scale: 0.0
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: surface_esp
+  receptor_surface_opacity: 0.92
+  partner_repr: ball_and_stick
+  show_interface_sidechains: false
+  interface_cutoff_angstrom: 4.5
+  show_waters: false
+  show_metals: true
+  show_glycans: true
+  color_by_plddt: false
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge, CovalentBridge]
+  show_types_2d: [HBond, SaltBridge, Hydrophobic]
+  show_imhb: false
+  max_3d_contacts: 12
+  dash_radius: 0.055
+  dash_length: 0.20
+annotations:
+  show_residue_labels: true
+  show_distance_badges: true
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: false
+  show_source_badge: true
+  max_labels: 8
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: single_3d
+  journal_preset: nature_single
+  width_mm: 120.0
+  height_mm: 92.0
+  dpi: 300
+  panel_gap_px: 20

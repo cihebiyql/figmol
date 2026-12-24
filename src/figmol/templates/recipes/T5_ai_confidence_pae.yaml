@@ -1,0 +1,58 @@
+id: T5_ai_confidence_pae
+name: "AI Fold Quality (pLDDT + PAE)"
+name_zh: "T5 · AI 折叠置信度联图 (pLDDT + PAE)"
+description: "AlphaFold 3 / Boltz-2 / Protenix 专版：左屏按标准四色 pLDDT 着色（绝不画反），右屏并列矢量 PAE 矩阵与 ipTM / pTM / ipSAE 角标。"
+journal_ref: "Nature / Science AI Design Supplementary"
+category: ai_design
+palette: nature_clean
+postprocessing:
+  ssao_enabled: true
+  ssao_intensity: 0.75
+  outline_enabled: true
+  outline_scale: 0.8
+  outline_color: "#1E293B"
+  shadow_enabled: true
+  goodsell_mode: false
+  background: "#FFFFFF"
+  transparent_3d: true
+layers:
+  receptor_repr: cartoon
+  receptor_surface_opacity: 0.0
+  partner_repr: cartoon_sticks
+  show_interface_sidechains: true
+  interface_cutoff_angstrom: 4.5
+  show_waters: false
+  show_metals: false
+  show_glycans: false
+  color_by_plddt: true
+interactions:
+  enabled: true
+  hbond_cutoff: 3.5
+  salt_bridge_cutoff: 4.0
+  pi_stacking_cutoff: 5.5
+  cation_pi_cutoff: 5.5
+  halogen_cutoff: 3.7
+  hydrophobic_cutoff: 4.0
+  show_types_3d: [HBond, SaltBridge, CovalentBridge]
+  show_types_2d: [HBond, SaltBridge, CovalentBridge]
+  show_imhb: false
+  max_3d_contacts: 12
+  dash_radius: 0.055
+  dash_length: 0.20
+annotations:
+  show_residue_labels: true
+  show_distance_badges: true
+  show_scale_bar: true
+  show_legend: true
+  show_panel_letters: true
+  show_source_badge: true
+  max_labels: 8
+  font_family: "Arial, Helvetica, sans-serif"
+  font_size_pt: 8.0
+layout:
+  mode: split_3d_pae
+  journal_preset: nature_double
+  width_mm: 175.0
+  height_mm: 92.0
+  dpi: 300
+  panel_gap_px: 26

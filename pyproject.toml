@@ -1,0 +1,149 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "figmol"
+version = "0.2.0"
+description = "Open-source local-first PyMOL alternative for publication-grade protein & peptide visualization, 3D+2D vector interaction diagrams, AF3/Boltz-2 batch triage (ipSAE/ΔSASA), and 12-tool MCP server"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [{ name = "Qiule Yu", email = "cihebiyql@users.noreply.github.com" }]
+keywords = [
+    "pymol-alternative",
+    "protein-visualization",
+    "structural-biology",
+    "molstar",
+    "molviewspec",
+    "mcp-server",
+    "protein-ligand-interactions",
+    "2d-interaction-diagram",
+    "alphafold3",
+    "boltz2",
+    "cyclic-peptides",
+    "ipsae",
+    "sasa",
+    "drug-discovery",
+    "rdkit",
+    "bioinformatics",
+    "publication-figures",
+    "local-first",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Typing :: Typed",
+]
+dependencies = [
+    "gemmi>=0.7.0",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "rdkit>=2024.9.1",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "mcp>=1.26.0",
+    "pillow>=10.3.0",
+    "playwright>=1.45.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.9.0",
+    "mypy>=1.13.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
+]
+desktop = ["pywebview>=5.1"]
+hydrogens = ["hydride>=1.2.0"]
+
+[project.urls]
+Homepage = "https://github.com/cihebiyql/figmol"
+Repository = "https://github.com/cihebiyql/figmol"
+Issues = "https://github.com/cihebiyql/figmol/issues"
+Documentation = "https://github.com/cihebiyql/figmol#readme"
+Changelog = "https://github.com/cihebiyql/figmol/blob/main/CHANGELOG.md"
+
+[project.scripts]
+figmol = "figmol.cli:app"
+figmol-mcp = "figmol.mcp_server.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/figmol"]
+artifacts = [
+    "src/figmol/static_ui/**",
+    "src/figmol/samples/**",
+    "src/figmol/py.typed",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/figmol/**",
+    "tests/**",
+    "benchmarks/**",
+    "web/src/**",
+    "web/index.html",
+    "web/package.json",
+    "web/package-lock.json",
+    "web/tsconfig.json",
+    "web/vite.config.ts",
+    "packaging/**",
+    "docs/**",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md",
+    "llms.txt",
+    "CHANGELOG.md",
+    "CITATION.cff",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "pyproject.toml",
+]
+exclude = [
+    "web/node_modules",
+    "web/tsconfig.tsbuildinfo",
+]
+artifacts = [
+    "src/figmol/static_ui/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "browser: requires headless Chromium/Edge browser for WebGL rendering",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests", "packaging"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008", "SIM105", "SIM108"]
+
+[tool.mypy]
+python_version = "3.11"
+no_site_packages = true
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false

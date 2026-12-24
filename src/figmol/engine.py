@@ -1,0 +1,682 @@
+"""Core StudioEngine: deep module coordinating T0/T1 science, FigureSpec history, MVS/SVG compilation, and exports."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from figmol._version import MOLSTAR_VERSION, __version__
+from figmol.adapters.mod_catalog import ModificationCatalogAdapter
+from figmol.compiler.mvs_compiler import (
+    compile_chimerax_escape_hatch,
+    compile_mvs,
+    compile_pymol_escape_hatch,
+    generate_methods_snippet,
+)
+from figmol.compiler.nl_parser import parse_natural_language_command
+from figmol.compiler.svg_composer import compose_full_annotation_svg
+from figmol.science.autoframer import compute_optimal_cameras
+from figmol.science.interactions import InteractionEngine, InteractionReport
+from figmol.science.structure import CanonicalComplex, StructureStore
+from figmol.spec.models import (
+    JOURNAL_PALETTES,
+    CameraPose,
+    FigureSpec,
+    LabelOverride,
+    SpecHistory,
+    SpecPatch,
+    StructureBinding,
+)
+from figmol.templates.catalog import TemplateCatalog
+
+FORBIDDEN_SYSTEM_PREFIXES = (
+    Path("C:/Windows"),
+    Path("C:/Program Files"),
+    Path("C:/Program Files (x86)"),
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/var/log"),
+    Path("/var/lib"),
+    Path("/var/run"),
+    Path("/var/spool"),
+    Path("/System"),
+    Path("/Library"),
+    Path.home() / ".ssh",
+    Path.home() / ".aws",
+    Path.home() / ".azure",
+    Path.home() / ".gnupg",
+    Path.home() / ".kube",
+    Path.home() / ".docker",
+    Path.home() / ".config" / "gh",
+    Path.home() / ".config" / "gcloud",
+    Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
+    Path("C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup"),
+)
+
+SAFE_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_safe_out_dir(out_dir: str | Path) -> Path:
+    """Reject OS system, credential, startup, extended-device (\\\\?\\), and UNC network paths."""
+    raw = str(out_dir).strip()
+    if raw.startswith(("\\\\?\\", "\\\\.\\", "\\\\", "//")):
+        raise ValueError(f"Refused extended device or UNC network output path: {out_dir}")
+    resolved = Path(raw).expanduser().resolve()
+    resolved_str = str(resolved)
+    if resolved_str.startswith(("\\\\?\\", "\\\\.\\", "\\\\")):
+        raise ValueError(f"Refused extended device or UNC resolved path: {resolved}")
+    for bad in FORBIDDEN_SYSTEM_PREFIXES:
+        try:
+            bad_res = bad.expanduser().resolve()
+            if resolved == bad_res or bad_res in resolved.parents:
+                raise ValueError(f"Refused to write figures into protected system/credential directory: {resolved}")
+        except OSError:
+            continue
+    return resolved
+
+
+def validate_safe_stem(stem: str) -> str:
+    """Ensure export filename stem cannot traverse directories or inject path separators."""
+    clean = stem.strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or not SAFE_STEM_RE.match(clean):
+        raise ValueError(
+            f"Invalid output stem '{stem}'. Only [A-Za-z0-9._-] starting with an alphanumeric character and no '..' is allowed."
+        )
+    return clean
+
+
+def safe_child_path(out_dir: Path, filename: str) -> Path:
+    """Verify resolved file path stays strictly inside out_dir (defense-in-depth against traversal)."""
+    base = out_dir.resolve()
+    candidate = (base / filename).resolve()
+    if candidate.parent != base:
+        raise ValueError(f"Refused path traversal outside output directory: {filename}")
+    return candidate
+
+
+def compute_panel_layout(spec: FigureSpec, dpi_override: int | None = None) -> tuple[int, int, dict[str, tuple[float, float, float, float]]]:
+    """Compute exact (total_w, total_h, panel_boxes) for single or dual-panel publication layouts."""
+    total_w, total_h = spec.pixel_dimensions(dpi_override=dpi_override)
+    scale = total_w / 1400.0
+    gap = max(14, int(round(spec.layout.panel_gap_px * scale)))
+    pad = max(12, int(round(16 * scale)))
+    top_pad = max(32, int(round(44 * scale)))  # Clean header gutter so provenance badge never touches panel border!
+    bot_pad = max(28, int(round(36 * scale)))
+    inner_w = total_w - 2 * pad
+    inner_h = total_h - top_pad - bot_pad
+    mode = spec.layout.mode
+
+    if mode == "overview_inset":
+        left_w = int(round((inner_w - gap) * 0.42))
+        right_w = inner_w - gap - left_w
+        return total_w, total_h, {
+            "overview": (float(pad), float(top_pad), float(left_w), float(inner_h)),
+            "primary": (float(pad + left_w + gap), float(top_pad), float(right_w), float(inner_h)),
+        }
+    if mode in ("split_3d_2d", "split_3d_pae", "superposition_compare", "cyclic_detail"):
+        left_w = int(round((inner_w - gap) * 0.52))
+        right_w = inner_w - gap - left_w
+        return total_w, total_h, {
+            "primary": (float(pad), float(top_pad), float(left_w), float(inner_h)),
+            "secondary": (float(pad + left_w + gap), float(top_pad), float(right_w), float(inner_h)),
+        }
+    return total_w, total_h, {
+        "primary": (float(pad), float(top_pad), float(inner_w), float(inner_h)),
+    }
+
+
+def collect_projection_anchors(cpx: CanonicalComplex, report: InteractionReport) -> dict[str, list[float]]:
+    """Collect 3D world coordinates for residue anchors, bond midpoints, pocket box, and scale ruler."""
+    anchors: dict[str, list[float]] = {}
+    res_lookup = {(r.chain_auth, r.auth_seq_id): r for r in cpx.residues}
+    for c in report.contacts:
+        for ch, aseq, coord in (
+            (c.receptor_chain, c.receptor_auth_seq, c.receptor_coord),
+            (c.partner_chain, c.partner_auth_seq, c.partner_coord),
+        ):
+            key = f"res:{ch}:{aseq}"
+            if key not in anchors:
+                r = res_lookup.get((ch, aseq))
+                anchors[key] = r.centroid if r else coord
+        mid = [
+            round(0.5 * (c.partner_coord[i] + c.receptor_coord[i]), 3)
+            for i in range(3)
+        ]
+        anchors[f"bond:{c.id}"] = mid
+
+    # Partner centroid & pocket bounding corners (for T1 overview inset zoom box!)
+    p_coords = [c.partner_coord for c in report.contacts[:16]]
+    if report.interface_partner_residues:
+        p_coords.extend(r["coord"] for r in report.interface_partner_residues[:16])
+    if p_coords:
+        arr = np.array(p_coords, dtype=float)
+        ctr = arr.mean(axis=0)
+        anchors["partner_centroid"] = [round(float(x), 3) for x in ctr]
+        mn = arr.min(axis=0) - 2.2
+        mx = arr.max(axis=0) + 2.2
+        # 8 bounding box corners so Mol* camera projection gives exact inset rectangle on overview panel
+        for idx, (x, y, z) in enumerate(
+            [(mn[0], mn[1], mn[2]), (mx[0], mn[1], mn[2]), (mn[0], mx[1], mn[2]), (mx[0], mx[1], mn[2]),
+             (mn[0], mn[1], mx[2]), (mx[0], mn[1], mx[2]), (mn[0], mx[1], mx[2]), (mx[0], mx[1], mx[2])]
+        ):
+            anchors[f"pocket_corner_{idx}"] = [round(float(x), 3), round(float(y), 3), round(float(z), 3)]
+        # 5 Å world ruler endpoints anchored at pocket centroid
+        anchors["scale_a"] = [round(float(ctr[0]), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
+        anchors["scale_b"] = [round(float(ctr[0] + 5.0), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
+    return anchors
+
+
+class StudioEngine:
+    """Single-source-of-truth engine shared identically by Web UI, Python SDK, CLI, and MCP."""
+
+    def __init__(
+        self,
+        cache_dir: Path | str | None = None,
+        user_templates_dir: Path | str | None = None,
+        mod_db_dir: Path | str | None = None,
+    ) -> None:
+        self.store = StructureStore(cache_dir=Path(cache_dir) if cache_dir is not None else None)
+        self.interactions = InteractionEngine()
+        self.templates = TemplateCatalog(user_dir=Path(user_templates_dir) if user_templates_dir is not None else None)
+        self.mod_catalog = ModificationCatalogAdapter(db_dir=Path(mod_db_dir) if mod_db_dir is not None else None)
+        self.history = SpecHistory(FigureSpec())
+        self._active_complex: CanonicalComplex | None = None
+        self._active_superposition: dict[str, Any] | None = None
+
+    @property
+    def spec(self) -> FigureSpec:
+        return self.history.current
+
+    @property
+    def active_complex(self) -> CanonicalComplex | None:
+        return self._active_complex
+
+    def open_structure(
+        self,
+        path_or_id: str,
+        template_id: str | None = None,
+        receptor_chain: str | None = None,
+        partner_chain: str | None = None,
+        partner_resname: str | None = None,
+        mobile_path_or_id: str | None = None,
+    ) -> dict[str, Any]:
+        cpx = self.store.load(path_or_id)
+        self._active_complex = cpx
+        self._active_superposition = None
+
+        # Choose sensible default template if none specified
+        chosen_tpl = template_id
+        if not chosen_tpl:
+            if mobile_path_or_id:
+                chosen_tpl = "T4_epitope_superposition"
+            elif cpx.source_kind == "predicted" and cpx.pae_matrix is not None:
+                chosen_tpl = "T5_ai_confidence_pae"
+            elif cpx.partner_kind == "cyclic_peptide":
+                chosen_tpl = "T6_cyclic_modification"
+            elif cpx.partner_kind == "ligand":
+                chosen_tpl = "T2_pocket_2d_split"
+            else:
+                chosen_tpl = "T1_overview_inset"
+
+        recipe = self.templates.get(chosen_tpl)
+        bindings = [StructureBinding(id="primary", path=str(cpx.source_path), role="primary", label=cpx.source_path.stem)]
+        if mobile_path_or_id:
+            sup = self.store.superpose_onto_primary(cpx, mobile_path_or_id)
+            self._active_superposition = sup
+            bindings.append(
+                StructureBinding(
+                    id="mobile",
+                    path=str(self.store.resolve_source(mobile_path_or_id)),
+                    role="comparison",
+                    label=Path(mobile_path_or_id).stem,
+                    align_chain=sup["mobile_chain"],
+                )
+            )
+            # In superposition mode, the shared aligned chain IS the receptor and the natural partner is ghosted!
+            if receptor_chain is None and sup.get("reference_chain"):
+                receptor_chain = sup["reference_chain"]
+            if partner_chain is None and sup.get("reference_partner_chain"):
+                partner_chain = sup["reference_partner_chain"]
+
+        base = FigureSpec(
+            structures=bindings,
+            receptor_chain=receptor_chain or cpx.default_receptor_chain,
+            partner_chain=partner_chain or cpx.default_partner_chain,
+            partner_resname=partner_resname if partner_resname is not None else cpx.default_partner_resname,
+            numbering="auth",
+        )
+        new_spec = recipe.apply_to(base, preserve_camera=False)
+        # Auto-frame optimal cameras
+        report = self._compute_interactions(new_spec, cpx)
+        inset_cam, overview_cam = compute_optimal_cameras(
+            cpx,
+            report,
+            receptor_chain=new_spec.receptor_chain,
+            partner_chain=new_spec.partner_chain,
+            partner_resname=new_spec.partner_resname,
+            tight_single_col=(new_spec.layout.mode == "single_3d" and new_spec.layout.width_mm <= 105.0),
+        )
+        new_spec.camera = inset_cam
+        new_spec.overview_camera = overview_cam
+        self.history.push(new_spec, f"Open {cpx.source_path.stem} ({recipe.id})")
+        return self.build_view_payload()
+
+    def apply_template(self, template_id: str, preserve_camera: bool = False) -> dict[str, Any]:
+        recipe = self.templates.get(template_id)
+        updated = recipe.apply_to(self.spec, preserve_camera=preserve_camera)
+        if self._active_complex is not None and not preserve_camera:
+            report = self._compute_interactions(updated, self._active_complex)
+            inset_cam, overview_cam = compute_optimal_cameras(
+                self._active_complex,
+                report,
+                receptor_chain=updated.receptor_chain,
+                partner_chain=updated.partner_chain,
+                partner_resname=updated.partner_resname,
+                tight_single_col=(updated.layout.mode == "single_3d" and updated.layout.width_mm <= 105.0),
+            )
+            updated.camera = inset_cam
+            updated.overview_camera = overview_cam
+        self.history.push(updated, f"Template {recipe.id}")
+        return self.build_view_payload()
+
+    def write_template(
+        self,
+        recipe_id: str,
+        name: str,
+        description: str = "",
+        base_template_id: str | None = None,
+        updates: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create/save a reusable YAML template from current state or a base template + updates."""
+        if base_template_id:
+            base_recipe = self.templates.get(base_template_id)
+            spec = base_recipe.apply_to(FigureSpec())
+        else:
+            spec = self.spec
+        if updates:
+            from figmol.spec.models import deep_merge
+
+            spec = FigureSpec.model_validate(deep_merge(spec.model_dump(mode="json"), updates))
+        recipe = spec.to_recipe(recipe_id=recipe_id, name=name, description=description)
+        saved_path = self.templates.save_custom(recipe)
+        return {
+            "saved_path": str(saved_path),
+            "recipe": recipe.model_dump(mode="json"),
+            "yaml": recipe.to_yaml(),
+        }
+
+    def apply_patch(self, patch: SpecPatch) -> dict[str, Any]:
+        # Validate requested chain names against loaded complex to prevent silent AI hallucination
+        if self._active_complex is not None:
+            valid_chains = {c.auth_asym_id for c in self._active_complex.chains}
+            for field in ("receptor_chain", "partner_chain"):
+                val = patch.updates.get(field)
+                if val is not None and val not in valid_chains:
+                    raise ValueError(
+                        f"Chain '{val}' does not exist in {self._active_complex.source_path.name}. "
+                        f"Available chains: {sorted(valid_chains)}"
+                    )
+        self.history.apply_patch(patch)
+        return self.build_view_payload()
+
+    def apply_nl_command(self, text: str) -> dict[str, Any]:
+        patch, tpl_id, explanation = parse_natural_language_command(text, self.spec)
+        base_spec = self.spec
+        if tpl_id:
+            recipe = self.templates.get(tpl_id)
+            base_spec = recipe.apply_to(base_spec, preserve_camera=True)
+        if patch.updates:
+            from figmol.spec.models import deep_merge
+
+            base_spec = FigureSpec.model_validate(deep_merge(base_spec.model_dump(mode="json"), patch.updates))
+        self.history.push(base_spec, patch.reason)
+        payload = self.build_view_payload()
+        payload["nl_explanation"] = explanation
+        payload["equivalent_cli"] = self.build_equivalent_cli()
+        return payload
+
+    def update_camera(self, pose: CameraPose, is_overview: bool = False) -> dict[str, Any]:
+        spec = self.spec
+        if is_overview:
+            spec.overview_camera = pose
+        else:
+            spec.camera = pose
+        self.history.push(spec, "Camera adjust")
+        return self.build_view_payload()
+
+    def update_label_override(self, label_id: str, dx: float, dy: float, hidden: bool = False, custom_text: str | None = None) -> dict[str, Any]:
+        spec = self.spec
+        spec.annotations.label_overrides[label_id] = LabelOverride(
+            id=label_id, dx=dx, dy=dy, hidden=hidden, custom_text=custom_text
+        )
+        self.history.push(spec, f"Move label {label_id}")
+        return self.build_view_payload()
+
+    def undo(self) -> dict[str, Any]:
+        self.history.undo()
+        return self.build_view_payload()
+
+    def redo(self) -> dict[str, Any]:
+        self.history.redo()
+        return self.build_view_payload()
+
+    def query_modifications(self, chain: str, auth_seq_id: int, goal: str = "", limit: int = 8) -> dict[str, Any]:
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+        report = self._compute_interactions(self.spec, self._active_complex)
+        return self.mod_catalog.suggest_for_residue(
+            self._active_complex, report, chain=chain, auth_seq_id=auth_seq_id, goal=goal, limit=limit
+        )
+
+    def export_boltz2_modification(
+        self, chain: str, auth_seq_id: int, ccd_code: str = "AIB", ligand_smiles: str | None = None, covalent_atom: str = "NZ"
+    ) -> str:
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet.")
+        return self.mod_catalog.export_boltz2_yaml(
+            self._active_complex, chain=chain, auth_seq_id=auth_seq_id, ccd_code=ccd_code, ligand_smiles=ligand_smiles, covalent_atom=covalent_atom
+        )
+
+    def _compute_interactions(self, spec: FigureSpec, cpx: CanonicalComplex) -> InteractionReport:
+        return self.interactions.analyze(
+            cpx,
+            spec.interactions,
+            receptor_chain=spec.receptor_chain,
+            partner_chain=spec.partner_chain,
+            partner_resname=spec.partner_resname,
+            numbering=spec.numbering,
+        )
+
+    def build_equivalent_cli(self) -> str:
+        spec = self.spec
+        if not spec.structures:
+            return "figmol open <structure.cif>"
+        src = spec.structures[0].path
+        parts = [f'figmol render "{src}"', f"--template {spec.template_id}", f"--palette {spec.palette}", f"--dpi {spec.layout.dpi}"]
+        if spec.numbering != "auth":
+            parts.append(f"--numbering {spec.numbering}")
+        if spec.receptor_chain:
+            parts.append(f"--receptor {spec.receptor_chain}")
+        if spec.partner_chain:
+            parts.append(f"--partner {spec.partner_chain}")
+        return " ".join(parts)
+
+    def build_view_payload(self, api_base: str = "", auth_token: str | None = None) -> dict[str, Any]:
+        """Build complete deterministic payload consumed identically by UI, WebSocket, and headless renderer."""
+        spec = self.spec
+        templates_list = [
+            {
+                "id": r.id,
+                "name": r.name,
+                "name_zh": r.name_zh,
+                "description": r.description,
+                "journal_ref": r.journal_ref,
+                "category": r.category,
+                "palette": r.palette,
+                "layout_mode": r.layout.mode,
+            }
+            for r in self.templates.list_recipes()
+        ]
+        if self._active_complex is None:
+            return {
+                "loaded": False,
+                "spec": spec.model_dump(mode="json"),
+                "templates": templates_list,
+                "palettes": {k: v["name"] for k, v in JOURNAL_PALETTES.items()},
+                "history": {"can_undo": self.history.can_undo, "can_redo": self.history.can_redo, "depth": self.history.depth},
+                "mod_db": self.mod_catalog.stats(),
+            }
+
+        cpx = self._active_complex
+        report = self._compute_interactions(spec, cpx)
+        q_tok = f"?token={auth_token}" if auth_token else ""
+        struct_url = f"{api_base}/api/structure/{cpx.sha256[:16]}.cif{q_tok}"
+        aligned_url: str | None = None
+        if self._active_superposition and self._active_superposition.get("aligned_cif_path"):
+            aligned_name = Path(self._active_superposition["aligned_cif_path"]).name
+            aligned_url = f"{api_base}/api/aligned/{aligned_name}{q_tok}"
+
+        mvs_primary = compile_mvs(
+            spec,
+            cpx,
+            report,
+            structure_url=struct_url,
+            camera=spec.camera,
+            overview_mode=False,
+            aligned_mobile_url=aligned_url,
+            superposition_info=self._active_superposition,
+        )
+        mvs_overview = None
+        if spec.layout.mode == "overview_inset":
+            mvs_overview = compile_mvs(
+                spec,
+                cpx,
+                report,
+                structure_url=struct_url,
+                camera=spec.overview_camera,
+                overview_mode=True,
+            )
+
+        anchors_3d = collect_projection_anchors(cpx, report)
+        for meas in spec.layers.custom_measurements:
+            mid = [round(0.5 * (meas.coord1[k] + meas.coord2[k]), 3) for k in range(3)]
+            anchors_3d[f"meas:{meas.id}"] = mid
+        methods = generate_methods_snippet(spec, cpx, report, superposition_info=self._active_superposition)
+        total_w, total_h, panel_boxes = compute_panel_layout(spec)
+
+        return {
+            "loaded": True,
+            "spec": spec.model_dump(mode="json"),
+            "palette_colors": spec.resolved_palette(),
+            "inspect": cpx.to_inspect_dict(),
+            "interactions": report.to_dict(numbering=spec.numbering),
+            "pae_matrix": cpx.pae_matrix,
+            "superposition": self._active_superposition,
+            "mvs_primary": mvs_primary,
+            "mvs_overview": mvs_overview,
+            "anchors_3d": anchors_3d,
+            "layout_pixels": {
+                "width": total_w,
+                "height": total_h,
+                "panels": {k: list(v) for k, v in panel_boxes.items()},
+            },
+            "methods_snippet": methods,
+            "equivalent_cli": self.build_equivalent_cli(),
+            "templates": templates_list,
+            "palettes": {k: v["name"] for k, v in JOURNAL_PALETTES.items()},
+            "history": {
+                "can_undo": self.history.can_undo,
+                "can_redo": self.history.can_redo,
+                "depth": self.history.depth,
+                "cursor": self.history.cursor,
+                "items": self.history.summary()[-12:],
+            },
+            "mod_db": self.mod_catalog.stats(),
+        }
+
+    def compose_svg_from_projections(
+        self,
+        projected_primary: dict[str, list[float]],
+        projected_overview: dict[str, list[float]] | None = None,
+        inset_box_px: list[float] | None = None,
+        dpi_override: int | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Generate exact co-registered pure editable vector SVG given Mol*-projected 2D coordinates."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded.")
+        spec = self.spec
+        cpx = self._active_complex
+        report = self._compute_interactions(spec, cpx)
+        total_w, total_h, panel_boxes = compute_panel_layout(spec, dpi_override=dpi_override)
+        return compose_full_annotation_svg(
+            spec=spec,
+            cpx=cpx,
+            report=report,
+            total_w=total_w,
+            total_h=total_h,
+            panel_boxes=panel_boxes,
+            projected_primary=projected_primary,
+            projected_overview=projected_overview,
+            inset_box_px=inset_box_px,
+            superposition_info=self._active_superposition,
+        )
+
+    def select_residues_within(
+        self,
+        radius_angstrom: float = 5.0,
+        name: str = "Pocket",
+        representation: str = "ball_and_stick",
+        color: str = "#F59E0B",
+        opacity: float = 1.0,
+    ) -> dict[str, Any]:
+        """PyMOL-style `byres all within R of partner` selection builder creating a named CustomSelectionSpec."""
+        if self._active_complex is None or self._active_complex._gemmi_structure is None:
+            raise RuntimeError("No structure loaded.")
+        from scipy.spatial import cKDTree
+
+        cpx = self._active_complex
+        st = cpx._gemmi_structure
+        if st is None:
+            raise RuntimeError("Missing gemmi structure.")
+        spec = self.spec
+        rec_ch = spec.receptor_chain or cpx.default_receptor_chain
+        par_ch = spec.partner_chain or cpx.default_partner_chain
+        par_res = spec.partner_resname if spec.partner_resname is not None else cpx.default_partner_resname
+        model = st[0]
+
+        p_pts: list[list[float]] = []
+        r_pts: list[list[float]] = []
+        r_keys: list[str] = []
+
+        for ch in model:
+            poly_ids = {(r.seqid.num, r.name) for r in ch.get_polymer()}
+            for r in ch:
+                if r.is_water():
+                    continue
+                is_par = (ch.name == par_ch and ((par_res is not None and r.name == par_res) or (par_res is None and (r.seqid.num, r.name) in poly_ids)))
+                is_rec = (ch.name == rec_ch and (r.seqid.num, r.name) in poly_ids and not is_par)
+                if not (is_par or is_rec):
+                    continue
+                for a in r:
+                    if a.element.name == "H":
+                        continue
+                    pt = [a.pos.x, a.pos.y, a.pos.z]
+                    if is_par:
+                        p_pts.append(pt)
+                    else:
+                        r_pts.append(pt)
+                        r_keys.append(f"{ch.name}:{r.seqid.num}")
+
+        if not p_pts or not r_pts:
+            raise ValueError("Need both partner and receptor atoms to compute a distance selection.")
+
+        tree = cKDTree(np.array(r_pts, dtype=float))
+        hits = tree.query_ball_point(np.array(p_pts, dtype=float), r=float(max(1.5, min(15.0, radius_angstrom))))
+        picked = sorted({r_keys[idx] for sub in hits for idx in sub}, key=lambda s: (s.split(":")[0], int(s.split(":")[1])))
+        if not picked:
+            raise ValueError(f"No receptor residues found within {radius_angstrom:.1f} Å of partner.")
+
+        existing = [s.model_dump() for s in spec.layers.custom_selections]
+        sel_id = f"sel_{len(existing) + 1}_{int(radius_angstrom * 10)}"
+        existing.append(
+            {
+                "id": sel_id,
+                "name": f"{name} ({len(picked)})",
+                "residues": picked,
+                "representation": representation,
+                "color": color,
+                "opacity": float(opacity),
+                "visible": True,
+            }
+        )
+        return self.apply_patch(SpecPatch(reason=f"Selection within {radius_angstrom:.1f} Å", updates={"layers": {"custom_selections": existing}}))
+
+    def superpose_mobile(self, mobile_path_or_id: str) -> dict[str, Any]:
+        """Superpose a second structure onto the active structure via shared receptor chain (PyMOL `align`) and switch to T4."""
+        if self._active_complex is None:
+            raise RuntimeError("Open a reference structure before superposing a second structure.")
+        sup = self.store.superpose_onto_primary(self._active_complex, mobile_path_or_id)
+        self._active_superposition = sup
+        self._active_complex.superposition_info = sup
+        return self.apply_template("T4_epitope_superposition", preserve_camera=False)
+
+    def write_reproducibility_assets(
+        self,
+        out_dir: Path,
+        stem: str,
+        dpi_override: int | None = None,
+        include_escape_hatches: bool = False,
+    ) -> dict[str, str]:
+        """Write recipe YAML, MVSJ, Methods snippet, provenance.json — strictly synchronized with actual export DPI!"""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded.")
+        safe_dir = validate_safe_out_dir(str(out_dir))
+        safe_stem = validate_safe_stem(stem)
+        safe_dir.mkdir(parents=True, exist_ok=True)
+        cpx = self._active_complex
+        effective_spec = self.spec.model_copy(deep=True)
+        if dpi_override is not None:
+            effective_spec.layout.dpi = int(dpi_override)
+        report = self._compute_interactions(effective_spec, cpx)
+
+        recipe_path = safe_child_path(safe_dir, f"{safe_stem}_recipe.yaml")
+        recipe = effective_spec.to_recipe(recipe_id=f"{safe_stem}_recipe", name=f"Recipe from {safe_stem}")
+        recipe.save(recipe_path)
+
+        mvs_path = safe_child_path(safe_dir, f"{safe_stem}_state.mvsj")
+        mvs = compile_mvs(effective_spec, cpx, report, structure_url=cpx.source_path.name, camera=effective_spec.camera)
+        mvs_path.write_text(json.dumps(mvs, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        methods_path = safe_child_path(safe_dir, f"{safe_stem}_methods.txt")
+        methods_text = generate_methods_snippet(effective_spec, cpx, report, superposition_info=self._active_superposition)
+        methods_path.write_text(methods_text + "\n", encoding="utf-8")
+
+        import gemmi
+        import rdkit
+
+        w_px, h_px = effective_spec.pixel_dimensions()
+        prov_path = safe_child_path(safe_dir, f"{safe_stem}_provenance.json")
+        prov = {
+            "figmol_version": __version__,
+            "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+            "input_file": cpx.source_path.name,
+            "input_sha256": cpx.sha256,
+            "source_kind": cpx.source_kind,
+            "template_id": effective_spec.template_id,
+            "palette": effective_spec.palette,
+            "numbering": effective_spec.numbering,
+            "dpi": effective_spec.layout.dpi,
+            "width_px": w_px,
+            "height_px": h_px,
+            "summary_counts": report.summary_counts,
+            "repaired_cyclic_bonds": len(cpx.repaired_cyclic_bonds),
+            "pae_validation": cpx.pae_validation,
+            "dependencies": {
+                "gemmi": gemmi.__version__,
+                "rdkit": rdkit.__version__,
+                "molstar": MOLSTAR_VERSION,
+            },
+        }
+        prov_path.write_text(json.dumps(prov, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        paths = {
+            "recipe_yaml": str(recipe_path),
+            "mvsj": str(mvs_path),
+            "methods_txt": str(methods_path),
+            "provenance_json": str(prov_path),
+        }
+        if include_escape_hatches:
+            pml_path = safe_child_path(safe_dir, f"{safe_stem}.pml")
+            pml_path.write_text(compile_pymol_escape_hatch(effective_spec, cpx, report), encoding="utf-8")
+            cxc_path = safe_child_path(safe_dir, f"{safe_stem}.cxc")
+            cxc_path.write_text(compile_chimerax_escape_hatch(effective_spec, cpx, report), encoding="utf-8")
+            paths["pymol_pml"] = str(pml_path)
+            paths["chimerax_cxc"] = str(cxc_path)
+        return paths
