@@ -87,6 +87,7 @@ class OverlayRequest(BaseModel):
     projected_overview: dict[str, list[float]] | None = None
     inset_box_px: list[float] | None = None
     dpi_override: int | None = None
+    background_override: str | None = None
 
 
 class ExportBundleRequest(BaseModel):
@@ -143,6 +144,7 @@ class AssemblySwitchRequest(BaseModel):
 class ExportPptxRequest(BaseModel):
     figure_png_base64: str
     stem: str = "figmol_slides"
+    background_override: str | None = None
 
 
 class ExportPdfRequest(BaseModel):
@@ -151,6 +153,7 @@ class ExportPdfRequest(BaseModel):
     stem: str = "figmol_figure"
     include_sheet: bool = False
     transparent_bg: bool | None = None
+    background_override: str | None = None
 
 
 class PaperTextRequest(BaseModel):
@@ -477,6 +480,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         await _broadcast_state(payload)
         return payload
 
+    def _clean_bg_override(raw: str | None) -> str | None:
+        return StudioEngine._normalize_bg_override(raw)
+
     @app.post("/api/overlay-svg")
     async def overlay_svg(req: OverlayRequest, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
         _verify_token(x_figmol_token)
@@ -486,10 +492,11 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 projected_overview=req.projected_overview,
                 inset_box_px=req.inset_box_px,
                 dpi_override=req.dpi_override,
+                background_override=_clean_bg_override(req.background_override),
             )
             return {"svg": svg, "labels": placed}
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to compose SVG overlay.")) from exc
 
     @app.get("/api/modifications")
     async def query_modifications(
@@ -680,14 +687,14 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             if len(png_bytes) > 25 * 1024 * 1024:
                 raise ValueError("Figure image exceeds 25 MB limit.")
             safe_stem = validate_safe_stem(req.stem)
-            pptx_bytes = eng.export_pptx_slide(png_bytes)
+            pptx_bytes = eng.export_pptx_slide(png_bytes, background_override=_clean_bg_override(req.background_override))
             return Response(
                 content=pptx_bytes,
                 media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pptx"'},
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to export PowerPoint deck.")) from exc
 
     @app.post("/api/export-pdf")
     async def export_pdf(
@@ -710,7 +717,11 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 raise ValueError("3D image exceeds 25 MB limit.")
             safe_stem = validate_safe_stem(req.stem)
             pdf_bytes = eng.export_publication_pdf(
-                png_bytes, req.svg, include_sheet=req.include_sheet, transparent_bg=req.transparent_bg
+                png_bytes,
+                req.svg,
+                include_sheet=req.include_sheet,
+                transparent_bg=req.transparent_bg,
+                background_override=_clean_bg_override(req.background_override),
             )
             return Response(
                 content=pdf_bytes,
@@ -736,12 +747,11 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         _verify_token(x_figmol_token)
         try:
             paper = eng.open_curated_paper(paper_id, open_structure=req.open_structure)
-            payload = _view_payload() if req.open_structure else None
-            if payload is not None:
-                await _broadcast_state(payload)
+            payload = _view_payload()
+            await _broadcast_state(payload)
             return {"paper": paper, "state": payload}
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to open curated paper.")) from exc
 
     @app.post("/api/paper/analyze-pdf")
     async def paper_analyze_pdf(
@@ -792,7 +802,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         if not raw:
             raise HTTPException(status_code=400, detail="Empty PDF upload.")
         try:
-            return eng.analyze_paper_pdf(raw, filename=filename)
+            paper = eng.analyze_paper_pdf(raw, filename=filename)
+            await _broadcast_state(_view_payload())
+            return paper
         except Exception as exc:
             raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to analyze PDF.")) from exc
 
@@ -804,7 +816,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         """Extract PDB IDs, residues, mutations & claimed interactions from pasted paper text and ground in 3D."""
         _verify_token(x_figmol_token)
         try:
-            return eng.analyze_paper_text(req.text, title=req.title)
+            paper = eng.analyze_paper_text(req.text, title=req.title)
+            await _broadcast_state(_view_payload())
+            return paper
         except Exception as exc:
             raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to analyze paper text.")) from exc
 
@@ -813,6 +827,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         """Re-ground the currently open paper document on the active 3D complex after structure/chain changes."""
         _verify_token(x_figmol_token)
         paper = eng.reground_active_paper()
+        await _broadcast_state(_view_payload())
         return {"active": paper is not None, "paper": paper}
 
     @app.post("/api/layout2d-override")

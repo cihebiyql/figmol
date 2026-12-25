@@ -78,6 +78,7 @@ export const studioApi = {
     projected_overview?: Record<string, number[]> | null;
     inset_box_px?: number[] | null;
     dpi_override?: number | null;
+    background_override?: string | null;
   }) =>
     apiJson<{ svg: string; labels: Array<{ id: string; text: string; x: number; y: number; ax: number; ay: number; bw: number; bh: number }> }>(
       '/api/overlay-svg',
@@ -191,11 +192,15 @@ export const studioApi = {
   clearDiff3d: () => apiJson<StudioStatePayload>('/api/diff/clear-3d', { method: 'POST' }),
   switchAssembly: (mode: 'asu' | 'bioassembly') =>
     apiJson<StudioStatePayload>('/api/assembly', { method: 'POST', body: JSON.stringify({ mode }) }),
-  exportPptx: async (figure_png_base64: string, stem = 'figmol_slides'): Promise<Blob> => {
+  exportPptx: async (
+    figure_png_base64: string,
+    stem = 'figmol_slides',
+    background_override?: string | null,
+  ): Promise<Blob> => {
     const resp = await fetch('/api/export-pptx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ figure_png_base64, stem }),
+      body: JSON.stringify({ figure_png_base64, stem, background_override: background_override ?? null }),
     });
     if (!resp.ok) throw new Error(await resp.text());
     return await resp.blob();
@@ -206,6 +211,7 @@ export const studioApi = {
     stem?: string;
     include_sheet?: boolean;
     transparent_bg?: boolean;
+    background_override?: string | null;
   }): Promise<Blob> => {
     const resp = await fetch('/api/export-pdf', {
       method: 'POST',

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -17,11 +17,19 @@ import { StudioStatePayload } from '../types/studio';
 
 export type StudioToolTab = 'lint' | 'diff' | 'dev' | 'peptide';
 
+export interface StudioAutoRunRequest {
+  id: number;
+  tab: 'lint' | 'dev';
+  chain?: string | null;
+}
+
 interface Props {
   state: StudioStatePayload;
   lang: 'zh' | 'en';
   initialTab?: StudioToolTab;
   initialDiffTarget?: string;
+  autoRunRequest?: StudioAutoRunRequest | null;
+  onAutoRunConsumed?: (id: number) => void;
   benchmarks: Array<{ name: string; path: string }>;
   onFocusResidue: (chain: string, authSeq: number, coord?: [number, number, number]) => void;
   onHighlightResidues: (residues: string[], label: string) => void;
@@ -35,6 +43,8 @@ export function StudioToolsDrawer({
   lang,
   initialTab = 'lint',
   initialDiffTarget = '',
+  autoRunRequest = null,
+  onAutoRunConsumed,
   benchmarks,
   onFocusResidue,
   onHighlightResidues,
@@ -46,6 +56,7 @@ export function StudioToolsDrawer({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const runGenRef = useRef(0);
 
   // StructLint state
   const [lintRes, setLintRes] = useState<any | null>(null);
@@ -73,6 +84,17 @@ export function StudioToolsDrawer({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (!autoRunRequest || !state.loaded) return;
+    setTab(autoRunRequest.tab);
+    onAutoRunConsumed?.(autoRunRequest.id);
+    if (autoRunRequest.tab === 'lint') {
+      void runLint();
+    } else if (autoRunRequest.tab === 'dev') {
+      void runDev(autoRunRequest.chain ?? null);
+    }
+  }, [autoRunRequest, state.loaded]);
 
   useEffect(() => {
     if (initialDiffTarget) {
@@ -118,14 +140,16 @@ export function StudioToolsDrawer({
   };
 
   const runLint = async () => {
+    const gen = ++runGenRef.current;
     setBusy(true);
     setErr(null);
     try {
-      setLintRes(await studioApi.runStructLint());
+      const res = await studioApi.runStructLint();
+      if (runGenRef.current === gen) setLintRes(res);
     } catch (e: any) {
-      setErr(e?.message || 'Lint failed');
+      if (runGenRef.current === gen) setErr(e?.message || 'Lint failed');
     } finally {
-      setBusy(false);
+      if (runGenRef.current === gen) setBusy(false);
     }
   };
 
@@ -177,17 +201,23 @@ export function StudioToolsDrawer({
     }
   };
 
-  const runDev = async () => {
+  const runDev = async (targetChain?: string | null) => {
+    const gen = ++runGenRef.current;
     setBusy(true);
     setErr(null);
     try {
-      const [d, p] = await Promise.all([studioApi.runDevelopability(), studioApi.detectPockets().catch(() => null)]);
-      setDevRes(d);
-      setPocketsRes(p);
+      const [d, p] = await Promise.all([
+        studioApi.runDevelopability(targetChain ?? null),
+        studioApi.detectPockets().catch(() => null),
+      ]);
+      if (runGenRef.current === gen) {
+        setDevRes(d);
+        setPocketsRes(p);
+      }
     } catch (e: any) {
-      setErr(e?.message || 'Developability assessment failed');
+      if (runGenRef.current === gen) setErr(e?.message || 'Developability assessment failed');
     } finally {
-      setBusy(false);
+      if (runGenRef.current === gen) setBusy(false);
     }
   };
 
@@ -502,7 +532,7 @@ export function StudioToolsDrawer({
             <button
               data-testid="btn-run-dev"
               disabled={!state.loaded || busy}
-              onClick={runDev}
+              onClick={() => void runDev()}
               className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold disabled:opacity-40 cursor-pointer flex items-center justify-center gap-1.5"
             >
               <Activity className="w-3.5 h-3.5" />

@@ -57,13 +57,156 @@ VETO_REASON_PRESETS = [
 
 
 def _safe_float(val: Any) -> float | None:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
         f = float(val)
         return None if (np.isnan(f) or np.isinf(f)) else f
     except Exception:
         return None
+
+
+def _safe_str_list(val: Any, max_items: int = 32) -> list[str]:
+    """Safely coerce a list/tuple of tags without splitting a bare string into characters."""
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        out: list[str] = []
+        for item in val:
+            if len(out) >= max_items:
+                break
+            if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                s = str(item).strip()
+                if s:
+                    out.append(s)
+        return out
+    return []
+
+
+def _safe_bool(val: Any, default: bool | None = None) -> bool | None:
+    """Safely parse booleans without treating string `'false'` or `'0'` as True."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "pass", "passed"):
+            return True
+        if low in ("false", "0", "no", "fail", "failed"):
+            return False
+    return default
+
+
+def _load_bundle_and_assay_sidecars(
+    base: Path,
+) -> tuple[
+    tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
+    tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
+]:
+    """Resiliently load optional FigDock `triage_bundle.json` and AssayLink wet-lab feedback JSONs (never crashes on dirty input).
+
+    Indexes by (1) normalized relative POSIX path from `base`, (2) `(parent_rel, stem)` for colocated folders,
+    and (3) bare `stem` fallback ONLY when unique across the tree (prevents `a/pose.cif` & `b/pose.cif` collisions!).
+    """
+
+    def _make_store() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+        return {}, {}, {}, set()
+
+    b_rel, b_dir, b_stem, b_dup = _make_store()
+    a_rel, a_dir, a_stem, a_dup = _make_store()
+
+    def _index_entries(
+        raw: Any,
+        src_parent: Path,
+        rel_map: dict[str, dict[str, Any]],
+        dir_map: dict[tuple[str, str], dict[str, Any]],
+        stem_map: dict[str, dict[str, Any]],
+        dup_stems: set[str],
+        list_keys: tuple[str, ...],
+    ) -> None:
+        items: list[Any] = []
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            matched_list = False
+            for lk in list_keys:
+                if isinstance(raw.get(lk), list):
+                    items = raw[lk]
+                    matched_list = True
+                    break
+            if not matched_list:
+                # Support both mapping-shaped `{id: {...}}` AND single-record root objects `{candidate_id: ..., kd_nm: ...}`
+                if any(k in raw for k in ("candidate_id", "name", "stem", "filename", "design", "pose_id", "rel_path")):
+                    items = [raw]
+                else:
+                    for k, v in raw.items():
+                        if isinstance(v, dict):
+                            rec = dict(v)
+                            rec.setdefault("name", str(k))
+                            items.append(rec)
+        try:
+            parent_rel = src_parent.resolve().relative_to(base).as_posix()
+        except Exception:
+            parent_rel = ""
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("rel_path") or item.get("candidate_id") or item.get("name") or item.get("stem") or item.get("filename") or item.get("design") or item.get("pose_id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            norm_rel = raw_id.strip().replace("\\", "/").lstrip("./")
+            rel_map[norm_rel] = item
+            rel_map[Path(norm_rel).with_suffix("").as_posix()] = item
+            stem = Path(norm_rel).stem
+            if stem:
+                dir_map[(parent_rel, stem)] = item
+                if stem in stem_map:
+                    dup_stems.add(stem)
+                else:
+                    stem_map[stem] = item
+
+    for bname in ("triage_bundle.json", "figdock_bundle.json", "figdock_triage_bundle.json"):
+        for bp in base.rglob(bname):
+            try:
+                _index_entries(json.loads(bp.read_text(encoding="utf-8", errors="replace")), bp.parent, b_rel, b_dir, b_stem, b_dup, ("candidates", "poses", "items", "results"))
+            except Exception:
+                continue
+
+    for aname in ("assay_link.json", "assay_results.json", "wetlab_assays.json"):
+        for ap in base.rglob(aname):
+            try:
+                _index_entries(json.loads(ap.read_text(encoding="utf-8", errors="replace")), ap.parent, a_rel, a_dir, a_stem, a_dup, ("assays", "records", "results", "entries", "items"))
+            except Exception:
+                continue
+
+    for d_s in b_dup:
+        b_stem.pop(d_s, None)
+    for d_s in a_dup:
+        a_stem.pop(d_s, None)
+    return (b_rel, b_dir, b_stem), (a_rel, a_dir, a_stem)
+
+
+def _lookup_sidecar(
+    fpath: Path,
+    base: Path,
+    store: tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
+) -> dict[str, Any] | None:
+    rel_map, dir_map, stem_map = store
+    try:
+        rel_p = fpath.resolve().relative_to(base).as_posix()
+        parent_rel = fpath.parent.resolve().relative_to(base).as_posix()
+    except Exception:
+        rel_p, parent_rel = fpath.name, ""
+    return (
+        rel_map.get(rel_p)
+        or rel_map.get(Path(rel_p).with_suffix("").as_posix())
+        or dir_map.get((parent_rel, fpath.stem))
+        or stem_map.get(fpath.stem)
+    )
 
 
 def _pick_first_float(*vals: Any) -> float | None:
@@ -155,21 +298,23 @@ def detect_model_provenance_and_metrics(
     for cand in boltz_candidates:
         if cand.exists():
             try:
-                data = json.loads(cand.read_text(encoding="utf-8"))
+                data = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    continue
                 if str(data.get("generator") or "").lower().startswith("figdock:") or data.get("schema") == "figdock.triage_sidecar.v1":
                     meta["model_family"] = "figdock"
                     meta["vina_kcal_mol"] = _pick_first_float(data.get("vina_kcal_mol"), meta["vina_kcal_mol"])
                     meta["vinardo_kcal_mol"] = _pick_first_float(data.get("vinardo_kcal_mol"), meta["vinardo_kcal_mol"])
                     meta["affinity_pred_value"] = _pick_first_float(data.get("affinity_pred_value"), meta["affinity_pred_value"])
                     meta["affinity_probability_binary"] = _pick_first_float(data.get("affinity_probability_binary"), meta["affinity_probability_binary"])
-                    meta["pb_valid"] = data.get("pb_valid")
-                    meta["pb_status"] = data.get("pb_status")
+                    meta["pb_valid"] = _safe_bool(data.get("pb_valid"), None)
+                    meta["pb_status"] = str(data.get("pb_status"))[:64] if isinstance(data.get("pb_status"), str) else None
                     meta["pb_pass_ratio"] = _pick_first_float(data.get("pb_pass_ratio"), meta["pb_pass_ratio"])
-                    meta["pb_failed_checks"] = list(data.get("pb_failed_checks") or [])
+                    meta["pb_failed_checks"] = _safe_str_list(data.get("pb_failed_checks"))
                     meta["figdock_consensus_rank_score"] = _pick_first_float(
                         data.get("figdock_consensus_rank_score"), meta["figdock_consensus_rank_score"]
                     )
-                    meta["dual_paradigm_consensus"] = bool(data.get("dual_paradigm_consensus", False))
+                    meta["dual_paradigm_consensus"] = bool(_safe_bool(data.get("dual_paradigm_consensus"), False))
                 elif "complex_plddt" in data or "pair_chains_iptm" in data or "boltz" in low_path:
                     meta["model_family"] = "boltzgen" if ("boltzgen" in low_path or "design_score" in data) else "boltz2"
                 elif "design_score" in data or "boltzgen" in str(data.get("model", "")).lower():
@@ -317,9 +462,12 @@ class TriageLedger:
         if not self.path.exists():
             return {}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8", errors="replace"))
             entries = data.get("entries", data) if isinstance(data, dict) else {}
-            return entries if isinstance(entries, dict) else {}
+            if not isinstance(entries, dict):
+                return {}
+            # Filter out corrupt non-dict entries safely
+            return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
         except Exception:
             return {}
 
@@ -376,15 +524,21 @@ def triage_folder(
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
     bindcraft_index = _load_bindcraft_tables(base)
+    bundle_index, assay_index = _load_bundle_and_assay_sidecars(base)
 
     patterns = ("*.cif", "*.mmcif", "*.pdb")
     found: list[Path] = []
     for pat in patterns:
         it = base.rglob(pat) if recursive else base.glob(pat)
         found.extend(sorted(it))
-    unique_files = list(dict.fromkeys(found))[: max(1, min(max_files, 500))]
+    eff_max = int(max_files) if isinstance(max_files, (int, float)) and not isinstance(max_files, bool) else 200
+    unique_files = list(dict.fromkeys(found))[: max(1, min(eff_max, 500))]
 
-    anchor_norm = {a.strip().upper() for a in (anchor_residues or []) if a.strip()}
+    anchor_norm = {
+        str(a).strip().upper()
+        for a in (anchor_residues or [])
+        if isinstance(a, str) and a.strip()
+    }
     rows: list[dict[str, Any]] = []
     hotspot_freq: dict[str, int] = {}
     model_family_counts: dict[str, int] = {}
@@ -402,6 +556,38 @@ def triage_folder(
             continue
 
         prov = detect_model_provenance_and_metrics(fpath, cpx, bindcraft_index=bindcraft_index)
+        # Merge optional FigDock triage_bundle.json metadata safely (path/dir-scoped, zero duplicate-stem collisions!)
+        b_meta = _lookup_sidecar(fpath, base, bundle_index)
+        if isinstance(b_meta, dict):
+            if prov["model_family"] in ("experimental", "ai_generic") and str(b_meta.get("generator") or b_meta.get("source") or "").lower().startswith("figdock"):
+                prov["model_family"] = "figdock"
+            prov["vina_kcal_mol"] = _pick_first_float(prov.get("vina_kcal_mol"), b_meta.get("vina_kcal_mol"))
+            prov["vinardo_kcal_mol"] = _pick_first_float(prov.get("vinardo_kcal_mol"), b_meta.get("vinardo_kcal_mol"))
+            prov["figdock_consensus_rank_score"] = _pick_first_float(
+                prov.get("figdock_consensus_rank_score"), b_meta.get("figdock_consensus_rank_score"), b_meta.get("consensus_score")
+            )
+            if prov.get("pb_valid") is None:
+                prov["pb_valid"] = _safe_bool(b_meta.get("pb_valid"), None)
+            if not prov.get("pb_failed_checks"):
+                prov["pb_failed_checks"] = _safe_str_list(b_meta.get("pb_failed_checks"))
+
+        # Merge optional AssayLink wet-lab feedback writeback safely (Kd / IC50 / Ki / status)
+        a_meta = _lookup_sidecar(fpath, base, assay_index)
+        assay_summary: dict[str, Any] | None = None
+        if isinstance(a_meta, dict):
+            kd_nm = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
+            ic50_nm = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
+            ki_nm = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
+            a_status = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
+            a_note = str(a_meta.get("assay_note") or a_meta.get("note") or "").strip()[:240] or None
+            if any(x is not None for x in (kd_nm, ic50_nm, ki_nm, a_status)):
+                assay_summary = {
+                    "kd_nm": kd_nm,
+                    "ic50_nm": ic50_nm,
+                    "ki_nm": ki_nm,
+                    "assay_status": a_status,
+                    "assay_note": a_note,
+                }
         mfam = prov["model_family"]
         model_family_counts[mfam] = model_family_counts.get(mfam, 0) + 1
 
@@ -484,10 +670,11 @@ def triage_folder(
             "exposed_nh": rep.permeability_radar.get("exposed_nh_count") if rep.permeability_radar.get("applicable") else None,
             "anchor_hits": anchor_hits,
             "ifp": ifp,
-            "decision": ledger_rec.get("decision", "unreviewed"),
+            "decision": str(ledger_rec.get("decision") or "unreviewed") if ledger_rec.get("decision") in ("accept", "hold", "veto", "unreviewed") else "unreviewed",
             "starred": bool(ledger_rec.get("starred", False)),
-            "veto_reasons": list(ledger_rec.get("reasons", [])),
-            "note": str(ledger_rec.get("note", "")),
+            "veto_reasons": _safe_str_list(ledger_rec.get("reasons")),
+            "note": str(ledger_rec.get("note", ""))[:400],
+            "assay_feedback": assay_summary,
         }
         row["composite_score"] = _composite_triage_score(row, anchor_total=len(anchor_norm))
         row["scoring_scale"] = (
@@ -740,19 +927,28 @@ def render_ifp_heatmap_svg(rows: list[dict[str, Any]], hotspots: list[str]) -> s
 
 
 def export_triage_csv(triage_result: dict[str, Any]) -> str:
-    """Serialize triage leaderboard cleanly to RFC 4180 CSV."""
+    """Serialize triage leaderboard cleanly to RFC 4180 CSV (including FigDock PoseBusters & AssayLink wet-lab columns)."""
     buf = io.StringIO()
     cols = [
         "rank", "name", "filename", "source_kind", "model_family", "partner_kind", "receptor_chain", "partner",
         "composite_score", "is_pareto_optimal", "seq_cluster_id", "epitope_cluster_id", "decision", "starred",
         "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "vina_kcal_mol", "vinardo_kcal_mol",
-        "pb_status", "pb_pass_ratio", "figdock_consensus_rank_score", "dual_paradigm_consensus",
-        "affinity_pred_value", "mean_plddt",
+        "pb_valid", "pb_status", "pb_pass_ratio", "pb_failed_checks", "figdock_consensus_rank_score", "dual_paradigm_consensus",
+        "affinity_pred_value", "assay_kd_nm", "assay_ic50_nm", "assay_ki_nm", "assay_status", "assay_note", "mean_plddt",
         "buried_area_a2", "apolar_buried_a2", "hbonds", "salt_bridges", "pi_stacking",
         "water_bridges", "hydrophobic", "steric_clashes", "exposed_nh", "anchor_hits", "partner_sequence",
     ]
     writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     writer.writeheader()
     for row in triage_result.get("candidates", []):
-        writer.writerow(row)
+        out_r = dict(row)
+        out_r["pb_failed_checks"] = ";".join(_safe_str_list(row.get("pb_failed_checks")))
+        af = row.get("assay_feedback")
+        if isinstance(af, dict):
+            out_r["assay_kd_nm"] = af.get("kd_nm")
+            out_r["assay_ic50_nm"] = af.get("ic50_nm")
+            out_r["assay_ki_nm"] = af.get("ki_nm")
+            out_r["assay_status"] = af.get("assay_status")
+            out_r["assay_note"] = af.get("assay_note")
+        writer.writerow(out_r)
     return buf.getvalue()

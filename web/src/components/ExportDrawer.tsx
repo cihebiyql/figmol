@@ -12,7 +12,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { StudioStatePayload } from '../types/studio';
-import { Lang, StudioStrings } from './i18n';
+import { Lang, StudioStrings, isDarkHex } from './i18n';
 
 interface Props {
   state: StudioStatePayload;
@@ -23,9 +23,9 @@ interface Props {
   copiedKey: string | null;
   recordingPct: number | null;
   onChangeDpi: (dpi: number) => void;
-  onDownload3DAndSvg: () => void;
-  onDownloadPdf: (includeSheet: boolean, transparentBg?: boolean) => void;
-  onDownloadPptx: () => void;
+  onDownload3DAndSvg: (printWhite?: boolean) => void;
+  onDownloadPdf: (includeSheet: boolean, transparentBg?: boolean, printWhite?: boolean) => void;
+  onDownloadPptx: (printWhite?: boolean) => void;
   onRecordTurntable: (durationSec: number) => void;
   onDownloadStandaloneHtml: () => void;
   onContactsTable: (fmt: 'csv' | 'markdown') => void;
@@ -52,9 +52,11 @@ export function ExportDrawer({
   onCopyText,
 }: Props) {
   const [videoSec, setVideoSec] = useState<6 | 10>(6);
-  const bgHex = (state.spec.postprocessing.background || '#FFFFFF').toUpperCase();
-  const isDarkBg = bgHex === '#0F172A' || bgHex === '#0B1220' || bgHex === '#080D16' || bgHex === '#000000';
+  const isDarkBg = isDarkHex(state.spec.postprocessing.background || '#FFFFFF');
+  // One-click Print-Ready White mode lets Obsidian dark-mode users export white journal figures without flashing UI theme!
+  const [printReadyWhite, setPrintReadyWhite] = useState<boolean>(true);
   const [pdfTransparentBg, setPdfTransparentBg] = useState<boolean>(false);
+  const effPrintWhite = isDarkBg && printReadyWhite;
   const isRecording = recordingPct !== null && recordingPct < 100;
 
   return (
@@ -78,11 +80,57 @@ export function ExportDrawer({
           ))}
         </div>
 
+        {/* One-Click Print-Ready White Switch when working in Obsidian Dark Studio */}
+        {isDarkBg && (
+          <div className="space-y-1.5 pt-0.5">
+            <div className="fm-eyebrow">
+              {lang === 'zh' ? '暗色工作台导出背景模式' : 'Dark Studio Export Background'}
+            </div>
+            <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)]">
+              <button
+                type="button"
+                aria-pressed={printReadyWhite}
+                data-testid="btn-export-bg-white"
+                onClick={() => setPrintReadyWhite(true)}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold cursor-pointer transition ${
+                  printReadyWhite
+                    ? 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] shadow-[var(--fm-shadow-xs)]'
+                    : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)]'
+                }`}
+              >
+                {lang === 'zh' ? '印刷白底 (期刊推荐)' : 'Print-Ready White'}
+              </button>
+              <button
+                type="button"
+                aria-pressed={!printReadyWhite}
+                data-testid="btn-export-bg-dark"
+                onClick={() => setPrintReadyWhite(false)}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold cursor-pointer transition ${
+                  !printReadyWhite
+                    ? 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] shadow-[var(--fm-shadow-xs)]'
+                    : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)]'
+                }`}
+              >
+                {lang === 'zh' ? '保留曜石黑 (3D+2D)' : 'Keep Obsidian Dark'}
+              </button>
+            </div>
+            <div className="text-[10px] text-[var(--fm-ink-muted)] leading-snug px-0.5">
+              {printReadyWhite
+                ? lang === 'zh'
+                  ? '不改变当前暗色护眼界面，导出 PNG / SVG / PDF / PPTX 自动切换为纯白底出版风格。'
+                  : 'Keeps your dark workspace intact while exporting crisp pure-white journal PNG/SVG/PDF/PPTX.'
+                : lang === 'zh'
+                  ? '3D 与 2D 矢量图同步以曜石黑暗色主题导出，适合深色 PPT 汇报。'
+                  : 'Exports cohesive Obsidian dark 3D + 2D vector layout ideal for dark slide decks.'}
+            </div>
+          </div>
+        )}
+
         {/* Tier 1: Single Authoritative Cobalt Primary CTA */}
         <button
           data-testid="btn-export-composite"
           disabled={!state.loaded || busy || isRecording}
-          onClick={onDownload3DAndSvg}
+          onClick={() => onDownload3DAndSvg(effPrintWhite)}
           className="w-full py-2.5 px-3 rounded-xl bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white text-xs font-semibold shadow-[var(--fm-shadow-xs)] disabled:opacity-40 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
         >
           <Sparkles className="w-3.5 h-3.5" />
@@ -106,35 +154,31 @@ export function ExportDrawer({
               </div>
               <div className="text-[10.5px] text-[var(--fm-ink-muted)] leading-snug mt-0.5">
                 {lang === 'zh'
-                  ? `精确物理毫米尺寸 · 矢量标注与 2D 互作图 + ${exportDpi} DPI 3D 底图 (Illustrator 可编辑图层)`
+                  ? `精确物理毫米尺寸 · 矢量标注与 2D 互作图 + ${exportDpi} DPI 3D 底图 (Illustrator 分层可编辑)`
                   : `Exact physical mm size · vector labels & 2D map + ${exportDpi} DPI 3D image (layered PDF 1.4)`}
               </div>
             </div>
           </div>
-          <label className="flex items-center justify-between gap-2 px-1 text-[10.5px] text-[var(--fm-ink-secondary)] cursor-pointer select-none">
-            <span>
-              {lang === 'zh'
-                ? isDarkBg
-                  ? '保留暗色画布底色（防止浅色标尺在白纸上变淡）'
-                  : '3D 透明底导出（适合贴入彩色排版底图）'
-                : isDarkBg
-                  ? 'Keep dark page background (keeps light labels crisp)'
+          {(!isDarkBg || effPrintWhite) && (
+            <label className="flex items-center justify-between gap-2 px-1 text-[10.5px] text-[var(--fm-ink-secondary)] cursor-pointer select-none">
+              <span>
+                {lang === 'zh'
+                  ? '3D 透明底导出（适合贴入彩色排版底图）'
                   : 'Transparent 3D background (for layered slides)'}
-            </span>
-            {!isDarkBg && (
+              </span>
               <input
                 type="checkbox"
                 checked={pdfTransparentBg}
                 onChange={(e) => setPdfTransparentBg(e.target.checked)}
                 className="accent-[var(--fm-accent)] cursor-pointer"
               />
-            )}
-          </label>
+            </label>
+          )}
           <div className="grid grid-cols-2 gap-1.5">
             <button
               data-testid="btn-export-pdf"
               disabled={!state.loaded || busy || isRecording}
-              onClick={() => onDownloadPdf(false, isDarkBg ? false : pdfTransparentBg)}
+              onClick={() => onDownloadPdf(false, isDarkBg && !effPrintWhite ? false : pdfTransparentBg, effPrintWhite)}
               className="py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold text-[var(--fm-ink-primary)] disabled:opacity-40 cursor-pointer transition"
             >
               {lang === 'zh' ? '矢量论文图 .pdf' : 'Vector Figure .pdf'}
@@ -142,7 +186,7 @@ export function ExportDrawer({
             <button
               data-testid="btn-export-pdf-sheet"
               disabled={!state.loaded || busy || isRecording}
-              onClick={() => onDownloadPdf(true, false)}
+              onClick={() => onDownloadPdf(true, false, effPrintWhite)}
               className="py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold text-[var(--fm-ink-primary)] disabled:opacity-40 cursor-pointer transition inline-flex items-center justify-center gap-1"
             >
               <FileSpreadsheet className="w-3 h-3" />
@@ -155,7 +199,7 @@ export function ExportDrawer({
         <button
           data-testid="btn-export-pptx"
           disabled={!state.loaded || busy || isRecording}
-          onClick={onDownloadPptx}
+          onClick={() => onDownloadPptx(effPrintWhite)}
           className="w-full p-2.5 rounded-xl bg-[var(--fm-bg-surface)] hover:bg-[var(--fm-bg-subtle)]/70 border border-[var(--fm-border-hairline)] hover:border-[var(--fm-border-strong)] shadow-[var(--fm-shadow-xs)] text-left flex items-center gap-2.5 disabled:opacity-40 cursor-pointer transition"
         >
           <div className="w-7 h-7 rounded-lg bg-[var(--fm-warn-bg)] text-[var(--fm-warn-ink)] border border-[var(--fm-warn-border)] flex items-center justify-center shrink-0">

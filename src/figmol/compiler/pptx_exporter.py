@@ -686,6 +686,8 @@ def export_pptx_from_engine(
     engine: Any,
     figure_png_bytes: bytes,
     out_path: Path | None = None,
+    *,
+    background_override: str | None = None,
 ) -> bytes:
     """Build an editable FigMOL presentation deck directly from the active StudioEngine state."""
     cpx = engine.active_complex
@@ -700,7 +702,7 @@ def export_pptx_from_engine(
         spec, cpx, report, superposition_info=engine._active_superposition, active_diff=active_diff
     )
     cli_cmd = engine.build_equivalent_cli().replace(str(cpx.source_path), cpx.source_path.name)
-    bg_hex = (spec.postprocessing.background or "#FFFFFF").lstrip("#")
+    bg_hex = (background_override or spec.postprocessing.background or "#FFFFFF").lstrip("#")
     dark_mode = False
     if len(bg_hex) == 6:
         try:

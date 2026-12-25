@@ -40,7 +40,8 @@ BEZIER_K = 0.5522847498
 MAX_PNG_DIM = 12_000
 MAX_PNG_PIXELS = 64_000_000
 
-# Compact Standard-14 Adobe AFM advance widths (1/1000 em) for accurate pill/badge centering & wrapping
+# Standard-14 Adobe AFM advance widths (1/1000 em): exact Helvetica Regular AND Helvetica-Bold tables
+# so centered pills, right-aligned Table S1 columns, and wrapped paragraphs never drift across PDF viewers.
 _HELV_W: dict[str, int] = {
     " ": 278, "!": 278, '"': 355, "#": 556, "$": 556, "%": 889, "&": 667, "'": 191,
     "(": 333, ")": 333, "*": 389, "+": 584, ",": 278, "-": 333, ".": 278, "/": 278,
@@ -54,8 +55,27 @@ _HELV_W: dict[str, int] = {
     "h": 556, "i": 222, "j": 222, "k": 500, "l": 222, "m": 833, "n": 556, "o": 556,
     "p": 556, "q": 556, "r": 333, "s": 500, "t": 278, "u": 556, "v": 500, "w": 722,
     "x": 500, "y": 500, "z": 500, "{": 334, "|": 260, "}": 334, "~": 584,
-    "Å": 667, "²": 333, "°": 400, "·": 278, "×": 584, "é": 556, "ö": 556, "ü": 556,
-    "ä": 556, "±": 584, "µ": 576, "–": 556, "—": 1000, "…": 1000,
+    "Å": 667, "\u212b": 667, "²": 333, "³": 333, "°": 400, "·": 278, "×": 584, "÷": 584,
+    "é": 556, "è": 556, "ê": 556, "ë": 556, "ö": 556, "ü": 556, "ä": 556, "ñ": 556,
+    "ç": 500, "ß": 611, "±": 584, "µ": 576, "–": 556, "—": 1000, "…": 1000,
+    "’": 222, "‘": 222, "“": 333, "”": 333, "•": 350, "§": 556, "©": 737, "®": 737,
+}
+
+_HELV_BOLD_W: dict[str, int] = {
+    " ": 278, "!": 333, '"': 474, "#": 556, "$": 556, "%": 889, "&": 722, "'": 238,
+    "(": 333, ")": 333, "*": 389, "+": 584, ",": 278, "-": 333, ".": 278, "/": 278,
+    "0": 556, "1": 556, "2": 556, "3": 556, "4": 556, "5": 556, "6": 556, "7": 556,
+    "8": 556, "9": 556, ":": 333, ";": 333, "<": 584, "=": 584, ">": 584, "?": 611,
+    "@": 975, "A": 722, "B": 722, "C": 722, "D": 722, "E": 667, "F": 611, "G": 778,
+    "H": 722, "I": 278, "J": 556, "K": 722, "L": 611, "M": 833, "N": 722, "O": 778,
+    "P": 667, "Q": 778, "R": 722, "S": 667, "T": 611, "U": 722, "V": 667, "W": 944,
+    "X": 667, "Y": 667, "Z": 611, "[": 333, "\\": 278, "]": 333, "^": 584, "_": 556,
+    "`": 333, "a": 556, "b": 611, "c": 556, "d": 611, "e": 556, "f": 333, "g": 611,
+    "h": 611, "i": 278, "j": 278, "k": 556, "l": 278, "m": 889, "n": 611, "o": 611,
+    "p": 611, "q": 611, "r": 389, "s": 556, "t": 333, "u": 611, "v": 556, "w": 778,
+    "x": 556, "y": 556, "z": 500, "{": 389, "|": 280, "}": 389, "~": 584,
+    "Å": 722, "\u212b": 722, "²": 333, "³": 333, "°": 400, "·": 278, "×": 584, "÷": 584,
+    "é": 556, "ö": 611, "ü": 611, "ä": 556, "±": 584, "µ": 611, "–": 556, "—": 1000, "…": 1000,
 }
 
 # WinAnsi byte codes for common scientific characters (plus automatic cp1252 lookup for all Latin accents!)
@@ -209,16 +229,18 @@ def _pdf_unicode_string(text: str) -> str:
 
 
 def _char_width_em(ch: str, bold: bool = False) -> float:
-    scale = 1.04 if bold else 1.0
     if ch in _SYMBOL_MAP:
         return _SYMBOL_MAP[ch][1] / 1000.0
     if ch in _SUBSCRIPTS or ch in _SUPERSCRIPTS:
-        return 0.37 * scale
+        return 0.37 * (1.05 if bold else 1.0)
+    tbl = _HELV_BOLD_W if bold else _HELV_W
+    if ch in tbl:
+        return tbl[ch] / 1000.0
     if ch in _HELV_W:
-        return (_HELV_W[ch] / 1000.0) * scale
+        return (_HELV_W[ch] / 1000.0) * (1.05 if bold else 1.0)
     if ord(ch) > 127:
-        return 0.58 * scale
-    return 0.556 * scale
+        return 0.58 * (1.05 if bold else 1.0)
+    return 0.556 * (1.05 if bold else 1.0)
 
 
 def _measure_text_pt(text: str, fs_pt: float, bold: bool = False) -> float:
@@ -537,6 +559,7 @@ class _PdfBuilder:
         info_id = self.add_obj(
             (
                 f"<< /Title {_pdf_unicode_string(self._title)} "
+                f"/Subject (Layered Vector PDF 1.4 - Standard-14 Helvetica/Symbol + /ToUnicode CMap) "
                 f"/Creator (FigMOL v{__version__}) "
                 f"/Producer (FigMOL Pure-Python PDF 1.4 Vector Engine) "
                 f"/CreationDate ({now}) >>"
@@ -1283,9 +1306,16 @@ def compose_manuscript_sheet_pdf_bytes(
     for (fa, sa), name in svg_c.extgstates.items():
         gs_id = pdf.add_obj(f"<< /Type /ExtGState /ca {fa:.3f} /CA {sa:.3f} >>".encode("ascii"))
         gs_entries.append(f"/{name} {gs_id} 0 R")
+    ocg_prop_entries: list[str] = []
+    ocg_ids: list[int] = []
+    for _gid, (oc_name, disp_name) in svg_c.ocg_layers.items():
+        ocg_id = pdf.add_obj(f"<< /Type /OCG /Name {_pdf_unicode_string(disp_name)} >>".encode("ascii"))
+        ocg_ids.append(ocg_id)
+        ocg_prop_entries.append(f"/{oc_name} {ocg_id} 0 R")
     xobj_str = f"/XObject << {' '.join(xobj_entries)} >> " if xobj_entries else ""
     gs_str = f"/ExtGState << {' '.join(gs_entries)} >> " if gs_entries else ""
-    pages_draft.append((p1_ops, f"{xobj_str}{gs_str}"))
+    prop_str = f"/Properties << {' '.join(ocg_prop_entries)} >> " if ocg_prop_entries else ""
+    pages_draft.append((p1_ops, f"{xobj_str}{gs_str}{prop_str}"))
 
     if cap_spill:
         spill_ops, sy = _new_a4_page("Figure Caption (continued)", _wrap_text(title, content_w, 8.2))
@@ -1471,7 +1501,12 @@ def compose_manuscript_sheet_pdf_bytes(
 
     kids = " ".join(f"{pid} 0 R" for pid in page_ids)
     pdf.set_obj(pages_id, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii"))
-    pdf.set_obj(catalog_id, f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii"))
+    if ocg_ids:
+        refs = " ".join(f"{oid} 0 R" for oid in ocg_ids)
+        oc_props = f" /OCProperties << /OCGs [{refs}] /D << /ON [{refs}] /Order [{refs}] >> >>"
+    else:
+        oc_props = ""
+    pdf.set_obj(catalog_id, f"<< /Type /Catalog /Pages {pages_id} 0 R{oc_props} >>".encode("ascii"))
     return pdf.finish(catalog_id)
 
 
@@ -1482,6 +1517,7 @@ def export_publication_pdf_from_engine(
     *,
     include_sheet: bool = False,
     transparent_bg: bool | None = None,
+    background_override: str | None = None,
     out_path: Path | None = None,
 ) -> bytes:
     """Export either exact journal-dimension Vector PDF or multi-page A4 Manuscript Sheet PDF from StudioEngine."""
@@ -1492,7 +1528,7 @@ def export_publication_pdf_from_engine(
     report = engine._compute_interactions(spec, cpx)
     from figmol.compiler.mvs_compiler import generate_methods_snippet
 
-    bg_hex = spec.postprocessing.background or "#FFFFFF"
+    bg_hex = background_override or spec.postprocessing.background or "#FFFFFF"
     title = f"{cpx.source_path.stem} — Structural Interface Figure"
 
     if not include_sheet:

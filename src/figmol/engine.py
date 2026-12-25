@@ -200,6 +200,24 @@ class StudioEngine:
         self._active_superposition: dict[str, Any] | None = None
         self._active_diff: dict[str, Any] | None = None
         self._active_paper_doc: dict[str, Any] | None = None
+        self._paper_ground_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+
+    @staticmethod
+    def _normalize_bg_override(raw: str | None) -> str | None:
+        """Validate & normalize hex background overrides (#RGB, #RRGGBB, #RRGGBBAA -> #RRGGBB) at engine boundary."""
+        if raw is None or not str(raw).strip():
+            return None
+        s = str(raw).strip()
+        if not s.startswith("#"):
+            raise ValueError("background_override must be a hex color such as '#FFFFFF'.")
+        h = s[1:]
+        if len(h) == 3 and all(c in "0123456789abcdefABCDEF" for c in h):
+            h = "".join(c * 2 for c in h)
+        elif len(h) == 8 and all(c in "0123456789abcdefABCDEF" for c in h):
+            h = h[:6]
+        elif not (len(h) == 6 and all(c in "0123456789abcdefABCDEF" for c in h)):
+            raise ValueError("background_override must be a valid #RGB, #RRGGBB, or #RRGGBBAA hex color.")
+        return "#" + h.upper()
 
     @property
     def spec(self) -> FigureSpec:
@@ -218,11 +236,22 @@ class StudioEngine:
         partner_resname: str | None = None,
         mobile_path_or_id: str | None = None,
         assembly_mode: str = "asu",
+        *,
+        _keep_curated_paper: bool = False,
     ) -> dict[str, Any]:
         cpx = self.store.load(path_or_id, assembly_mode=assembly_mode)
         self._active_complex = cpx
         self._active_superposition = None
         self._active_diff = None
+        # Clear any curated paper unconditionally on external open_structure() (never rely on filename stem!)
+        # while keeping user-uploaded PDF / pasted text active so it immediately re-grounds on the new complex!
+        if (
+            not _keep_curated_paper
+            and self._active_paper_doc is not None
+            and self._active_paper_doc.get("source_kind") == "curated"
+        ):
+            self._active_paper_doc = None
+            self._paper_ground_cache = None
 
         # Choose sensible default template if none specified
         chosen_tpl = template_id
@@ -577,11 +606,20 @@ class StudioEngine:
         self.history.push(updated, f"Assembly {cpx.active_assembly_mode} ({tpl})")
         return self.build_view_payload()
 
-    def export_pptx_slide(self, figure_png_bytes: bytes, out_path: Path | None = None) -> bytes:
+    def export_pptx_slide(
+        self,
+        figure_png_bytes: bytes,
+        out_path: Path | None = None,
+        *,
+        background_override: str | None = None,
+    ) -> bytes:
         """Compile a native editable widescreen 16:9 PowerPoint (.pptx) deck for the active figure."""
         from figmol.compiler.pptx_exporter import export_pptx_from_engine
 
-        return export_pptx_from_engine(self, figure_png_bytes=figure_png_bytes, out_path=out_path)
+        bg_clean = self._normalize_bg_override(background_override)
+        return export_pptx_from_engine(
+            self, figure_png_bytes=figure_png_bytes, out_path=out_path, background_override=bg_clean
+        )
 
     def export_publication_pdf(
         self,
@@ -590,17 +628,20 @@ class StudioEngine:
         *,
         include_sheet: bool = False,
         transparent_bg: bool | None = None,
+        background_override: str | None = None,
         out_path: Path | None = None,
     ) -> bytes:
         """Compile a zero-GPL native vector Publication PDF (or A4 Manuscript Review Sheet PDF)."""
         from figmol.compiler.pdf_exporter import export_publication_pdf_from_engine
 
+        bg_clean = self._normalize_bg_override(background_override)
         return export_publication_pdf_from_engine(
             self,
             layer_3d_png=layer_3d_png,
             svg_text=svg_text,
             include_sheet=include_sheet,
             transparent_bg=transparent_bg,
+            background_override=bg_clean,
             out_path=out_path,
         )
 
@@ -611,12 +652,29 @@ class StudioEngine:
         active_stem = self._active_complex.source_path.stem if self._active_complex is not None else ""
         return list_curated_papers_meta(active_stem=active_stem, cache_dir=self.store.cache_dir)
 
-    def _ground_paper_doc(self, doc: dict[str, Any]) -> dict[str, Any]:
+    def _ground_paper_doc(self, doc: dict[str, Any], report: InteractionReport | None = None) -> dict[str, Any]:
         from figmol.science.paper_companion import ground_paper_on_complex
 
         cpx = self._active_complex
-        report = self._compute_interactions(self.spec, cpx) if cpx is not None else None
-        return ground_paper_on_complex(
+        spec = self.spec
+        cache_key = (
+            id(doc),
+            cpx.sha256 if cpx is not None else None,
+            cpx.active_assembly_mode if cpx is not None else None,
+            spec.receptor_chain,
+            tuple(spec.receptor_chains or ()),
+            spec.partner_chain,
+            tuple(spec.partner_chains or ()),
+            spec.partner_resname,
+            spec.partner_auth_seq,
+            spec.partner_icode,
+            spec.numbering,
+            spec.interactions.model_dump_json(),
+        )
+        if self._paper_ground_cache is not None and self._paper_ground_cache[0] == cache_key:
+            return self._paper_ground_cache[1]
+        eff_report = report if report is not None else (self._compute_interactions(spec, cpx) if cpx is not None else None)
+        grounded = ground_paper_on_complex(
             pages=doc["pages"],
             title=doc["title"],
             source_kind=doc["source_kind"],
@@ -627,10 +685,12 @@ class StudioEngine:
             citation=doc.get("citation"),
             doi=doc.get("doi"),
             cpx=cpx,
-            report=report,
-            numbering=self.spec.numbering,
+            report=eff_report,
+            numbering=spec.numbering,
             cache_dir=self.store.cache_dir,
         )
+        self._paper_ground_cache = (cache_key, grounded)
+        return grounded
 
     def analyze_paper_pdf(self, pdf_bytes: bytes, filename: str = "paper.pdf") -> dict[str, Any]:
         """Extract text from an uploaded PDF strictly in memory and ground entities/claims onto the active 3D complex."""
@@ -670,7 +730,7 @@ class StudioEngine:
 
         p = get_curated_paper(paper_id)
         if open_structure:
-            self.open_structure(p["pdb_id"], template_id=p.get("default_template"))
+            self.open_structure(p["pdb_id"], template_id=p.get("default_template"), _keep_curated_paper=True)
         doc = {
             "source_kind": "curated",
             "paper_id": p["paper_id"],
@@ -987,6 +1047,7 @@ class StudioEngine:
                 "palettes": {k: v["name"] for k, v in JOURNAL_PALETTES.items()},
                 "history": {"can_undo": self.history.can_undo, "can_redo": self.history.can_redo, "depth": self.history.depth},
                 "mod_db": self.mod_catalog.stats(),
+                "paper_analysis": self._ground_paper_doc(self._active_paper_doc) if self._active_paper_doc is not None else None,
             }
 
         cpx = self._active_complex
@@ -1069,6 +1130,7 @@ class StudioEngine:
                 "items": self.history.summary()[-12:],
             },
             "mod_db": self.mod_catalog.stats(),
+            "paper_analysis": self._ground_paper_doc(self._active_paper_doc, report=report) if self._active_paper_doc is not None else None,
         }
 
     def compose_svg_from_projections(
@@ -1077,10 +1139,12 @@ class StudioEngine:
         projected_overview: dict[str, list[float]] | None = None,
         inset_box_px: list[float] | None = None,
         dpi_override: int | None = None,
+        background_override: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """Generate exact co-registered pure editable vector SVG given Mol*-projected 2D coordinates."""
         if self._active_complex is None:
             raise RuntimeError("No structure loaded.")
+        bg_clean = self._normalize_bg_override(background_override)
         spec = self.spec
         cpx = self._active_complex
         report = self._compute_interactions(spec, cpx)
@@ -1097,6 +1161,7 @@ class StudioEngine:
             inset_box_px=inset_box_px,
             superposition_info=self._active_superposition,
             active_diff=self._active_diff,
+            background_override=bg_clean,
         )
 
     def select_residues_within(

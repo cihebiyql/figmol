@@ -166,6 +166,8 @@ class HeadlessRenderer:
         generate_preview: bool = True,
         include_pdf: bool = False,
         include_sheet_pdf: bool = False,
+        background_override: str | None = None,
+        transparent_bg: bool | None = None,
     ) -> dict[str, Any]:
         """Render publication 4-piece bundle: composite PNG, transparent 3D PNG, editable SVG, YAML/MVSJ/Methods."""
         if self.engine.active_complex is None:
@@ -174,6 +176,7 @@ class HeadlessRenderer:
         self._ensure_started()
         assert self._page is not None and self._port is not None
 
+        bg_clean = self.engine._normalize_bg_override(background_override)
         safe_dir = validate_safe_out_dir(str(out_dir))
         safe_stem = validate_safe_stem(stem)
         safe_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +186,9 @@ class HeadlessRenderer:
             api_base=f"http://127.0.0.1:{self._port}",
             auth_token=self._session_token,
         )
+        render_post = dict(payload["spec"]["postprocessing"])
+        if bg_clean:
+            render_post["background"] = bg_clean
 
         # 1. Render Layer A transparent 3D PNG(s) & collect EXACT Mol* camera projections
         primary_box = panel_boxes["primary"]
@@ -191,7 +197,7 @@ class HeadlessRenderer:
             """async (args) => await window.__figmolRenderPanel(args)""",
             {
                 "mvs": payload["mvs_primary"],
-                "postprocessing": payload["spec"]["postprocessing"],
+                "postprocessing": render_post,
                 "anchors": payload["anchors_3d"],
                 "width": p_w,
                 "height": p_h,
@@ -259,6 +265,7 @@ class HeadlessRenderer:
             projected_overview=projected_overview,
             inset_box_px=inset_box_px,
             dpi_override=dpi,
+            background_override=bg_clean,
         )
         path_svg = safe_child_path(safe_dir, f"{safe_stem}_annotations.svg")
         path_svg.write_text(svg_text, encoding="utf-8")
@@ -272,8 +279,8 @@ class HeadlessRenderer:
         if layer_svg.size != (total_w, total_h):
             layer_svg = layer_svg.resize((total_w, total_h), Image.Resampling.LANCZOS)
 
-        # 4. Composite Layer A + Layer B onto pure background (or transparent)
-        bg_hex = self.engine.spec.postprocessing.background.lstrip("#")
+        # 4. Composite Layer A + Layer B onto effective background (honoring Print-Ready White override!)
+        bg_hex = (bg_clean or self.engine.spec.postprocessing.background).lstrip("#")
         if len(bg_hex) == 6:
             bg_rgb = (int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16), 255)
         else:
@@ -304,11 +311,25 @@ class HeadlessRenderer:
         if include_pdf or include_sheet_pdf:
             if include_pdf:
                 pdf_p = safe_child_path(safe_dir, f"{safe_stem}.pdf")
-                self.engine.export_publication_pdf(layer_3d, svg_text, include_sheet=False, out_path=pdf_p)
+                self.engine.export_publication_pdf(
+                    layer_3d,
+                    svg_text,
+                    include_sheet=False,
+                    transparent_bg=transparent_bg,
+                    background_override=bg_clean,
+                    out_path=pdf_p,
+                )
                 pdf_paths["publication_pdf"] = str(pdf_p)
             if include_sheet_pdf:
                 sheet_p = safe_child_path(safe_dir, f"{safe_stem}_sheet.pdf")
-                self.engine.export_publication_pdf(layer_3d, svg_text, include_sheet=True, out_path=sheet_p)
+                self.engine.export_publication_pdf(
+                    layer_3d,
+                    svg_text,
+                    include_sheet=True,
+                    transparent_bg=False,
+                    background_override=bg_clean,
+                    out_path=sheet_p,
+                )
                 pdf_paths["manuscript_sheet_pdf"] = str(sheet_p)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)

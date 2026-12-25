@@ -48,7 +48,7 @@ import { InteractiveLabelOverlay } from './VectorOverlayStage';
 import { Interactive2DPanel } from './Interactive2DPanel';
 import { SequenceStrip } from './SequenceStrip';
 import { AppearanceDrawer } from './AppearanceDrawer';
-import type { StudioToolTab } from './StudioToolsDrawer';
+import type { StudioAutoRunRequest, StudioToolTab } from './StudioToolsDrawer';
 import {
   DEFAULT_MOD_GOAL,
   IS_MAC,
@@ -91,6 +91,8 @@ export function StudioApp() {
   const [drawer, setDrawer] = useState<ActiveDrawer>(null);
   const [studioTab, setStudioTab] = useState<StudioToolTab>('lint');
   const [studioDiffTarget, setStudioDiffTarget] = useState<string>('');
+  const [studioAutoRunReq, setStudioAutoRunReq] = useState<StudioAutoRunRequest | null>(null);
+  const autoRunSeqRef = useRef<number>(0);
   const drawerRef = useRef<ActiveDrawer>(null);
   const [nlText, setNlText] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -103,6 +105,7 @@ export function StudioApp() {
   const [paperMode, setPaperMode] = useState<boolean>(false);
   const [paperBusy, setPaperBusy] = useState<boolean>(false);
   const [paperData, setPaperData] = useState<PaperAnalysisResult | null>(null);
+  const [paperDocSeq, setPaperDocSeq] = useState<number>(0);
   const [curatedPapers, setCuratedPapers] = useState<CuratedPaperItem[]>([]);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [paperSplitPct, setPaperSplitPct] = useState<number>(43);
@@ -183,6 +186,9 @@ export function StudioApp() {
     latestStateRef.current = state;
     if (state?.spec?.layout?.dpi) {
       setExportDpi(state.spec.layout.dpi);
+    }
+    if (state && Object.prototype.hasOwnProperty.call(state, 'paper_analysis')) {
+      setPaperData(state.paper_analysis ?? null);
     }
   }, [state]);
 
@@ -567,17 +573,8 @@ export function StudioApp() {
     };
   }, []);
 
-  // Auto-reground active paper whenever structure / chains / numbering / assembly changes
-  const paperRegroundKey = `${state?.inspect?.sha256 ?? ''}:${state?.inspect?.active_assembly_mode ?? ''}:${state?.spec.receptor_chain ?? ''}:${state?.spec.partner_chain ?? ''}:${state?.spec.partner_resname ?? ''}:${state?.spec.numbering ?? ''}`;
-  useEffect(() => {
-    if (!paperData) return;
-    studioApi
-      .regroundPaper()
-      .then((res) => {
-        if (res.active && res.paper) setPaperData(res.paper);
-      })
-      .catch(() => {});
-  }, [paperRegroundKey]);
+  // Note: StudioStatePayload now carries cached, atomically synced `paper_analysis` from StudioEngine,
+  // eliminating redundant uncancelled `/api/paper/reground` calls and async race conditions!
 
   const handleUploadPaperPdf = async (file: File) => {
     setPaperMode(true);
@@ -587,6 +584,7 @@ export function StudioApp() {
     const nextUrl = URL.createObjectURL(file);
     pdfBlobUrlRef.current = nextUrl;
     setPdfBlobUrl(nextUrl);
+    setPaperDocSeq((s) => s + 1);
     try {
       const res = await studioApi.analyzePaperPdf(file);
       setPaperData(res);
@@ -606,9 +604,15 @@ export function StudioApp() {
     setPaperMode(true);
     setDrawer(null);
     setPaperBusy(true);
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = null;
+      setPdfBlobUrl(null);
+    }
     try {
       const res = await studioApi.analyzePaperText(text, title);
       setPaperData(res);
+      setPaperDocSeq((s) => s + 1);
       flash(
         lang === 'zh'
           ? `已验真摘录 · ${res.summary.claims_confirmed}/${res.summary.claims_total} 条论断获 3D 实证`
@@ -636,6 +640,7 @@ export function StudioApp() {
       const res = await studioApi.openCuratedPaper(paperId, true);
       if (res.state) setState(res.state);
       setPaperData(res.paper);
+      setPaperDocSeq((s) => s + 1);
       flash(
         lang === 'zh'
           ? `已打开经典论文 PDB ${paperId} · ${res.paper.summary.claims_confirmed} 条原文论断获 3D 实证`
@@ -881,6 +886,7 @@ export function StudioApp() {
 
   const captureCompositeFigure = async (
     dpiTarget: number,
+    backgroundOverride?: string | null,
   ): Promise<{ dataUrl: string; layer3dDataUrl: string; svg: string }> => {
     if (!state?.loaded || !primaryCoreRef.current) {
       throw new Error('No loaded structure');
@@ -895,36 +901,58 @@ export function StudioApp() {
     const pX = pBox ? Math.round(pBox[0] * scale) : 0;
     const pY = pBox ? Math.round(pBox[1] * scale) : 0;
 
-    const b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
-    const proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
+    // For Print-Ready White exports from Obsidian Dark mode, temporarily apply white background to Mol*
+    // so cameraFog and Goodsell/silhouette ink outlines match white paper instead of baking dark navy fog!
+    const needTempPost =
+      Boolean(backgroundOverride) &&
+      (backgroundOverride || '').toUpperCase() !== (state.spec.postprocessing.background || '#FFFFFF').toUpperCase();
+    const capturePost = needTempPost
+      ? { ...state.spec.postprocessing, background: backgroundOverride! }
+      : state.spec.postprocessing;
 
+    let b64 = '';
+    let proj: Record<string, number[]> = {};
     let b64Ov: string | null = null;
     let projOv: Record<string, number[]> | undefined;
     let insetBoxPx: number[] | undefined;
-    if (oBox && state.mvs_overview && state.mvs_primary) {
-      const oW = Math.round(oBox[2] * scale);
-      const oH = Math.round(oBox[3] * scale);
-      const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
-      try {
-        mvsLoadingRef.current = true;
-        await primaryCoreRef.current.loadMVS(state.mvs_overview, state.spec.postprocessing, true, null);
-        b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
-        projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
-        const corners = Object.entries(projOv)
-          .filter(([k]) => k.startsWith('pocket_corner_'))
-          .map(([, v]) => v);
-        if (corners.length >= 2) {
-          const xs = corners.map((c) => c[0]);
-          const ys = corners.map((c) => c[1]);
-          const x0 = Math.max(8, Math.min(...xs) - 10);
-          const y0 = Math.max(8, Math.min(...ys) - 10);
-          const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
-          const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
-          insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
+
+    try {
+      if (needTempPost) {
+        primaryCoreRef.current.applyVisualStyle(capturePost, true);
+        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      }
+      b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
+      proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
+
+      if (oBox && state.mvs_overview && state.mvs_primary) {
+        const oW = Math.round(oBox[2] * scale);
+        const oH = Math.round(oBox[3] * scale);
+        const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
+        try {
+          mvsLoadingRef.current = true;
+          await primaryCoreRef.current.loadMVS(state.mvs_overview, capturePost, true, null);
+          b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
+          projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
+          const corners = Object.entries(projOv)
+            .filter(([k]) => k.startsWith('pocket_corner_'))
+            .map(([, v]) => v);
+          if (corners.length >= 2) {
+            const xs = corners.map((c) => c[0]);
+            const ys = corners.map((c) => c[1]);
+            const x0 = Math.max(8, Math.min(...xs) - 10);
+            const y0 = Math.max(8, Math.min(...ys) - 10);
+            const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
+            const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
+            insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
+          }
+        } finally {
+          await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
+          mvsLoadingRef.current = false;
         }
-      } finally {
-        await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
-        mvsLoadingRef.current = false;
+      }
+    } finally {
+      if (needTempPost) {
+        primaryCoreRef.current.applyVisualStyle(state.spec.postprocessing, false);
       }
     }
 
@@ -933,6 +961,7 @@ export function StudioApp() {
       projected_overview: projOv,
       inset_box_px: insetBoxPx,
       dpi_override: dpiTarget,
+      background_override: backgroundOverride ?? null,
     });
 
     const loadImg = (src: string) =>
@@ -963,7 +992,7 @@ export function StudioApp() {
     off.height = totalH;
     const ctx = off.getContext('2d');
     if (!ctx) throw new Error('2D canvas unavailable');
-    ctx.fillStyle = state.spec.postprocessing.background || '#FFFFFF';
+    ctx.fillStyle = backgroundOverride || state.spec.postprocessing.background || '#FFFFFF';
     ctx.fillRect(0, 0, totalW, totalH);
     ctx.drawImage(off3d, 0, 0);
     const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
@@ -977,19 +1006,22 @@ export function StudioApp() {
     return { dataUrl: off.toDataURL('image/png'), layer3dDataUrl, svg };
   };
 
-  const handleDownloadPdf = async (includeSheet: boolean, transparentBg?: boolean) => {
+  const handleDownloadPdf = async (includeSheet: boolean, transparentBg?: boolean, printWhite?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { layer3dDataUrl, svg } = await captureCompositeFigure(exportDpi);
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { layer3dDataUrl, svg } = await captureCompositeFigure(exportDpi, bgOver);
       const base = state.inspect?.sha256.slice(0, 8) ?? 'figmol';
-      const stem = includeSheet ? `${base}_manuscript_sheet` : `${base}_vector_${exportDpi}dpi`;
+      const tag = printWhite ? '_printwhite' : '';
+      const stem = includeSheet ? `${base}_manuscript_sheet${tag}` : `${base}_vector_${exportDpi}dpi${tag}`;
       const pdfBlob = await studioApi.exportPdf({
         layer_3d_png_base64: layer3dDataUrl,
         svg,
         stem,
         include_sheet: includeSheet,
         transparent_bg: transparentBg,
+        background_override: bgOver,
       });
       const url = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
@@ -1000,11 +1032,11 @@ export function StudioApp() {
       flash(
         includeSheet
           ? lang === 'zh'
-            ? `已导出 A4 论文审稿单 PDF（${exportDpi} DPI 物理尺寸主图 + 分页附表 S1 + 完整 Methods）`
-            : `Exported A4 Manuscript Review Sheet PDF (${stem}.pdf · ${exportDpi} DPI)`
+            ? `已导出 A4 论文审稿单 PDF（${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''} · 分页附表 S1 + 完整 Methods）`
+            : `Exported A4 Manuscript Review Sheet PDF (${stem}.pdf · ${exportDpi} DPI${printWhite ? ' · Print White' : ''})`
           : lang === 'zh'
-            ? `已导出期刊矢量叠加 PDF (${exportDpi} DPI · Illustrator 分层可编辑)`
-            : `Exported Publication Vector PDF (${stem}.pdf · ${exportDpi} DPI)`,
+            ? `已导出期刊矢量叠加 PDF (${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''} · Illustrator 分层可编辑)`
+            : `Exported Publication Vector PDF (${stem}.pdf · ${exportDpi} DPI${printWhite ? ' · Print White' : ''})`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -1013,27 +1045,29 @@ export function StudioApp() {
     }
   };
 
-  const handleDownload3DAndSvg = async () => {
+  const handleDownload3DAndSvg = async (printWhite?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { dataUrl, svg } = await captureCompositeFigure(exportDpi);
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { dataUrl, svg } = await captureCompositeFigure(exportDpi, bgOver);
+      const tag = printWhite ? '_printwhite' : '';
       const compA = document.createElement('a');
       compA.href = dataUrl;
-      compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi.png`;
+      compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi${tag}.png`;
       compA.click();
 
       const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const b = document.createElement('a');
       b.href = url;
-      b.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_annotations.svg`;
+      b.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_annotations${tag}.svg`;
       b.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       flash(
         lang === 'zh'
-          ? `已导出完整 a+b 合成论文图 PNG + 同坐标矢量 SVG (${exportDpi} DPI)`
-          : `Exported complete a+b composite PNG + editable SVG (${exportDpi} DPI)`,
+          ? `已导出完整 a+b 合成论文图 PNG + 同坐标矢量 SVG (${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''})`
+          : `Exported complete a+b composite PNG + editable SVG (${exportDpi} DPI${printWhite ? ' · Print White' : ''})`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -1042,13 +1076,15 @@ export function StudioApp() {
     }
   };
 
-  const handleDownloadPptx = async () => {
+  const handleDownloadPptx = async (printWhite?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { dataUrl } = await captureCompositeFigure(220);
-      const stem = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_slides`;
-      const pptxBlob = await studioApi.exportPptx(dataUrl, stem);
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { dataUrl } = await captureCompositeFigure(220, bgOver);
+      const tag = printWhite ? '_printwhite' : '';
+      const stem = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_slides${tag}`;
+      const pptxBlob = await studioApi.exportPptx(dataUrl, stem, bgOver);
       const url = URL.createObjectURL(pptxBlob);
       const a = document.createElement('a');
       a.href = url;
@@ -1057,8 +1093,8 @@ export function StudioApp() {
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       flash(
         lang === 'zh'
-          ? `已导出可编辑 PowerPoint (${stem}.pptx)，含矢量附表 S1 与 Methods 演讲者备注`
-          : `Exported editable PowerPoint (${stem}.pptx) with Table S1 & Methods notes`,
+          ? `已导出可编辑 PowerPoint (${stem}.pptx${printWhite ? ' · 印刷白底' : ''})，含矢量附表 S1 与 Methods 演讲者备注`
+          : `Exported editable PowerPoint (${stem}.pptx${printWhite ? ' · Print White' : ''}) with Table S1 & Methods notes`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -1797,6 +1833,7 @@ export function StudioApp() {
                 <PaperCompanionPane
                   lang={lang}
                   paper={paperData}
+                  docSeq={paperDocSeq}
                   curatedPapers={curatedPapers}
                   pdfBlobUrl={pdfBlobUrl}
                   busy={paperBusy}
@@ -1837,6 +1874,20 @@ export function StudioApp() {
                       .applyPatch('Clear paper residue highlight', { layers: { custom_selections: nextSel } })
                       .then(setState)
                       .catch(() => {});
+                  }}
+                  onInspectSiteTool={(res, tool) => {
+                    if (res.chain && res.auth_seq_id !== null && res.auth_seq_id !== undefined) {
+                      void handleFocusResidue(res.chain, res.auth_seq_id, res.coord ?? undefined, res.icode);
+                    }
+                    if (tool === 'mod' && res.chain && res.auth_seq_id !== null && res.auth_seq_id !== undefined) {
+                      setDrawer('science');
+                      void runModAdvisor(res.chain, res.auth_seq_id);
+                    } else if (tool === 'lint' || tool === 'dev') {
+                      setStudioTab(tool);
+                      autoRunSeqRef.current += 1;
+                      setStudioAutoRunReq({ id: autoRunSeqRef.current, tab: tool, chain: res.chain ?? null });
+                      setDrawer('studio');
+                    }
                   }}
                   onClose={() => setPaperMode(false)}
                 />
@@ -2284,6 +2335,8 @@ export function StudioApp() {
                 lang={lang}
                 initialTab={studioTab}
                 initialDiffTarget={studioDiffTarget}
+                autoRunRequest={studioAutoRunReq}
+                onAutoRunConsumed={(id) => setStudioAutoRunReq((cur) => (cur?.id === id ? null : cur))}
                 benchmarks={benchmarks}
                 onFocusResidue={(ch, seq, coord) => handleFocusResidue(ch, seq, coord)}
                 onStateChange={setState}
@@ -3012,9 +3065,9 @@ export function StudioApp() {
                     studioApi.applyPatch(`DPI ${d}`, { layout: { dpi: d } }).then(setState).catch(() => {});
                   }
                 }}
-                onDownload3DAndSvg={handleDownload3DAndSvg}
-                onDownloadPdf={(sheet, transparentBg) => void handleDownloadPdf(sheet, transparentBg)}
-                onDownloadPptx={handleDownloadPptx}
+                onDownload3DAndSvg={(printWhite) => void handleDownload3DAndSvg(printWhite)}
+                onDownloadPdf={(sheet, transparentBg, printWhite) => void handleDownloadPdf(sheet, transparentBg, printWhite)}
+                onDownloadPptx={(printWhite) => void handleDownloadPptx(printWhite)}
                 onRecordTurntable={handleRecordTurntable}
                 onDownloadStandaloneHtml={handleDownloadStandaloneHtml}
                 onContactsTable={handleContactsTable}

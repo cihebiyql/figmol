@@ -453,4 +453,5 @@ export interface StudioStatePayload {
     merged_modifications?: number;
     scout_methods?: number;
   };
+  paper_analysis?: PaperAnalysisResult | null;
 }

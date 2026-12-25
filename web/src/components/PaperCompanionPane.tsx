@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BookOpen,
   CheckCircle2,
@@ -8,8 +9,10 @@ import {
   Crosshair,
   ExternalLink,
   FileText,
+  FlaskConical,
   Highlighter,
   Loader2,
+  ShieldCheck,
   Sparkles,
   Upload,
   X,
@@ -22,6 +25,7 @@ export type PaperSubTab = 'pdf' | 'digest' | 'library';
 interface Props {
   lang: Lang;
   paper: PaperAnalysisResult | null;
+  docSeq: number;
   curatedPapers: CuratedPaperItem[];
   pdfBlobUrl: string | null;
   busy: boolean;
@@ -34,12 +38,14 @@ interface Props {
   onHoverResidue: (res: { chain: string; authSeq: number; icode?: string } | null) => void;
   onHighlightResidues: (residues: string[], label: string) => void;
   onClearHighlight: () => void;
+  onInspectSiteTool?: (res: PaperResidueMention, tool: 'lint' | 'dev' | 'mod') => void;
   onClose: () => void;
 }
 
 export function PaperCompanionPane({
   lang,
   paper,
+  docSeq,
   curatedPapers,
   pdfBlobUrl,
   busy,
@@ -52,30 +58,130 @@ export function PaperCompanionPane({
   onHoverResidue,
   onHighlightResidues,
   onClearHighlight,
+  onInspectSiteTool,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<PaperSubTab>(pdfBlobUrl ? 'pdf' : paper ? 'digest' : 'library');
   const [pdfPage, setPdfPage] = useState<number>(1);
   const [stripExpanded, setStripExpanded] = useState<boolean>(false);
+  const [selectedSiteKey, setSelectedSiteKey] = useState<string | null>(null);
   const [pasteTitle, setPasteTitle] = useState<string>('');
   const [pasteText, setPasteText] = useState<string>('');
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  // Switch automatically to the best tab whenever a new PDF or digest arrives
+  // Switch tab strictly on explicit document change (docSeq) or when paper is cleared to null (never kick out during live regrounding!)
   React.useEffect(() => {
+    setSelectedSiteKey(null);
     if (pdfBlobUrl) {
       setTab('pdf');
       setPdfPage(1);
     } else if (paper) {
       setTab('digest');
+    } else {
+      setTab('library');
     }
-  }, [pdfBlobUrl, paper?.title, paper?.paper_id]);
+  }, [docSeq]);
+
+  // Safety guard: if backend cleared a curated paper (paper -> null) while viewing digest, fall back cleanly to library
+  React.useEffect(() => {
+    if (!paper && tab === 'digest') {
+      setTab('library');
+      setSelectedSiteKey(null);
+    }
+    if (!pdfBlobUrl && tab === 'pdf') {
+      setTab(paper ? 'digest' : 'library');
+    }
+  }, [paper, pdfBlobUrl, tab]);
 
   const residueMap = useMemo(() => {
     const m = new Map<string, PaperResidueMention>();
     for (const r of paper?.residues ?? []) m.set(r.key, r);
     return m;
   }, [paper]);
+
+  const selectedSite = selectedSiteKey ? residueMap.get(selectedSiteKey) ?? null : null;
+
+  const selectAndFlyResidue = (r: PaperResidueMention) => {
+    setSelectedSiteKey(r.key);
+    if (r.chain && r.auth_seq_id !== null && r.auth_seq_id !== undefined) {
+      onFocusResidue(r.chain, r.auth_seq_id, r.coord ?? undefined, r.icode);
+    }
+  };
+
+  const renderSiteActionCard = () => {
+    if (!selectedSite || !selectedSite.chain || selectedSite.auth_seq_id === null || selectedSite.auth_seq_id === undefined) {
+      return null;
+    }
+    return (
+      <div
+        data-testid="paper-site-action-card"
+        className="p-2.5 rounded-xl bg-[var(--fm-bg-surface)] border border-[var(--fm-accent)]/40 shadow-[var(--fm-shadow-float)] space-y-2 figmol-fade-in"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11.5px] font-bold fm-mono text-[var(--fm-ink-primary)]">{selectedSite.key}</span>
+              <span className="text-[10.5px] fm-mono text-[var(--fm-accent-ink)]">
+                → {selectedSite.chain}:{selectedSite.structure_resname}
+                {selectedSite.auth_seq_id}
+                {selectedSite.icode ?? ''}
+              </span>
+              {selectedSite.is_mutation && (
+                <span className="px-1.5 py-0.25 rounded-full bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border border-[var(--fm-special-border)] text-[9.5px] font-semibold">
+                  {lang === 'zh' ? '突变位点' : 'Mutation'}
+                </span>
+              )}
+            </div>
+            {(selectedSite.note || selectedSite.contacts[0]) && (
+              <div className="text-[10.5px] text-[var(--fm-ink-secondary)] mt-0.5 leading-snug">
+                {selectedSite.note ?? selectedSite.contacts.map((c) => c.badge).slice(0, 2).join(' · ')}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label={lang === 'zh' ? '收起位点卡片' : 'Dismiss site card'}
+            title={lang === 'zh' ? '收起位点卡片' : 'Dismiss site card'}
+            onClick={() => setSelectedSiteKey(null)}
+            className="p-0.5 rounded text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        {onInspectSiteTool && (
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              data-testid="paper-site-tool-lint"
+              onClick={() => onInspectSiteTool(selectedSite, 'lint')}
+              className="flex-1 min-w-[82px] py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[10.5px] font-semibold text-[var(--fm-ink-primary)] inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer transition"
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              {lang === 'zh' ? '结构冲突' : 'StructLint'}
+            </button>
+            <button
+              type="button"
+              data-testid="paper-site-tool-dev"
+              onClick={() => onInspectSiteTool(selectedSite, 'dev')}
+              className="flex-1 min-w-[82px] py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[10.5px] font-semibold text-[var(--fm-ink-primary)] inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer transition"
+            >
+              <Activity className="w-3 h-3 shrink-0" />
+              {lang === 'zh' ? '成药性' : 'Develop.'}
+            </button>
+            <button
+              type="button"
+              data-testid="paper-site-tool-mod"
+              onClick={() => onInspectSiteTool(selectedSite, 'mod')}
+              className="flex-1 min-w-[82px] py-1.5 px-2 rounded-lg bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white text-[10.5px] font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer transition"
+            >
+              <FlaskConical className="w-3 h-3 shrink-0" />
+              {lang === 'zh' ? '修饰顾问' : 'Mod Adv.'}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const allMappedTokens = useMemo(() => {
     const out: string[] = [];
@@ -114,7 +220,7 @@ export function PaperCompanionPane({
           key={`s-${idx}`}
           type="button"
           disabled={!canFly}
-          onClick={() => canFly && r && onFocusResidue(r.chain!, r.auth_seq_id!, r.coord ?? undefined, r.icode)}
+          onClick={() => canFly && r && selectAndFlyResidue(r)}
           onMouseEnter={() => canFly && r && onHoverResidue({ chain: r.chain!, authSeq: r.auth_seq_id!, icode: r.icode })}
           onMouseLeave={() => onHoverResidue(null)}
           title={
@@ -192,7 +298,11 @@ export function PaperCompanionPane({
 
       {/* Segmented Navigation Track */}
       <div className="px-3 py-2 border-b border-[var(--fm-border-hairline)] shrink-0 flex items-center justify-between gap-2">
-        <div className="flex-1 grid grid-cols-3 gap-0.5 p-0.5 rounded-xl bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold">
+        <div
+          role="tablist"
+          aria-label={lang === 'zh' ? '论文伴读视图切换' : 'Paper Companion Views'}
+          className="flex-1 grid grid-cols-3 gap-0.5 p-0.5 rounded-xl bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold"
+        >
           {(
             [
               ['pdf', lang === 'zh' ? 'PDF 原文' : 'PDF View', !pdfBlobUrl],
@@ -202,6 +312,9 @@ export function PaperCompanionPane({
           ).map(([k, lbl, dis]) => (
             <button
               key={k}
+              type="button"
+              role="tab"
+              aria-selected={tab === k}
               data-testid={`paper-tab-${k}`}
               disabled={dis}
               onClick={() => setTab(k)}
@@ -263,18 +376,23 @@ export function PaperCompanionPane({
                 </span>
               </button>
               {stripExpanded && (
-                <div className="px-3 pb-3 max-h-44 overflow-y-auto space-y-2 border-t border-[var(--fm-border-hairline)] pt-2">
+                <div className="px-3 pb-3 max-h-60 overflow-y-auto space-y-2 border-t border-[var(--fm-border-hairline)] pt-2">
                   <div className="flex flex-wrap gap-1.5">
                     {paper.residues.slice(0, 18).map((r) => {
                       const canFly = Boolean(r.chain && r.auth_seq_id !== null && r.auth_seq_id !== undefined);
+                      const isSel = selectedSiteKey === r.key;
                       return (
                         <button
                           key={r.key}
                           disabled={!canFly}
-                          onClick={() => canFly && onFocusResidue(r.chain!, r.auth_seq_id!, r.coord ?? undefined, r.icode)}
+                          onClick={() => canFly && selectAndFlyResidue(r)}
                           onMouseEnter={() => canFly && onHoverResidue({ chain: r.chain!, authSeq: r.auth_seq_id!, icode: r.icode })}
                           onMouseLeave={() => onHoverResidue(null)}
-                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)] text-[10.5px] fm-mono fm-num cursor-pointer disabled:opacity-40 transition"
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] fm-mono fm-num cursor-pointer disabled:opacity-40 transition ${
+                            isSel
+                              ? 'bg-[var(--fm-bg-active-soft)] border-[var(--fm-accent)] ring-1 ring-[var(--fm-accent)]/30'
+                              : 'bg-[var(--fm-bg-surface)] border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)]'
+                          }`}
                         >
                           <span className={`w-1.5 h-1.5 rounded-full ${statusDot(r.status)}`} />
                           <span className="font-semibold text-[var(--fm-ink-primary)]">{r.key}</span>
@@ -283,6 +401,7 @@ export function PaperCompanionPane({
                       );
                     })}
                   </div>
+                  {renderSiteActionCard()}
                 </div>
               )}
             </div>
@@ -290,8 +409,9 @@ export function PaperCompanionPane({
         </div>
       )}
 
-      {/* VIEW 2: EDITORIAL FACT-CHECK DIGEST */}
+      {/* VIEW 2: EDITORIAL FACT-CHECK DIGEST (sticky bottom site diagnostic bar stays in view even when scrolled!) */}
       {tab === 'digest' && paper && (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-xs">
           {/* Paper Meta Header Card */}
           <div className="p-3 rounded-xl bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] shadow-[var(--fm-shadow-xs)] space-y-2">
@@ -378,16 +498,23 @@ export function PaperCompanionPane({
               <div className="flex flex-wrap gap-1.5">
                 {paper.residues.slice(0, 28).map((r) => {
                   const canFly = Boolean(r.chain && r.auth_seq_id !== null && r.auth_seq_id !== undefined);
+                  const isSel = selectedSiteKey === r.key;
                   return (
                     <button
                       key={r.key}
                       data-testid={`paper-res-${r.key}`}
                       disabled={!canFly}
-                      onClick={() => canFly && onFocusResidue(r.chain!, r.auth_seq_id!, r.coord ?? undefined, r.icode)}
+                      onClick={() => canFly && selectAndFlyResidue(r)}
                       onMouseEnter={() => canFly && onHoverResidue({ chain: r.chain!, authSeq: r.auth_seq_id!, icode: r.icode })}
                       onMouseLeave={() => onHoverResidue(null)}
                       title={r.note ?? r.contacts[0]?.badge ?? r.status}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)] text-[11px] fm-mono fm-num cursor-pointer disabled:opacity-40 transition"
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] fm-mono fm-num cursor-pointer disabled:opacity-40 transition ${
+                        isSel
+                          ? 'bg-[var(--fm-bg-active-soft)] border-[var(--fm-accent)] ring-1 ring-[var(--fm-accent)]/30'
+                          : r.is_mutation
+                            ? 'bg-[var(--fm-special-bg)] border-[var(--fm-special-border)] hover:border-[var(--fm-accent)]'
+                            : 'bg-[var(--fm-bg-surface)] border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)]'
+                      }`}
                     >
                       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDot(r.status)}`} />
                       <span className="font-semibold text-[var(--fm-ink-primary)]">{r.key}</span>
@@ -474,7 +601,8 @@ export function PaperCompanionPane({
                   {firstRes && (
                     <div className="flex items-center gap-2 pt-0.5">
                       <button
-                        onClick={() => onFocusResidue(firstRes.chain!, firstRes.auth_seq_id!, firstRes.coord ?? undefined, firstRes.icode)}
+                        type="button"
+                        onClick={() => selectAndFlyResidue(firstRes)}
                         className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--fm-accent-ink)] hover:underline cursor-pointer"
                       >
                         <Crosshair className="w-3 h-3" />
@@ -486,6 +614,12 @@ export function PaperCompanionPane({
               );
             })}
           </div>
+        </div>
+        {selectedSite && (
+          <div className="shrink-0 p-2.5 border-t border-[var(--fm-border-hairline)] bg-[var(--fm-bg-chrome)]">
+            {renderSiteActionCard()}
+          </div>
+        )}
         </div>
       )}
 

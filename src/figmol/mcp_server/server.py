@@ -8,6 +8,8 @@ import shutil
 import sys
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,7 @@ MAX_MCP_SESSIONS = 32
 
 
 class _SessionPool:
-    """Thread-safe bounded per-session StudioEngine + HeadlessRenderer registry with per-session RLocks & LRU eviction."""
+    """Thread-safe bounded per-session StudioEngine + HeadlessRenderer registry with active-pinning RLocks & LRU eviction."""
 
     def __init__(self, max_sessions: int = MAX_MCP_SESSIONS) -> None:
         self._pool_lock = threading.Lock()
@@ -33,6 +35,7 @@ class _SessionPool:
         self._session_locks: OrderedDict[str, threading.RLock] = OrderedDict()
         self._engines: OrderedDict[str, StudioEngine] = OrderedDict()
         self._renderers: OrderedDict[str, HeadlessRenderer] = OrderedDict()
+        self._in_use: dict[str, int] = {}
 
     def _validate_id(self, session_id: str) -> str:
         sid = str(session_id or "default").strip() or "default"
@@ -46,22 +49,44 @@ class _SessionPool:
         if sid in self._engines:
             self._engines.move_to_end(sid)
         while len(self._session_locks) > self._max_sessions:
-            evict_id = next((k for k in self._session_locks if k != "default" and k != sid), None)
+            # NEVER evict `"default"`, current `sid`, or ANY session currently holding its lock (`_in_use > 0`)!
+            evict_id = next(
+                (k for k in self._session_locks if k != "default" and k != sid and self._in_use.get(k, 0) == 0),
+                None,
+            )
             if evict_id is None:
                 break
             self._session_locks.pop(evict_id, None)
             self._engines.pop(evict_id, None)
             self._renderers.pop(evict_id, None)
+            self._in_use.pop(evict_id, None)
 
-    def lock(self, session_id: str = "default") -> threading.RLock:
+    def lock(self, session_id: str = "default") -> Any:
+        """Validate session_id eagerly and return a context manager that acquires & pins the per-session RLock."""
         sid = self._validate_id(session_id)
-        with self._pool_lock:
-            lk = self._session_locks.get(sid)
-            if lk is None:
-                lk = threading.RLock()
-                self._session_locks[sid] = lk
-            self._touch_and_evict_locked(sid)
-            return lk
+
+        @contextmanager
+        def _pin_and_lock() -> Iterator[None]:
+            with self._pool_lock:
+                lk = self._session_locks.get(sid)
+                if lk is None:
+                    lk = threading.RLock()
+                    self._session_locks[sid] = lk
+                self._in_use[sid] = self._in_use.get(sid, 0) + 1
+                self._touch_and_evict_locked(sid)
+            try:
+                with lk:
+                    yield
+            finally:
+                with self._pool_lock:
+                    rem = self._in_use.get(sid, 1) - 1
+                    if rem <= 0:
+                        self._in_use.pop(sid, None)
+                    else:
+                        self._in_use[sid] = rem
+                    self._touch_and_evict_locked(sid)
+
+        return _pin_and_lock()
 
     def engine(self, session_id: str = "default") -> StudioEngine:
         sid = self._validate_id(session_id)
@@ -505,6 +530,8 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         stem: str = "figmol_figure",
         dpi: int | None = None,
         include_sheet: bool = False,
+        background_override: str | None = None,
+        transparent_bg: bool | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Render the active figure and export an exact-size native vector Publication PDF (or 2+-page A4 Review Sheet PDF)."""
@@ -523,12 +550,15 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
                 generate_preview=False,
                 include_pdf=not include_sheet,
                 include_sheet_pdf=include_sheet,
+                background_override=background_override,
+                transparent_bg=transparent_bg,
             )
         pdf_path = Path(rendered["manuscript_sheet_pdf"] if include_sheet else rendered["publication_pdf"])
         return {
             "pdf_path": str(pdf_path),
             "size_bytes": pdf_path.stat().st_size,
             "include_sheet": include_sheet,
+            "background_override": background_override,
             "width_px": rendered["width_px"],
             "height_px": rendered["height_px"],
             "dpi": rendered["dpi"],
