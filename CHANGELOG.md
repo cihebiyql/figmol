@@ -3,6 +3,19 @@
 All notable changes to **FigMOL** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-25
+
+### Fixed
+- **3D `Δ-Diff` Rigid-Body Kabsch Alignment**: `compare_interactions()` and `StudioEngine.compare_with_variant()` now automatically compute Cα Kabsch superposition `(R, t)` and chain mapping along the shared homologous receptor chain, transform variant contact coordinates into the reference structure's coordinate frame before constructing 3D tubes, and anchor `strengthened`/`weakened`/`conserved` tubes directly to reference coordinates (eliminating >60 Å coordinate drift across independently solved or predicted structures).
+- **CLI & `build_equivalent_cli()` Parity**: added `--receptor`, `--partner`, and `--ligand` options to `figmol render` (forwarded to `StudioEngine.open_structure()`), and appended `--assembly bioassembly` (plus `--ligand` when active) in `build_equivalent_cli()` so every emitted command executes cleanly with zero `No such option` errors.
+- **PPTX Methods Synchronization**: `export_pptx_from_engine()` now forwards `active_diff=engine._active_diff` into `generate_methods_snippet()` so Slide 1 speaker notes and Slide 2 Methods stay aligned with Slide 3's Δ-Diff table.
+- **Hermetic Test Isolation**: passed `user_templates_dir=tmp_path / "templates"` in `test_gate7` so running pytest never writes into `~/.figmol/templates/`.
+
+### Changed
+- Synchronized package, frontend (`web/package.json`), and citation versions to `0.4.1`; updated `SECURITY.md` Supported Versions (`0.4.x`) and `docs/ARCHITECTURE_AND_ACCEPTANCE.md` (`18-tool` MCP).
+- Excluded `docs/assets/**` from sdist builds in `pyproject.toml` to keep source distributions lean while preserving full wheel and `twine check --strict` compliance.
+- Optimized GitHub Actions `test-matrix` (`ubuntu-latest` 3.11–3.13, `windows-latest` 3.11–3.12, `macos-latest` 3.12 with `timeout-minutes: 25`) to prevent free-tier macOS runner queue starvation.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

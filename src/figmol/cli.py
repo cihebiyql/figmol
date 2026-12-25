@@ -72,6 +72,9 @@ def render(
     palette: str | None = typer.Option(None, "--palette", help="Palette name (nature_clean, jmc_editorial, goodsell_pastel, okabe_ito_safe)"),
     dpi: int | None = typer.Option(None, "--dpi", help="Explicit export DPI override (e.g. 300 or 600); if omitted, template/--ask value is used"),
     numbering: str = typer.Option("auth", "--numbering", help="Residue numbering: auth or label"),
+    receptor: str | None = typer.Option(None, "--receptor", help="Receptor chain (auth_asym_id)"),
+    partner: str | None = typer.Option(None, "--partner", help="Partner chain (auth_asym_id)"),
+    ligand: str | None = typer.Option(None, "--ligand", help="Partner ligand residue name (e.g. AQ4)"),
     compare: str | None = typer.Option(None, "--compare", help="Second structure for T4 superposition"),
     assembly: str = typer.Option("asu", "--assembly", help="Assembly mode: asu or bioassembly"),
     ask: str | None = typer.Option(None, "--ask", help="Optional Chinese/English spoken instruction to apply before rendering"),
@@ -84,7 +87,15 @@ def render(
     if offline:
         os.environ["FIGMOL_OFFLINE"] = "1"
     engine = StudioEngine()
-    engine.open_structure(structure, template_id=template, mobile_path_or_id=compare, assembly_mode=assembly)
+    engine.open_structure(
+        structure,
+        template_id=template,
+        receptor_chain=receptor,
+        partner_chain=partner,
+        partner_resname=ligand,
+        mobile_path_or_id=compare,
+        assembly_mode=assembly,
+    )
     updates: dict[str, object] = {"numbering": numbering}
     if palette:
         updates["palette"] = palette

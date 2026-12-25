@@ -442,13 +442,69 @@ class StudioEngine:
         """Compute 3D/2D Δ-Difference Interaction Report between active reference complex and a variant."""
         if self._active_complex is None:
             raise RuntimeError("No reference structure loaded yet. Call open_structure first.")
-        from figmol.science.diff_interactions import compare_interactions
+        from figmol.science.diff_interactions import compare_interactions, compute_kabsch_alignment
 
         ref_cpx = self._active_complex
         ref_rep = self._compute_interactions(self.spec, ref_cpx)
         var_cpx = self.store.load(variant_path_or_id)
-        var_rep = self.interactions.analyze(var_cpx, self.spec.interactions, numbering=self.spec.numbering)
-        res = compare_interactions(ref_cpx, ref_rep, var_cpx, var_rep, numbering=self.spec.numbering)
+
+        # Compute Cα Kabsch rigid-body superposition along the shared receptor chain first
+        align_info = compute_kabsch_alignment(
+            ref_cpx,
+            var_cpx,
+            ref_receptor_chain=ref_rep.receptor_chain,
+            var_receptor_chain=var_cpx.default_receptor_chain,
+            ref_partner_chain=ref_rep.partner_chain,
+            var_partner_chain=var_cpx.default_partner_chain,
+            ref_partner_resname=ref_rep.partner_resname,
+            var_partner_resname=var_cpx.default_partner_resname,
+        )
+
+        # Align receptor/partner roles onto the shared homologous receptor chain when swapped (e.g. 6M0J ACE2:RBD vs 7C8V RBD:Nb)
+        var_rec_ch: str | None = None
+        var_par_ch: str | None = None
+        if align_info.get("aligned") and not align_info.get("same_frame"):
+            al_ref = align_info.get("ref_chain")
+            al_var = align_info.get("var_chain")
+            if (
+                al_ref
+                and al_ref != ref_rep.receptor_chain
+                and al_ref == ref_rep.partner_chain
+                and ref_cpx.partner_kind in ("protein", "nucleic")
+                and ref_rep.receptor_chain
+            ):
+                ref_rep = self.interactions.analyze(
+                    ref_cpx,
+                    self.spec.interactions,
+                    receptor_chain=al_ref,
+                    partner_chain=ref_rep.receptor_chain,
+                    numbering=self.spec.numbering,
+                )
+            if (
+                al_var
+                and al_var != var_cpx.default_receptor_chain
+                and al_var == var_cpx.default_partner_chain
+                and var_cpx.partner_kind in ("protein", "nucleic")
+                and var_cpx.default_receptor_chain
+            ):
+                var_rec_ch = al_var
+                var_par_ch = var_cpx.default_receptor_chain
+
+        var_rep = self.interactions.analyze(
+            var_cpx,
+            self.spec.interactions,
+            receptor_chain=var_rec_ch,
+            partner_chain=var_par_ch,
+            numbering=self.spec.numbering,
+        )
+        res = compare_interactions(
+            ref_cpx,
+            ref_rep,
+            var_cpx,
+            var_rep,
+            numbering=self.spec.numbering,
+            alignment=align_info,
+        )
         res["variant_path"] = str(var_cpx.source_path)
         return res
 
@@ -735,6 +791,10 @@ class StudioEngine:
             parts.append(f"--receptor {spec.receptor_chain}")
         if spec.partner_chain:
             parts.append(f"--partner {spec.partner_chain}")
+        if spec.partner_resname:
+            parts.append(f"--ligand {spec.partner_resname}")
+        if self._active_complex is not None and self._active_complex.active_assembly_mode == "bioassembly":
+            parts.append("--assembly bioassembly")
         return " ".join(parts)
 
     def build_view_payload(self, api_base: str = "", auth_token: str | None = None) -> dict[str, Any]:

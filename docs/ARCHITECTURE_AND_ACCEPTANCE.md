@@ -15,11 +15,11 @@ FigMOL uses a **One Declarative Core + Two-Speed Science Cache + Three-Layer Com
    - **Layer B**: Co-registered pure editable vector SVG (`svg_composer.py`) using Mol\*'s real camera projection matrix, AABB collision-free label placement, low-pLDDT (<70) degradation callouts, RDKit aromatic 2D diagrams, and validated PAE heatmaps.
    - **Layer C**: Exact pixel-locked multi-panel composition + synchronized `recipe.yaml`, `state.mvsj`, `methods.txt`, and `provenance.json` sharing one effective `dpi`.
 4. **Four Thin Entry Adapters**:
-   - Python SDK (`import figmol`), CLI (`figmol`), Local `127.0.0.1` FastAPI+WebSocket server (strict per-session token on ALL `/api/*` data/mutation routes + `/ws`, 50 MB upload cap), and 10-tool session-isolated `stdio`/HTTP MCP server (`figmol.mcp_server`) with WorkBuddy `~/.workbuddy/mcp.json` safe installer.
+   - Python SDK (`import figmol`), CLI (`figmol`), Local `127.0.0.1` FastAPI+WebSocket server (strict per-session token on ALL `/api/*` data/mutation routes + `/ws`, 50 MB upload cap), and 18-tool session-isolated `stdio`/HTTP MCP server (`figmol.mcp_server`) with WorkBuddy `~/.workbuddy/mcp.json` safe installer.
 
 ## 2. Four Acceptance Gates
 
 - **Gate 1 (Scientific Accuracy)**: True donor–acceptor H-bond chemistry, RDKit SSSR aromaticity, dual `auth`/`label` numbering, strict cyclic closure repair, PAE diagonal validation, low-pLDDT `<70` callout degradation, and strict Methods-to-figure alignment.
 - **Gate 2 (Visual & Reproducibility Integrity)**: Zero label overlap, editable `<text>` SVG elements, co-registered transparent 3D PNG + SVG, 4-way DPI consistency (`composite PNG == recipe.yaml == methods.txt == provenance.json`), and WYSIWYG 2D parity between UI and exports.
-- **Gate 3 (WorkBuddy MCP & Agent Ergonomics)**: Real `stdio` MCP client E2E verification across 10 tools, read-only `analyze_interactions`, session isolation, `get_state`/`undo`, protected system directory rejection, and non-destructive `~/.workbuddy/mcp.json` backup+merge.
+- **Gate 3 (WorkBuddy MCP & Agent Ergonomics)**: Real `stdio` MCP client E2E verification across 18 tools, read-only `analyze_interactions`, session isolation, `get_state`/`undo`, protected system directory rejection, and non-destructive `~/.workbuddy/mcp.json` backup+merge.
 - **Gate 4 (Security, Offline Privacy & Packaging)**: Route-enumerated 403 token enforcement across all `/api/*` routes (except `/api/health`), regex-validated structure identifiers, browser sandbox preserved by default, offline mode blocking outbound RCSB/EBI requests, zero Node.js runtime dependency, and SHA-256 read-only invariance of local peptide modification SQLite databases.

@@ -884,12 +884,13 @@ class InteractionEngine:
             receptor_atoms.extend(ra_chunk)
             receptor_hs.extend(rh_chunk)
 
-        # Pull catalytic metals on OTHER chains within 5.0 Å of partner (e.g., Zn/Mg on dedicated mmCIF chain!)
-        if partner_atoms:
+        # Pull catalytic metals on OTHER chains bridging BOTH receptor and partner (e.g., Zn/Mg on dedicated mmCIF chain!)
+        if partner_atoms and receptor_atoms:
             p_tmp_tree = cKDTree(np.array([a["coord"] for a in partner_atoms], dtype=float))
+            r_tmp_tree = cKDTree(np.array([a["coord"] for a in receptor_atoms], dtype=float))
             seen_metal_res = {(a["chain"], a["auth_seq"], a["icode"]) for a in receptor_atoms} | partner_res_keys
             for ch in model:
-                if ch.name in rec_ch_set:
+                if ch.name in rec_ch_set or (not is_ligand_mode and ch.name in par_ch_set):
                     continue
                 for r in ch.get_ligands():
                     if r.name not in METALS:
@@ -899,7 +900,7 @@ class InteractionEngine:
                         continue
                     for a in select_primary_atoms(r):
                         mc = np.array([a.pos.x, a.pos.y, a.pos.z], dtype=float)
-                        if p_tmp_tree.query(mc)[0] <= 5.0:
+                        if p_tmp_tree.query(mc)[0] <= 5.0 and r_tmp_tree.query(mc)[0] <= 5.0:
                             receptor_atoms.append(
                                 {
                                     "chain": ch.name,

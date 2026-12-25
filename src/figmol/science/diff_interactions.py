@@ -6,8 +6,12 @@ never cross-pair distinct partner residues, detects receptor point mutations (`m
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from xml.sax.saxutils import escape
+
+import gemmi
+import numpy as np
 
 from figmol.science.interactions import InteractionReport, format_res_label
 from figmol.science.structure import CanonicalComplex
@@ -20,6 +24,144 @@ DELTA_COLORS = {
     "weakened": "#D97706",     # Amber (farther >= 0.25 A)
     "conserved": "#64748B",    # Slate (=)
 }
+
+
+def compute_kabsch_alignment(
+    ref_cpx: CanonicalComplex,
+    var_cpx: CanonicalComplex,
+    ref_receptor_chain: str | None = None,
+    var_receptor_chain: str | None = None,
+    ref_partner_chain: str | None = None,
+    var_partner_chain: str | None = None,
+    ref_partner_resname: str | None = None,
+    var_partner_resname: str | None = None,
+) -> dict[str, Any]:
+    """Compute Cα Kabsch rigid-body superposition (R, t) aligning var_cpx onto ref_cpx plus derived chain_map."""
+    if ref_cpx is var_cpx or (
+        ref_cpx.sha256 == var_cpx.sha256
+        and ref_cpx.active_assembly_mode == var_cpx.active_assembly_mode
+    ):
+        return {
+            "aligned": True,
+            "same_frame": True,
+            "ref_chain": ref_receptor_chain or ref_cpx.default_receptor_chain,
+            "var_chain": var_receptor_chain or var_cpx.default_receptor_chain,
+            "ca_rmsd": 0.0,
+            "aligned_ca_count": 0,
+            "rotation": None,
+            "translation": None,
+            "chain_map": {},
+        }
+
+    st_ref = ref_cpx._gemmi_structure
+    st_var = var_cpx._gemmi_structure
+    if st_ref is None or st_var is None or len(st_ref) == 0 or len(st_var) == 0:
+        return {
+            "aligned": False,
+            "same_frame": False,
+            "ref_chain": None,
+            "var_chain": None,
+            "ca_rmsd": None,
+            "aligned_ca_count": 0,
+            "rotation": None,
+            "translation": None,
+            "chain_map": {},
+        }
+
+    pref_ref = ref_receptor_chain or ref_cpx.default_receptor_chain
+    pref_var = var_receptor_chain or var_cpx.default_receptor_chain
+
+    ref_chains = [ch for ch in st_ref[0] if len(ch.get_polymer()) >= 6]
+    var_chains = [ch for ch in st_var[0] if len(ch.get_polymer()) >= 6]
+
+    best: tuple[gemmi.Chain, gemmi.Chain, float, gemmi.SupResult] | None = None
+    for rc in ref_chains:
+        r_poly = rc.get_polymer()
+        pt_r = r_poly.check_polymer_type()
+        if pt_r == gemmi.PolymerType.Unknown:
+            continue
+        for vc in var_chains:
+            v_poly = vc.get_polymer()
+            pt_v = v_poly.check_polymer_type()
+            if pt_v != pt_r:
+                continue
+            sup = gemmi.calculate_superposition(r_poly, v_poly, pt_r, gemmi.SupSelect.CaP)
+            min_len = min(len(r_poly), len(v_poly))
+            min_ca = min(20, max(4, int(0.6 * min_len)))
+            if (
+                sup.count < min_ca
+                or (sup.count / max(1, min_len)) < 0.30
+                or not math.isfinite(sup.rmsd)
+                or sup.rmsd > 8.0
+            ):
+                continue
+            score = sup.count / (sup.rmsd + 0.5)
+            if rc.name == pref_ref and vc.name == pref_var:
+                score *= 1.35
+            elif rc.name == pref_ref or vc.name == pref_var:
+                score *= 1.10
+            if best is None or score > best[2]:
+                best = (rc, vc, score, sup)
+
+    if best is None:
+        return {
+            "aligned": False,
+            "same_frame": False,
+            "ref_chain": None,
+            "var_chain": None,
+            "ca_rmsd": None,
+            "aligned_ca_count": 0,
+            "rotation": None,
+            "translation": None,
+            "chain_map": {},
+        }
+
+    rc, vc, _, sup = best
+    rot = np.array(sup.transform.mat.tolist(), dtype=float)
+    trans = np.array(sup.transform.vec.tolist(), dtype=float)
+
+    auto_chain_map: dict[str, str] = {}
+    if vc.name != rc.name:
+        auto_chain_map[vc.name] = rc.name
+
+    # Derive partner chain mapping only when receptors share the same role and partners are compatible
+    if (
+        rc.name == pref_ref
+        and vc.name == pref_var
+        and ref_partner_chain
+        and var_partner_chain
+        and var_partner_chain != ref_partner_chain
+        and var_partner_chain not in auto_chain_map
+    ):
+        if ref_partner_resname is not None and var_partner_resname is not None:
+            auto_chain_map[var_partner_chain] = ref_partner_chain
+        else:
+            ref_par_ch = next((ch for ch in st_ref[0] if ch.name == ref_partner_chain), None)
+            var_par_ch = next((ch for ch in st_var[0] if ch.name == var_partner_chain), None)
+            if ref_par_ch is not None and var_par_ch is not None:
+                rp = ref_par_ch.get_polymer()
+                vp = var_par_ch.get_polymer()
+                if len(rp) > 0 and len(vp) > 0 and rp.check_polymer_type() == vp.check_polymer_type():
+                    pt_p = rp.check_polymer_type()
+                    min_p, max_p = min(len(rp), len(vp)), max(len(rp), len(vp))
+                    if max_p <= 40 and (min_p / max(1, max_p)) >= 0.5:
+                        auto_chain_map[var_partner_chain] = ref_partner_chain
+                    elif min_p >= 6 and pt_p != gemmi.PolymerType.Unknown:
+                        psup = gemmi.calculate_superposition(rp, vp, pt_p, gemmi.SupSelect.CaP)
+                        if psup.count >= min(15, max(4, int(0.5 * min_p))) and math.isfinite(psup.rmsd) and psup.rmsd <= 8.0:
+                            auto_chain_map[var_partner_chain] = ref_partner_chain
+
+    return {
+        "aligned": True,
+        "same_frame": False,
+        "ref_chain": rc.name,
+        "var_chain": vc.name,
+        "ca_rmsd": round(float(sup.rmsd), 3),
+        "aligned_ca_count": int(sup.count),
+        "rotation": rot,
+        "translation": trans,
+        "chain_map": auto_chain_map,
+    }
 
 
 def _full_contact_signature(
@@ -46,8 +188,36 @@ def compare_interactions(
     distance_change_threshold: float = 0.25,
     chain_map: dict[str, str] | None = None,
     include_imhb: bool = True,
+    alignment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare Reference (WT) vs Variant (Mutant / Modified) interface interactions and ΔΔSASA."""
+    align_info = (
+        alignment
+        if alignment is not None
+        else compute_kabsch_alignment(
+            ref_cpx,
+            var_cpx,
+            ref_receptor_chain=ref_report.receptor_chain,
+            var_receptor_chain=var_report.receptor_chain,
+            ref_partner_chain=ref_report.partner_chain,
+            var_partner_chain=var_report.partner_chain,
+            ref_partner_resname=ref_report.partner_resname,
+            var_partner_resname=var_report.partner_resname,
+        )
+    )
+    eff_chain_map: dict[str, str] = dict(align_info.get("chain_map") or {})
+    if chain_map:
+        eff_chain_map.update(chain_map)
+
+    rot = align_info.get("rotation")
+    trans = align_info.get("translation")
+
+    def _tx_var_coord(coord: list[float]) -> list[float]:
+        if rot is not None and trans is not None and len(coord) == 3:
+            v = rot @ np.asarray(coord, dtype=float) + trans
+            return [round(float(v[0]), 3), round(float(v[1]), 3), round(float(v[2]), 3)]
+        return [round(float(x), 3) for x in coord]
+
     ref_map: dict[tuple[str, int, str, str, str, int, str, str, str], Any] = {}
     var_map: dict[tuple[str, int, str, str, str, int, str, str, str], Any] = {}
 
@@ -60,7 +230,7 @@ def compare_interactions(
     for c in var_report.contacts:
         if not include_imhb and c.kind == "IMHB":
             continue
-        sig = _full_contact_signature(c, numbering, chain_map=chain_map)
+        sig = _full_contact_signature(c, numbering, chain_map=eff_chain_map)
         if sig not in var_map or c.distance < var_map[sig].distance:
             var_map[sig] = c
 
@@ -115,8 +285,8 @@ def compare_interactions(
             var_r_atom: str | None = vc.receptor_atom
             p_atom_lbl = vc.partner_atom
             p_label = format_res_label(vc.partner_resname, p_seq, p_ic)
-            r_coord = vc.receptor_coord
-            p_coord = vc.partner_coord
+            r_coord = _tx_var_coord(vc.receptor_coord)
+            p_coord = _tx_var_coord(vc.partner_coord)
         elif vc is None and rc is not None:
             status = "lost"
             ref_d = round(rc.distance, 2)
@@ -129,8 +299,8 @@ def compare_interactions(
             var_r_atom = None
             p_atom_lbl = rc.partner_atom
             p_label = format_res_label(rc.partner_resname, p_seq, p_ic)
-            r_coord = rc.receptor_coord
-            p_coord = rc.partner_coord
+            r_coord = list(rc.receptor_coord)
+            p_coord = list(rc.partner_coord)
         else:
             assert rc is not None and vc is not None
             ref_d = round(rc.distance, 2)
@@ -147,16 +317,22 @@ def compare_interactions(
                 if rc.partner_resname != vc.partner_resname
                 else format_res_label(vc.partner_resname, p_seq, p_ic)
             )
-            r_coord = vc.receptor_coord
-            p_coord = vc.partner_coord
             if rc.receptor_resname != vc.receptor_resname or rc.partner_resname != vc.partner_resname:
                 status = "mutated"
+                r_coord = _tx_var_coord(vc.receptor_coord)
+                p_coord = _tx_var_coord(vc.partner_coord)
             elif delta_d <= -distance_change_threshold:
                 status = "strengthened"
+                r_coord = list(rc.receptor_coord)
+                p_coord = list(rc.partner_coord)
             elif delta_d >= distance_change_threshold:
                 status = "weakened"
+                r_coord = list(rc.receptor_coord)
+                p_coord = list(rc.partner_coord)
             else:
                 status = "conserved"
+                r_coord = list(rc.receptor_coord)
+                p_coord = list(rc.partner_coord)
 
         status_counts[status] += 1
         rec_lbl = (
@@ -198,15 +374,18 @@ def compare_interactions(
         for r in ref_report.interface_receptor_residues
     }
     var_sasa = {
-        ((chain_map or {}).get(r["chain"], r["chain"]), int(r["auth_seq_id"]), r.get("icode", "").strip()): float(
+        (eff_chain_map.get(r["chain"], r["chain"]), int(r["auth_seq_id"]), r.get("icode", "").strip()): float(
             r.get("buried_sasa_a2") or 0.0
         )
         for r in var_report.interface_receptor_residues
     }
     res_names = {
         (r["chain"], int(r["auth_seq_id"]), r.get("icode", "").strip()): r["resname"]
-        for r in [*ref_report.interface_receptor_residues, *var_report.interface_receptor_residues]
+        for r in ref_report.interface_receptor_residues
     }
+    for r in var_report.interface_receptor_residues:
+        rk_v = (eff_chain_map.get(r["chain"], r["chain"]), int(r["auth_seq_id"]), r.get("icode", "").strip())
+        res_names.setdefault(rk_v, r["resname"])
     residue_deltas: list[dict[str, Any]] = []
     for rk in sorted(set(ref_sasa.keys()) | set(var_sasa.keys())):
         rs = ref_sasa.get(rk, 0.0)
@@ -240,6 +419,15 @@ def compare_interactions(
         "status_counts": status_counts,
         "ref_type_counts": ref_report.summary_counts,
         "var_type_counts": var_report.summary_counts,
+        "alignment": {
+            "aligned": bool(align_info.get("aligned", False)),
+            "same_frame": bool(align_info.get("same_frame", False)),
+            "ref_chain": align_info.get("ref_chain"),
+            "var_chain": align_info.get("var_chain"),
+            "ca_rmsd": align_info.get("ca_rmsd"),
+            "aligned_ca_count": int(align_info.get("aligned_ca_count") or 0),
+            "chain_map": eff_chain_map,
+        },
     }
 
     svg = render_delta_interaction_svg(summary, diffs[:24], residue_deltas[:10])

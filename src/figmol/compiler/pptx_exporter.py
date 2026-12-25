@@ -671,7 +671,10 @@ def export_pptx_from_engine(
     report = engine._compute_interactions(spec, cpx)
     from figmol.compiler.mvs_compiler import generate_methods_snippet
 
-    methods = generate_methods_snippet(spec, cpx, report, superposition_info=engine._active_superposition)
+    active_diff = getattr(engine, "_active_diff", None)
+    methods = generate_methods_snippet(
+        spec, cpx, report, superposition_info=engine._active_superposition, active_diff=active_diff
+    )
     cli_cmd = engine.build_equivalent_cli()
     bg_hex = (spec.postprocessing.background or "#FFFFFF").lstrip("#")
     dark_mode = False
@@ -722,7 +725,6 @@ def export_pptx_from_engine(
 
     diff_summary = None
     diff_rows = None
-    active_diff = getattr(engine, "_active_diff", None)
     if isinstance(active_diff, dict) and active_diff.get("summary"):
         diff_summary = active_diff["summary"]
         diff_rows = []

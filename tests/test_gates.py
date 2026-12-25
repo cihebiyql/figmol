@@ -781,7 +781,7 @@ def test_gate7_camera_preservation_scenes_contacts_table_and_footprint_surface(t
     """v0.3 ergonomics & science: manual camera preservation, scene bookmarks, Supplementary Table S1, footprint surface."""
     from figmol.spec.models import CameraPose, SpecPatch
 
-    eng = StudioEngine(cache_dir=tmp_path / "cache")
+    eng = StudioEngine(cache_dir=tmp_path / "cache", user_templates_dir=tmp_path / "templates")
     eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
     auto_cam = eng.spec.camera
     assert auto_cam is not None and auto_cam.auto_framed
@@ -993,6 +993,7 @@ def test_gate9_v04_diff3d_bioassembly_and_pptx(tmp_path: Path):
         assert b"notesMaster" in zf.read("ppt/presentation.xml")
         assert b"<a:tbl>" in zf.read("ppt/slides/slide2.xml")
         assert b"DiffTable" in zf.read("ppt/slides/slide3.xml")
+        assert "Δ-difference contact overlay" in zf.read("ppt/notesSlides/notesSlide1.xml").decode("utf-8")
 
     # Reject AlphaFold ID path traversal payloads before cache/HTTP access
     with pytest.raises(ValueError, match="Invalid AlphaFold"):

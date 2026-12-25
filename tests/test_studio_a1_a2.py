@@ -291,3 +291,181 @@ def test_a1_a2_fastapi_routes_enforced_with_session_token(tmp_path: Path):
     assert client.get("/api/peptide/monomers", headers=hdr).status_code == 200
     assert client.get("/api/plugins/pockets", headers=hdr).status_code == 200
     assert client.post("/api/interactions/diff", json={"variant_path_or_id": str(BENCH / "1M17.cif")}, headers=hdr).status_code == 200
+
+
+def test_p0_diff3d_kabsch_rigid_body_alignment_across_coordinate_frames(tmp_path: Path):
+    """Regression test for P0-1: 3D Δ-Diff aligns variant contacts via Cα Kabsch superposition onto ref receptor pocket."""
+    import math
+
+    import gemmi
+    from scipy.spatial import cKDTree
+
+    # Case 1: Independent crystal coordinate frames (6M0J ACE2:RBD vs 7C8V RBD:Nanobody; ~66 Å apart before alignment!)
+    eng = StudioEngine(cache_dir=tmp_path / "cache_6m0j")
+    eng.open_structure(str(BENCH / "6M0J.cif"), template_id="T1_overview_inset")
+    payload_6m0j = eng.apply_diff_3d_overlay(str(BENCH / "7C8V.cif"))
+    diff_6m0j = payload_6m0j["active_diff"]
+    assert diff_6m0j is not None
+    align_6m0j = diff_6m0j["summary"]["alignment"]
+    assert align_6m0j["aligned"] is True
+    assert align_6m0j["ref_chain"] == "E" and align_6m0j["var_chain"] == "B"
+    assert align_6m0j["ca_rmsd"] is not None and align_6m0j["ca_rmsd"] < 1.5
+    assert align_6m0j["chain_map"].get("B") == "E"
+
+    assert eng.active_complex is not None and eng.active_complex._gemmi_structure is not None
+    rbd_pts = np.array(
+        [
+            [a.pos.x, a.pos.y, a.pos.z]
+            for r in eng.active_complex._gemmi_structure[0]["E"]
+            for a in r
+            if a.element.name != "H"
+        ],
+        dtype=float,
+    )
+    rbd_tree = cKDTree(rbd_pts)
+    contacts_6m0j = diff_6m0j["diff_contacts"]
+    assert any(d["status"] == "gained" for d in contacts_6m0j)
+    assert any(d["status"] == "lost" for d in contacts_6m0j)
+    for dc in contacts_6m0j:
+        d_rec, _ = rbd_tree.query(np.asarray(dc["receptor_coord"], dtype=float))
+        d_par, _ = rbd_tree.query(np.asarray(dc["partner_coord"], dtype=float))
+        assert float(d_rec) < 6.0, f"{dc['status']} receptor_coord drifted {d_rec:.2f} Å from ref RBD"
+        assert float(d_par) < 6.0, f"{dc['status']} partner_coord drifted {d_par:.2f} Å from ref RBD"
+
+    # Case 2: Explicit 45° rotation + [50, -30, 40] translation on perturbed 1M17 variant (exercises gained, lost & conserved/shifted)
+    st_rot = gemmi.read_structure(str(BENCH / "1M17.cif"))
+    for ch in st_rot[0]:
+        for res in ch:
+            if res.name == "AQ4":
+                for atom in res:
+                    atom.pos = gemmi.Position(atom.pos.x + 0.90, atom.pos.y - 0.45, atom.pos.z + 0.25)
+    theta = math.radians(45.0)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    rot_z = np.array([[cos_t, -sin_t, 0.0], [sin_t, cos_t, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+    shift = np.array([50.0, -30.0, 40.0], dtype=float)
+    for ch in st_rot[0]:
+        for res in ch:
+            for atom in res:
+                p = rot_z @ np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float) + shift
+                atom.pos = gemmi.Position(float(p[0]), float(p[1]), float(p[2]))
+    rot_cif = tmp_path / "1M17_rot45_shift.cif"
+    st_rot.make_mmcif_document().write_file(str(rot_cif))
+
+    eng_1m17 = StudioEngine(cache_dir=tmp_path / "cache_1m17")
+    eng_1m17.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
+    assert eng_1m17.active_complex is not None and eng_1m17.active_complex._gemmi_structure is not None
+    ref_rep = eng_1m17._compute_interactions(eng_1m17.spec, eng_1m17.active_complex)
+    ref_rec_pts = np.array(
+        [
+            [a.pos.x, a.pos.y, a.pos.z]
+            for r in eng_1m17.active_complex._gemmi_structure[0]["A"].get_polymer()
+            for a in r
+            if a.element.name != "H"
+        ],
+        dtype=float,
+    )
+    ref_rec_tree = cKDTree(ref_rec_pts)
+    ref_coords_set = {
+        (round(c.receptor_coord[0], 3), round(c.receptor_coord[1], 3), round(c.receptor_coord[2], 3))
+        for c in ref_rep.contacts
+    }
+
+    diff_rot = eng_1m17.compare_with_variant(str(rot_cif))
+    assert diff_rot["summary"]["alignment"]["aligned"] is True
+    assert diff_rot["summary"]["alignment"]["ca_rmsd"] < 0.01
+    statuses = {d["status"] for d in diff_rot["diff_contacts"]}
+    assert "gained" in statuses and "lost" in statuses
+    assert statuses & {"conserved", "strengthened", "weakened"}
+    for dc in diff_rot["diff_contacts"]:
+        d_rec, _ = ref_rec_tree.query(np.asarray(dc["receptor_coord"], dtype=float))
+        d_par, _ = ref_rec_tree.query(np.asarray(dc["partner_coord"], dtype=float))
+        assert float(d_rec) < 6.0, f"{dc['status']} receptor_coord drifted {d_rec:.2f} Å from ref receptor"
+        assert float(d_par) < 6.0, f"{dc['status']} partner_coord drifted {d_par:.2f} Å from ref receptor"
+        if dc["status"] in ("strengthened", "weakened", "conserved"):
+            rc_key = tuple(round(float(x), 3) for x in dc["receptor_coord"])
+            assert rc_key in ref_coords_set, f"{dc['status']} contact must anchor to ref_cpx coordinates"
+
+
+def test_p0_cli_render_options_and_equivalent_cli_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression test for P0-2: figmol render supports --receptor/--partner/--ligand/--assembly and matches build_equivalent_cli()."""
+    import re
+    import shlex
+
+    import gemmi
+    from typer.testing import CliRunner
+
+    import figmol.cli as cli_mod
+
+    runner = CliRunner()
+    help_res = runner.invoke(cli_mod.app, ["render", "--help"])
+    assert help_res.exit_code == 0
+    clean_help = re.sub(r"\x1b\[[0-9;]*m", "", help_res.stdout)
+    for flag in ("--receptor", "--partner", "--ligand", "--assembly"):
+        assert flag in clean_help, f"Missing {flag} in `figmol render --help`"
+
+    # Build a synthetic homodimer with BioAssembly 1 to verify `--assembly bioassembly` emission
+    st_dim = gemmi.read_structure(str(BENCH / "1M17.cif"))
+    st_dim.assemblies.clear()
+    asm = gemmi.Assembly("1")
+    gen = gemmi.Assembly.Gen()
+    gen.chains = ["A"]
+    op1 = gemmi.Assembly.Operator()
+    op1.name = "1"
+    op1.transform = gemmi.Transform()
+    op2 = gemmi.Assembly.Operator()
+    op2.name = "2"
+    op2.transform = gemmi.Transform(gemmi.Mat33([[-1, 0, 0], [0, 1, 0], [0, 0, -1]]), gemmi.Vec3(80.0, 0.0, 0.0))
+    gen.operators.append(op1)
+    gen.operators.append(op2)
+    asm.generators.append(gen)
+    st_dim.assemblies.append(asm)
+    dim_cif = tmp_path / "homodimer_cli.cif"
+    st_dim.make_mmcif_document().write_file(str(dim_cif))
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache")
+    eng.open_structure(str(dim_cif), template_id="T2_pocket_2d_split")
+    cli_asu = eng.build_equivalent_cli()
+    assert "--receptor A" in cli_asu and "--partner A" in cli_asu and "--ligand AQ4" in cli_asu
+    assert "--assembly bioassembly" not in cli_asu
+
+    eng.switch_assembly_mode("bioassembly")
+    cli_bio = eng.build_equivalent_cli()
+    assert "--assembly bioassembly" in cli_bio
+
+    # Execute the exact emitted equivalent CLI against Typer (mocking only browser WebGL renderer)
+    captured: dict[str, object] = {}
+
+    class _DummyRenderer:
+        def __init__(self, engine: StudioEngine) -> None:
+            captured["receptor_chain"] = engine.spec.receptor_chain
+            captured["partner_chain"] = engine.spec.partner_chain
+            captured["partner_resname"] = engine.spec.partner_resname
+            captured["assembly_mode"] = engine.active_complex.active_assembly_mode if engine.active_complex else None
+
+        def render_figure_bundle(self, out_dir: Path, stem: str, dpi_override: int | None = None, include_escape_hatches: bool = False) -> dict[str, object]:
+            return {
+                "render_ms": 1,
+                "width_px": 100,
+                "height_px": 100,
+                "dpi": dpi_override or 300,
+                "composite_png": str(out_dir / f"{stem}.png"),
+                "transparent_3d_png": str(out_dir / f"{stem}_3d.png"),
+                "annotations_svg": str(out_dir / f"{stem}.svg"),
+                "recipe_yaml": str(out_dir / f"{stem}_recipe.yaml"),
+                "methods_txt": str(out_dir / f"{stem}_methods.txt"),
+            }
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli_mod, "HeadlessRenderer", _DummyRenderer)
+    tokens = shlex.split(cli_bio, posix=False)
+    assert tokens[0] == "figmol"
+    args = [t.strip('"') for t in tokens[1:]] + ["--out-dir", str(tmp_path / "cli_out")]
+    run_res = runner.invoke(cli_mod.app, args)
+    assert run_res.exit_code == 0, f"Equivalent CLI failed: {run_res.output}"
+    assert "No such option" not in run_res.output
+    assert captured["assembly_mode"] == "bioassembly"
+    assert captured["receptor_chain"] == eng.spec.receptor_chain
+    assert captured["partner_chain"] == eng.spec.partner_chain
+    assert captured["partner_resname"] == eng.spec.partner_resname
