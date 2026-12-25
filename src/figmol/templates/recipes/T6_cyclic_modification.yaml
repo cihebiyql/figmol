@@ -2,6 +2,7 @@ id: T6_cyclic_modification
 name: "Cyclic Peptide & Modification Detail"
 name_zh: "T6 · 环肽闭环与化学修饰特写"
 description: "专为环肽与非天然修饰肽打造：高亮关环共价桥（硫醚/二硫/内酰胺，自动修复缺失 _struct_conn）、标出分子内氢键 IMHB 与界面关键互作。"
+description_en: "Made for macrocycles and non-natural modified peptides: highlights the ring-closing covalent bridge (thioether / disulfide / lactam, repairing missing _struct_conn automatically), intramolecular hydrogen bonds (IMHB) and the key interface contacts."
 journal_ref: "JACS / J. Med. Chem. / Nat. Chem. Biol."
 category: peptide
 palette: nature_clean

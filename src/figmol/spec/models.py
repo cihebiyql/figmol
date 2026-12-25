@@ -182,7 +182,17 @@ class CustomMeasurementSpec(BaseModel):
 class LayerStyleSpec(BaseModel):
     """Visual styling for receptor, partner/peptide/ligand, surfaces, per-chain overrides, selections, and measurements."""
 
-    receptor_repr: Literal["cartoon", "cartoon_surface", "surface", "surface_esp", "surface_hydrophobicity", "spacefill", "none"] = "cartoon_surface"
+    receptor_repr: Literal[
+        "cartoon",
+        "cartoon_surface",
+        "surface",
+        "surface_esp",
+        "surface_hydrophobicity",
+        "surface_interface",
+        "surface_bfactor",
+        "spacefill",
+        "none",
+    ] = "cartoon_surface"
     receptor_surface_opacity: float = Field(default=0.22, ge=0.0, le=1.0)
     surface_type: Literal["molecular", "gaussian"] = "molecular"
     partner_repr: Literal["ball_and_stick", "cartoon_sticks", "cartoon", "spacefill", "licorice"] = "ball_and_stick"
@@ -191,6 +201,7 @@ class LayerStyleSpec(BaseModel):
     show_waters: bool = True
     show_metals: bool = True
     show_glycans: bool = True
+    show_context_chains: bool = True
     color_by_plddt: bool = False
     receptor_color: str | None = None
     partner_color: str | None = None
@@ -239,6 +250,16 @@ class CameraPose(BaseModel):
     auto_framed: bool = True
 
 
+class SavedScene(BaseModel):
+    """Named 3D camera viewpoint bookmark (PyMOL `scene F1/F2/F3` equivalent), persisted in YAML."""
+
+    id: str
+    name: str
+    camera: CameraPose
+    note: str = ""
+    thumbnail: str = ""
+
+
 class LabelOverride(BaseModel):
     """Per-label user drag offset or visibility override (normalized [0..1] canvas coords)."""
 
@@ -247,6 +268,13 @@ class LabelOverride(BaseModel):
     dy: float = 0.0
     hidden: bool = False
     custom_text: str | None = None
+
+
+class Layout2DOverride(BaseModel):
+    """Per-node dragged 2D interaction diagram coordinates written back to reproducible FigureSpec JSON."""
+
+    x: float
+    y: float
 
 
 class AnnotationSpec(BaseModel):
@@ -262,6 +290,7 @@ class AnnotationSpec(BaseModel):
     font_family: str = "Arial, Helvetica, sans-serif"
     font_size_pt: float = Field(default=8.0, ge=5.0, le=16.0)
     label_overrides: dict[str, LabelOverride] = Field(default_factory=dict)
+    layout_2d_overrides: dict[str, Layout2DOverride] = Field(default_factory=dict)
 
 
 class LayoutSpec(BaseModel):
@@ -292,8 +321,12 @@ class FigureSpec(BaseModel):
     palette: str = "nature_clean"
     structures: list[StructureBinding] = Field(default_factory=list)
     receptor_chain: str | None = None
+    receptor_chains: list[str] = Field(default_factory=list)
     partner_chain: str | None = None
+    partner_chains: list[str] = Field(default_factory=list)
     partner_resname: str | None = None
+    partner_auth_seq: int | None = None
+    partner_icode: str = ""
     numbering: Literal["auth", "label"] = "auth"
     postprocessing: PostprocessingSpec = Field(default_factory=PostprocessingSpec)
     layers: LayerStyleSpec = Field(default_factory=LayerStyleSpec)
@@ -302,6 +335,7 @@ class FigureSpec(BaseModel):
     layout: LayoutSpec = Field(default_factory=LayoutSpec)
     camera: CameraPose | None = None
     overview_camera: CameraPose | None = None
+    saved_scenes: list[SavedScene] = Field(default_factory=list)
     notes: str = ""
 
     def pixel_dimensions(self, dpi_override: int | None = None) -> tuple[int, int]:
@@ -338,6 +372,7 @@ class FigureSpec(BaseModel):
                 font_size_pt=self.annotations.font_size_pt,
             ),
             layout=self.layout.model_copy(deep=True),
+            saved_scenes=[s.model_copy(deep=True) for s in self.saved_scenes],
         )
 
 
@@ -348,6 +383,7 @@ class TemplateRecipe(BaseModel):
     name: str
     name_zh: str
     description: str = ""
+    description_en: str = ""
     journal_ref: str = ""
     category: str = "interaction"
     palette: str = "nature_clean"
@@ -356,6 +392,7 @@ class TemplateRecipe(BaseModel):
     interactions: InteractionRuleSpec = Field(default_factory=InteractionRuleSpec)
     annotations: AnnotationSpec = Field(default_factory=AnnotationSpec)
     layout: LayoutSpec = Field(default_factory=LayoutSpec)
+    saved_scenes: list[SavedScene] = Field(default_factory=list)
 
     def apply_to(self, spec: FigureSpec, preserve_camera: bool = False) -> FigureSpec:
         """Apply this recipe cleanly onto a FigureSpec while preserving loaded structures."""
@@ -372,6 +409,11 @@ class TemplateRecipe(BaseModel):
         else:
             updated.camera = None
             updated.overview_camera = None
+        # Scene bookmarks belong to the working session: keep the user's own saved viewpoints
+        # unless the template itself ships curated scenes.
+        updated.saved_scenes = [
+            s.model_copy(deep=True) for s in (self.saved_scenes if self.saved_scenes else spec.saved_scenes)
+        ]
         updated.layout = self.layout.model_copy(deep=True)
         if spec.layout.title:
             updated.layout.title = spec.layout.title
@@ -446,6 +488,17 @@ class SpecHistory:
         if len(self._stack) > self._max_depth:
             self._stack.pop(0)
         self._cursor = len(self._stack) - 1
+        return validated.model_copy(deep=True)
+
+    def replace_current(self, spec: FigureSpec, reason: str | None = None) -> FigureSpec:
+        """Update the active entry in place WITHOUT growing the undo stack.
+
+        Used for continuous live interactions (e.g. manual 3D camera orbiting) so that a single
+        drag does not bury the user's real edits under hundreds of undo steps.
+        """
+        validated = FigureSpec.model_validate(spec.model_dump(mode="json"))
+        _, old_reason, ts = self._stack[self._cursor]
+        self._stack[self._cursor] = (validated, reason or old_reason, ts)
         return validated.model_copy(deep=True)
 
     def apply_patch(self, patch: SpecPatch) -> FigureSpec:

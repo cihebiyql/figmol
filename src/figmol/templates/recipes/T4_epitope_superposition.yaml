@@ -2,6 +2,7 @@ id: T4_epitope_superposition
 name: "Epitope Superposition & Blocking"
 name_zh: "T4 · 表位叠合与空间阻断对比图"
 description: "按共享受体自动叠加天然配体与候选设计（如 VHH/多肽），天然配体半透明幽灵化，清晰标出空间位阻重叠区与 RMSD。"
+description_en: "Superposes a natural ligand and a candidate design (VHH, peptide…) onto the shared receptor, ghosts the natural binder, and makes the steric blocking overlap and RMSD unmistakable."
 journal_ref: "Nature / Immunity / mAbs"
 category: comparison
 palette: okabe_ito_safe

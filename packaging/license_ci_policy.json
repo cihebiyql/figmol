@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0.0",
+  "audit_date": "2026-12-25",
+  "purpose": "Automated CI license & IP compliance gate for FigMOL Studio (Suite 1) and SeqClone (Suite 2). Fails PR/release build if any denied license or blocked package appears in Python (PyPI/pyproject/venv) or JS/TS (package-lock.json/node_modules) dependencies.",
+  "allowed_spdx_green": [
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-3-Clause-Clear",
+    "Apache-2.0",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "BSL-1.0",
+    "PSF-2.0",
+    "Python-2.0",
+    "CC0-1.0",
+    "CC-BY-4.0",
+    "Unlicense",
+    "LicenseRef-Biopython-License-Agreement"
+  ],
+  "allowed_spdx_yellow_dynamic_only": [
+    "MPL-2.0",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later"
+  ],
+  "yellow_dynamic_policy": {
+    "rule": "Must be consumed unmodified as external PyPI/Conda wheels (no vendoring or static copying into MIT source tree). Must be recorded in THIRD_PARTY_NOTICES.md.",
+    "approved_yellow_packages": {
+      "gemmi": "MPL-2.0 (unmodified wheel)",
+      "propka": "LGPL-2.1 (optional dynamic wheel)",
+      "mdanalysis": "LGPL-3.0-or-later (v2.8.0+ ONLY; reject <2.8.0 which was GPL-2.0!)",
+      "mdtraj": "LGPL-2.1-or-later (optional dynamic wheel)",
+      "openmm": "MIT core + LGPL GPU plugins (optional dynamic wheel)"
+    },
+    "version_floors": {
+      "mdanalysis": ">=2.8.0",
+      "pdb2pqr": ">=3.0.0"
+    }
+  },
+  "denied_spdx_patterns": [
+    "GPL",
+    "AGPL",
+    "SSPL",
+    "CC-BY-NC",
+    "Academic",
+    "NonCommercial",
+    "Non-Commercial",
+    "Proprietary",
+    "NOASSERTION",
+    "UNKNOWN"
+  ],
+  "blocked_packages_exact": {
+    "plip": "GPL-2.0-only + OpenBabel GPL-2.0",
+    "openbabel": "GPL-2.0",
+    "openbabel-wheel": "GPL-2.0",
+    "arpeggio": "GPL-3.0",
+    "primer3-py": "GPL-2.0-or-later (write clean-room MIT SantaLucia NN primer calculator instead)",
+    "primer3": "GPL-2.0",
+    "foldseek": "GPL-3.0 (never bundle; optional user-installed external CLI only)",
+    "hhsuite": "GPL-3.0",
+    "jalview": "GPL-3.0",
+    "ugene": "GPL-2.0",
+    "antpack": "Academic Software Licence (ASL) non-commercial in v0.3.9+ / GPL in <0.3.9",
+    "riot-na": "CC BY-NC 4.0 non-commercial",
+    "riot_na": "CC BY-NC 4.0 non-commercial",
+    "abpred": "AGPL-3.0 SaaS contamination",
+    "protein-sol": "GPL-3.0",
+    "py50": "GPL-3.0",
+    "anabel": "GPL-3.0",
+    "pycorn": "GPL-2.0",
+    "moltenprot": "EMBLEM Academic Non-Commercial Only",
+    "dsfworld": "No LICENSE (All Rights Reserved)",
+    "pyrosetta": "Academic-free / commercial license required",
+    "foldx": "Commercial license required from CRG",
+    "camsol": "Cambridge Enterprise Academic Non-Commercial Only",
+    "netmhcpan": "DTU Academic Non-Commercial Only",
+    "netmhciipan": "DTU Academic Non-Commercial Only",
+    "mixmhc2pred": "Ludwig Institute Academic Non-Commercial Only",
+    "bigmhc": "JHU Academic Non-Commercial Only",
+    "mhcnuggets": "JHU Academic Non-Commercial Only",
+    "molecularnodes": "GPL-3.0"
+  },
+  "blocked_data_and_patent_guards": [
+    {
+      "id": "PATENT-SAP-US9922164B2",
+      "description": "MIT/Novartis Spatial Aggregation Propensity (SAP) patent US9922164B2 ACTIVE until 2029-06-19",
+      "rule": "Do NOT implement MIT dynamic SAP scoring for aggregation-reducing mutation design before 2029-06-19. Use FreeSASA (MIT) + TAP PSH (BSD-3) surface patches."
+    },
+    {
+      "id": "DATA-CYCPEPTMPDB-NC",
+      "description": "CycPeptMPDB is academic-use-only (no commercial redistribution)",
+      "rule": "Reject any bundled dataset/CSV/SQLite referencing CycPeptMPDB_v1.2 or CycPeptMPDB_Peptide_All.csv. Use clean-room catalog at D:/work/蛋白质设计/外部调研/多肽化学修饰数据库_商用合规清洗版/."
+    },
+    {
+      "id": "DATA-UNIMOD-COPYLEFT",
+      "description": "Unimod uses a Copyleft data license",
+      "rule": "Never mix Unimod XML/tables into MIT core source/DB; keep optional crosswalk physically separated."
+    },
+    {
+      "id": "WEIGHTS-PROTENIX-V2",
+      "description": "Protenix-v2 weights are proprietary & confidential",
+      "rule": "Only interoperate with Apache-2.0 Protenix v1 or MIT Boltz-2 / BoltzGen / BSD-3 Foundry(RFD3) / Apache-2.0 Chai-1."
+    },
+    {
+      "id": "FORMAT-NO-REVERSE-ENG",
+      "description": "DMCA §1201 / EULA boundary",
+      "rule": "Never reverse-engineer proprietary encrypted instrument containers (.blr, .res) or decompile SnapGene client. Use official exports, Benchling allotropy (MIT), or clean-room readers (snapgene-reader MIT) for import only; internal storage must be GenBank/SBOL/mmCIF/JSON."
+    }
+  ]
+}

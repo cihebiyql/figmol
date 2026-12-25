@@ -22,23 +22,32 @@ jobs:
         run: ruff check src tests packaging
       - name: Mypy typecheck
         run: mypy src/figmol packaging
+      - name: Full-stack Python & Source License/IP Compliance Gate
+        run: python packaging/collect_third_party_notices.py --policy-only --skip-npm
 
   frontend-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Install Python deps for full-stack license gate
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "."
       - name: Install and build web studio
         working-directory: web
         run: |
           npm ci
           npm run build
-      - name: Verify THIRD_PARTY_NOTICES.md is up to date
-        run: python3 packaging/collect_third_party_notices.py --check
+      - name: Full-stack License/IP Compliance Gate & THIRD_PARTY_NOTICES.md verify
+        run: python packaging/collect_third_party_notices.py --check
       - name: Upload built static_ui artifact
         uses: actions/upload-artifact@v4
         with:

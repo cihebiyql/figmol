@@ -1,9 +1,9 @@
 # Third-Party Licenses & Notices
 
-FigMOL is licensed under the MIT License (see [LICENSE](./LICENSE)).
-This file is auto-generated from `web/package-lock.json` and `web/node_modules/` during release packaging so that all frontend runtime dependencies (plus `tailwindcss`, whose compiled CSS utilities are bundled into `static_ui/`) retain their full verbatim copyright notice and license text inside distributed wheels and sdists.
+FigMOL Studio is licensed under the MIT License (see [LICENSE](./LICENSE)).
+This file is auto-generated and CI-enforced via `packaging/collect_third_party_notices.py --check` against `packaging/license_ci_policy.json` (schema `1.0.0`, audit date `2026-12-25`).
 
-> Note: The table below is a complete superset of the bundled browser runtime (including transitive npm dependencies declared by `molstar` that Vite tree-shakes out of the final browser bundle; pure compile-time `@types/*` declaration packages are excluded).
+> Zero GPL / AGPL / Academic-NonCommercial / Proprietary runtime dependencies are permitted. Any violation fails CI immediately.
 
 ---
 
@@ -5809,25 +5809,26 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## 2. Python Runtime Dependencies (Installed Separately via PyPI)
 
-| Package | License | Project URL |
-| :--- | :--- | :--- |
-| `gemmi` | MPL-2.0 (unmodified external wheel dependency) | https://github.com/project-gemmi/gemmi |
-| `rdkit` | BSD-3-Clause | https://github.com/rdkit/rdkit |
-| `numpy` | BSD-3-Clause | https://github.com/numpy/numpy |
-| `scipy` | BSD-3-Clause | https://github.com/scipy/scipy |
-| `pydantic` | MIT | https://github.com/pydantic/pydantic |
-| `pyyaml` | MIT | https://github.com/yaml/pyyaml |
-| `fastapi` | MIT | https://github.com/fastapi/fastapi |
-| `uvicorn` | BSD-3-Clause | https://github.com/encode/uvicorn |
-| `typer` | MIT | https://github.com/fastapi/typer |
-| `rich` | MIT | https://github.com/Textualize/rich |
-| `mcp` | MIT | https://github.com/modelcontextprotocol/python-sdk |
-| `pillow` | MIT-CMU | https://github.com/python-pillow/Pillow |
-| `playwright` | Apache-2.0 | https://github.com/microsoft/playwright-python |
-| `httpx` | BSD-3-Clause | https://github.com/encode/httpx |
+| Package | Version | License | Project URL |
+| :--- | :--- | :--- | :--- |
+| `fastapi` | `0.168.4` | MIT | https://github.com/fastapi/fastapi |
+| `gemmi` | `0.7.5` | MPL-2.0 (unmodified external wheel dependency) | https://github.com/project-gemmi/gemmi |
+| `httpx` | `0.29.0` | BSD-3-Clause | https://github.com/encode/httpx/blob/master/CHANGELOG.md |
+| `mcp` | `2.4.1` | MIT | https://modelcontextprotocol.io |
+| `numpy` | `2.5.5` | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://numpy.org |
+| `pillow` | `13.0.0` | MIT-CMU | https://pillow.readthedocs.io/en/stable/releasenotes/index.html |
+| `playwright` | `1.66.1` | Apache-2.0 | https://github.com/Microsoft/playwright-python |
+| `pydantic` | `2.14.4` | MIT | https://github.com/pydantic/pydantic |
+| `PyYAML` | `6.0.5` | MIT | https://pyyaml.org/ |
+| `rdkit` | `2026.9.3` | BSD-3-Clause | https://github.com/kuelumbus/rdkit-pypi |
+| `rich` | `15.0.0` | MIT | https://rich.readthedocs.io/en/latest/ |
+| `scipy` | `1.18.1` | BSD-3-Clause | https://scipy.org/ |
+| `typer` | `0.29.5` | MIT | https://github.com/fastapi/typer |
+| `uvicorn` | `0.58.0` | BSD-3-Clause | https://github.com/Kludex/uvicorn/releases |
 
-> **License Compatibility Note**: All bundled frontend assets and Python dependencies use permissive OSI-approved licenses (MIT, BSD-3-Clause, Apache-2.0, ISC, 0BSD, MIT-CMU, Python-2.0) or weak file-level copyleft (`gemmi` MPL-2.0, consumed unmodified as an external wheel). No GPL runtime dependencies are required.
+> **License & IP Compatibility Note**: All bundled frontend assets and Python dependencies use permissive OSI-approved licenses (MIT, BSD, Apache-2.0, ISC, 0BSD, MIT-CMU, PSF-2.0, CC0-1.0, CC-BY-4.0) or policy-approved unmodified weak-copyleft wheels (`gemmi` MPL-2.0; optional `mdanalysis>=2.8.0` LGPL-3.0+, `propka` LGPL-2.1, `mdtraj` LGPL-2.1+, `openmm` MIT/LGPL). No GPL/AGPL/non-commercial dependencies are required or permitted.
 
-## 3. Benchmark & Sample Structural Data
+## 3. Compliance Policy & Patent/Data Guards
 
-See [`benchmarks/ATTRIBUTION.md`](./benchmarks/ATTRIBUTION.md) for RCSB PDB CC0 1.0 Public Domain attributions, original publications, and synthetic fixture disclosures.
+- Automated CI policy: [`packaging/license_ci_policy.json`](./packaging/license_ci_policy.json)
+- Active patent/data guards enforced in CI: `PATENT-SAP-US9922164B2` (no MIT/Novartis SAP formula before 2029-06-19), `DATA-CYCPEPTMPDB-NC` (zero CycPeptMPDB bundled), `DATA-UNIMOD-COPYLEFT` (zero Unimod bundled), `WEIGHTS-PROTENIX-V2` (Apache-2.0 Protenix v1 only), `FORMAT-NO-REVERSE-ENG` (open GenBank/mmCIF/JSON storage only).

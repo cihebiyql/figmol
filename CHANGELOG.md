@@ -3,6 +3,27 @@
 All notable changes to **FigMOL** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Multi-chain Antibody Fab (H+L), PROTAC Ternary, Protein–DNA/RNA & Context Chain Rendering**: full N-terminal variable-domain CDR detection across Fab VH/VL, scFv, and VHH with **clickable CDR1/2/3 chips** in the 1D sequence strip that fly the 3D camera directly onto each loop (`focusResidueRange`); proximity-verified smart default pairing (`receptor_chains` / `partner_chains`) automatically pairs Fab H+L vs Antigen, multi-receptor PROTAC pockets (E3 + Target), and base-paired dsDNA/RNA strands while keeping all remaining context chains visible in 3D.
+- **Visual Studio Redesign & ChimeraX / PyMOL 3 / Maestro UX Upgrades**:
+  - **2-column visual schematic template cards (`T1–T8`)** with inline SVG layout previews and a top **Keep Current Camera** lock toggle.
+  - **Cohesive Dark-Canvas 3D + 2D Split Mode**: switching to `#0F172A` automatically adapts `Interactive2DPanel` (ligands, cyclic peptides, and PAE matrices) to a luminous dark-slate `#0B1220` theme.
+  - **PyMOL 3 Visual Scene Bookmarks Popover** anchored to the bottom-left HUD (`Scenes (N)`): thumbnail cards, inline rename, `↻ Update to current view`, 1-click fly-to, delete, and YAML recipe persistence.
+  - **Weightless Residue Micro-Action Capsule**: clicking any residue in 3D, 2D, or 1D opens a single-line floating pill (`Focus · Sticks · Label · Mod Advisor · Measure`) without hijacking drawers.
+  - **Live 3D Atom Hover HUD** (with live measure-distance preview), **ChimeraX 4-preset Lighting Bar** (`Soft AO / Studio / Flat / Goodsell`) + silhouette width slider, **3D/2D synced interaction toggles**, **PyMOL-style per-chain focus & role badges**, **`?` Mouse & Keyboard Cheat-Sheet**, **ChimeraX-style Action History Log** with 1-click jump, **1-click PyMOL (`.pml`) & ChimeraX (`.cxc`) script export**, **100% EN/ZH bilingual UI** (including English template descriptions `description_en`), 2D zoom/pan + cyclic peptide IMHB/bridge arcs, and `↑/↓` NL command history.
+- **Manual 3D camera pose preservation**: hand-orbited viewpoints survive every surface/opacity/color/selection/measurement edit, while opening a new structure (via UI, Triage `J/K`, CLI, or MCP/WebSocket) cleanly auto-reframes via `sha256` detection.
+- **Supplementary Table S1 export** of all detected interface contacts as CSV / TSV / Markdown via `figmol contacts`, `/api/interactions/table`, MCP `export_contacts_table`, and 1-click Copy-Markdown / Download-CSV in the UI.
+- **Two new scientific surface colorings**: `surface_interface` (binding-footprint ΔSASA hot-patch on a porcelain surface) and `surface_bfactor` (B-factor flexibility / pLDDT).
+- **In-app receptor / partner / duplicate ligand copy switcher** in the Science drawer (with `partner_auth_seq` & `partner_icode` disambiguation and automatic role swapping) plus **1-click `Superpose` onto active complex** and error reporting in `BatchTriageDrawer`.
+- **Viewport ergonomics**: floating quick-viewpoint HUD (Pocket Focus · Overview · Orthographic · Measure · Copy PNG · Save Scene), one-click 2× HD screenshot to clipboard, live camera-exact 3D scale bar (`camera.getPixelSize`), natural-language quick-prompt chips, and `R` / `F` / `M` / `Esc` / `?` / `Ctrl+Shift+C` shortcuts.
+
+### Fixed & Changed
+- **Stress-tested 121/121 PASS across real RCSB PDB structures** (18 Fab antibodies, 18 nanobodies, 20 small-molecule drugs, 14 covalent/metal/cofactor, 18 cyclic/stapled/linear peptides, 15 PPI/PROTAC/TCR-pMHC, 9 DNA/RNA/CRISPR/glycoproteins, 9 NMR/monomer edge cases) in both backend and live Chromium/Edge WebGL2 interactive browser testing, plus 21/21 automated gate tests (including `test_gate7` & `test_gate8`).
+- Fixed `IndexError` 2D layout crash on metal-containing ligands (`HEM`, `1A3N`, `4HHB`, `3LN1`), cofactor self-clashes (`GDP`/`ADP`/`BTN`), same-chain intra-receptor disulfide `CovalentBridge` leaks, covalent warhead 1–3 false steric clashes, heavy-atom `rdDetermineBonds` cyclotriyne hallucinations, empty-report cache LRU eviction, safe DOM table construction in offline HTML exports (zero `innerHTML` interpolation), and `safe_child_path` enforcement across MCP disk exports.
+- Fixed inverted Mol\* v5.14 Slab Clipping direction & reload persistence, stripped hijacking Mol\* `FocusLoci`/`CameraControls` behaviors, added `Bond.Loci` picking, switched to temporal MSAA + `_imagePass` VRAM release, fixed `mvs.metadata.timestamp` cache busting & 60fps commit-on-release sliders, fixed 2D/3D badge & label AABB overlap (`0/121`), fixed behind-camera ghost labels, fixed 600 DPI & `T1_overview_inset` Panel (a) composite export parity, fixed passive wheel & pan capture in 2D SVG, and sped up giant-complex Shrake–Rupley ΔSASA by 4–20×.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed & Changed

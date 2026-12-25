@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import gemmi
 import httpx
 import numpy as np
+from scipy.spatial import cKDTree
 
 STANDARD_AA = {
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -19,30 +21,68 @@ STANDARD_AA = {
     "MSE", "SEC", "PYL",
 }
 
-SOLVENT_AND_BUFFERS = {
-    "HOH", "WAT", "DOD", "GOL", "EDO", "PEG", "PGE", "PE4", "PG4", "MPD",
-    "DMS", "DMSO", "ACT", "ACE", "SO4", "PO4", "CIT", "FMT", "TRS", "MES",
-    "EPE", "IMD", "CL", "NA", "K", "BR", "IOD", "NH4", "NO3", "BOG", "LDA",
-    "UNX", "UNL", "BCT", "TAR", "MAL", "SUC",
+NUCLEIC_DNA = {"DA", "DT", "DG", "DC", "DI", "DU"}
+NUCLEIC_RNA = {"A", "U", "G", "C", "I", "PSU", "M2G", "H2U", "5MU", "7MG", "1MA", "OMG", "OMC"}
+NUCLEIC_RESNAMES = NUCLEIC_DNA | NUCLEIC_RNA
+NUCLEIC_3_TO_1 = {
+    "DA": "A", "DT": "T", "DG": "G", "DC": "C", "DI": "I", "DU": "U",
+    "A": "A", "U": "U", "G": "G", "C": "C", "I": "I",
 }
 
-GLYCANS = {"NAG", "NDG", "BMA", "MAN", "FUC", "FUL", "GAL", "SIA", "NGA", "GLC", "BGC"}
+SOLVENT_AND_BUFFERS = {
+    # Water & common ions / salts
+    "HOH", "WAT", "DOD", "CL", "NA", "K", "BR", "IOD", "F", "NH4", "NO3", "SCN",
+    "SO4", "PO4", "PI", "POP", "SO3", "SUL", "AZI", "CAC", "ARS", "VO4", "BO3",
+    "BCT", "CO3", "CS", "RB", "LI", "TL",
+    # Cryoprotectants, PEGs, polyols, solvents
+    "GOL", "EDO", "PEG", "PGE", "PE4", "PG4", "1PE", "2PE", "P6G", "P33", "12P",
+    "PE5", "PE7", "PE8", "7PE", "P4G", "PG0", "PG5", "PG6", "EPE", "MPD", "MRD",
+    "DMS", "DMSO", "ACT", "ACY", "ACE", "NH2", "CIT", "FLC", "FMT", "TRS", "MES",
+    "MOPS", "MPO", "NHE", "HEP", "TES", "BTB", "B3P", "BIS", "IMD", "TAR", "TLA",
+    "MAL", "MLI", "SIN", "SUC", "TRE", "DIO", "BME", "DTT", "DTU", "TCEP", "HEZ",
+    "IPA", "EOH", "MOH", "ACN", "ETF", "UNX", "UNL", "BCN", "C8E", "CXE", "FES_BUF",
+    # Detergents commonly added to membrane protein crystals
+    "BOG", "LDA", "LMT", "DMU", "OGM", "DDM", "C10", "C12", "HTG", "OCT", "SDS",
+    "CHAPS", "CPS", "DAO", "UMQ", "BNG", "NGZ", "SQD",
+}
+
+# Membrane lipids (kept accessible in UI, but down-ranked below drug-like ligands & cofactors!)
+MEMBRANE_LIPIDS = {"CLR", "PLM", "MYR", "STE", "OLA", "OLC", "PC1", "P1O", "LHG", "CDL", "Y01", "7PH", "POV", "P6L"}
+
+GLYCANS = {
+    "NAG", "NDG", "BMA", "MAN", "FUC", "FUL", "GAL", "SIA", "NGA", "GLC", "BGC",
+    "BGL", "A2G", "XYS", "RAM", "KDN", "XYP", "GLA",
+}
 
 METALS = {
     "ZN", "MG", "CA", "MN", "FE", "FE2", "CU", "CU1", "CO", "NI", "CD", "HG", "PT", "AU",
+    "MO", "W", "V", "RU", "PD", "AG", "GA", "SR", "BA", "AL", "PB",
 }
 
 COFACTORS = {
     "HEM", "HEC", "HEA", "NAD", "NAP", "NDP", "FAD", "FMN", "ATP", "ADP", "AMP", "GTP", "GDP",
-    "SAM", "SAH", "PLP", "COA", "ACO", "BTN", "FES", "SF4", "F3S",
+    "ANP", "ACP", "GNP", "GCP", "SAM", "SAH", "PLP", "COA", "ACO", "BTN", "FES", "SF4", "F3S",
 }
+
+
+def _is_buffer_or_solvent(resname: str) -> bool:
+    code = resname.strip().upper()
+    if code in SOLVENT_AND_BUFFERS:
+        return True
+    try:
+        tr = gemmi.find_tabulated_residue(code)
+        if tr.found() and tr.kind in (gemmi.ResidueKind.HOH, gemmi.ResidueKind.BUF):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def select_primary_atoms(res: gemmi.Residue, include_h: bool = False) -> list[gemmi.Atom]:
     """Return one canonical conformer per atom name (filters altloc duplicates by highest occupancy / 'A' tiebreak)."""
     chosen: dict[str, gemmi.Atom] = {}
     for a in res:
-        if not include_h and a.element.name == "H":
+        if not include_h and a.element.is_hydrogen:
             continue
         aname = a.name
         alt = a.altloc
@@ -66,6 +106,7 @@ AA_3_TO_1 = {
     "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
     "MSE": "M",
+    **NUCLEIC_3_TO_1,
 }
 
 # Kyte-Doolittle hydrophobicity and formal residue charge at pH 7.4 (NOT Poisson-Boltzmann ESP)
@@ -76,6 +117,7 @@ HYDROPHOBICITY_KD = {
 }
 RESIDUE_CHARGE = {
     "LYS": 1.0, "ARG": 1.0, "HIS": 0.25, "ASP": -1.0, "GLU": -1.0,
+    "DA": -1.0, "DT": -1.0, "DG": -1.0, "DC": -1.0, "A": -1.0, "U": -1.0, "G": -1.0, "C": -1.0,
 }
 
 # Bondi van der Waals radii (Å) for standardized steric overlap clash analysis (>0.4 Å overlap)
@@ -160,9 +202,14 @@ class CanonicalComplex:
     default_receptor_chain: str | None
     default_partner_chain: str | None
     default_partner_resname: str | None
-    partner_kind: str  # ligand | cyclic_peptide | peptide | protein | none
+    partner_kind: str  # ligand | cyclic_peptide | peptide | protein | nucleic | none
     plddt_detected: bool
     plddt_scale_100: bool
+    default_receptor_chains: list[str] = field(default_factory=list)
+    default_partner_chains: list[str] = field(default_factory=list)
+    default_partner_auth_seq: int | None = None
+    default_partner_icode: str = ""
+    model_count: int = 1
     confidence_metrics: dict[str, Any] = field(default_factory=dict)
     pae_matrix: list[list[float]] | None = None
     pae_validation: dict[str, Any] = field(default_factory=dict)
@@ -189,9 +236,13 @@ class CanonicalComplex:
             "source_kind": self.source_kind,
             "experimental_method": self.experimental_method,
             "default_receptor_chain": self.default_receptor_chain,
+            "default_receptor_chains": self.default_receptor_chains or ([self.default_receptor_chain] if self.default_receptor_chain else []),
             "default_partner_chain": self.default_partner_chain,
+            "default_partner_chains": self.default_partner_chains or ([self.default_partner_chain] if self.default_partner_chain else []),
             "default_partner_resname": self.default_partner_resname,
+            "default_partner_auth_seq": self.default_partner_auth_seq,
             "partner_kind": self.partner_kind,
+            "model_count": self.model_count,
             "plddt_detected": self.plddt_detected,
             "confidence_metrics": self.confidence_metrics,
             "has_pae": self.pae_matrix is not None,
@@ -530,7 +581,8 @@ class StructureStore:
         self.cache_dir = cache_dir or (Path.home() / ".figmol" / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.offline = bool(offline) if offline is not None else (os.environ.get("FIGMOL_OFFLINE", "0") == "1")
-        self._mem: dict[str, CanonicalComplex] = {}
+        self._mem: OrderedDict[str, CanonicalComplex] = OrderedDict()
+        self._max_mem = 8
 
     def resolve_source(self, path_or_id: str) -> Path:
         raw = path_or_id.strip()
@@ -581,9 +633,16 @@ class StructureStore:
         data = path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         if sha in self._mem:
+            self._mem.move_to_end(sha)
             return self._mem[sha]
 
         st = gemmi.read_structure(str(path))
+        if len(st) == 0:
+            raise ValueError(f"Structure '{path.name}' contains zero atomic models.")
+        model_count = len(st)
+        # Trim multi-model NMR ensembles to Model 1 for deterministic display & 20x lower RAM/serve size
+        while len(st) > 1:
+            del st[1]
         st.setup_entities()
         model = st[0]
 
@@ -636,13 +695,15 @@ class StructureStore:
                     continue
                 centroid = np.mean(coords, axis=0).tolist()
                 ca = next((a for a in prim_atoms if a.name == "CA"), None)
+                if ca is None and r.name in NUCLEIC_RESNAMES:
+                    ca = next((a for a in prim_atoms if a.name == "P"), None) or next((a for a in prim_atoms if a.name == "C4'"), None)
                 ca_coord = [round(ca.pos.x, 3), round(ca.pos.y, 3), round(ca.pos.z, 3)] if ca else None
                 bfs = [a.b_iso for a in prim_atoms]
                 bf_mean = float(np.mean(bfs)) if bfs else 0.0
                 if is_poly:
                     bfactors_all.append(bf_mean)
                 lbl_seq = label_map.get((ch.name, r.seqid.num, ic), r.label_seq or r.seqid.num)
-                chir = _check_chirality(r) if is_poly else "unknown"
+                chir = _check_chirality(r) if (is_poly and r.name not in NUCLEIC_RESNAMES) else "unknown"
                 if is_poly and r.name in STANDARD_AA and chir == "D":
                     chirality_warnings.append(f"{ch.name}:{r.name}{r.seqid.num}{ic} has D-chirality despite standard L-residue name")
                 residues.append(
@@ -654,7 +715,7 @@ class StructureStore:
                         label_seq_id=int(lbl_seq),
                         resname=r.name,
                         is_polymer=is_poly,
-                        is_nonstandard=(is_poly and r.name not in STANDARD_AA),
+                        is_nonstandard=(is_poly and r.name not in STANDARD_AA and r.name not in NUCLEIC_RESNAMES),
                         b_factor_mean=bf_mean,
                         ca_coord=ca_coord,
                         centroid=[round(x, 3) for x in centroid],
@@ -713,15 +774,17 @@ class StructureStore:
 
         # Write normalized/repaired mmCIF strictly to internal cache (original user file is NEVER modified)
         served_cif = self.cache_dir / f"{sha[:16]}_served.cif"
-        if repaired_cyclic:
-            repaired_st = _inject_repaired_connections(st, repaired_cyclic)
+        repaired_all = repaired_cyclic + repaired_warheads
+        if repaired_all:
+            repaired_st = _inject_repaired_connections(st, repaired_all)
             repaired_st.make_mmcif_document().write_file(str(served_cif))
             st_for_use = repaired_st
-        elif path.suffix.lower() not in {".cif", ".mmcif"}:
+        elif path.suffix.lower() not in {".cif", ".mmcif"} or model_count > 1:
             st.make_mmcif_document().write_file(str(served_cif))
             st_for_use = st
         else:
-            served_cif.write_bytes(data)
+            if not served_cif.exists():
+                served_cif.write_bytes(data)
             st_for_use = st
 
         # Build chain summaries (with CDR annotation & compact 1D sequence strip entries)
@@ -731,46 +794,82 @@ class StructureStore:
         embedded_ccd = extract_embedded_chem_comp_bonds(path)
 
         chains: list[ChainSummary] = []
+        chain_poly_coords: dict[str, np.ndarray] = {}
+        lig_coords_map: dict[tuple[str, str, int, str], np.ndarray] = {}
         for ch in model:
             poly = list(ch.get_polymer())
             ligs_raw = list(ch.get_ligands())
             waters = list(ch.get_waters())
             label_ids = sorted({r.subchain for r in ch if r.subchain})
-            nonstd = sorted({r.name for r in poly if r.name not in STANDARD_AA})
+            nuc_count = sum(1 for r in poly if r.name in NUCLEIC_RESNAMES)
+            is_nucleic_chain = bool(poly and nuc_count >= max(1, int(0.6 * len(poly))))
+            dna_count = sum(1 for r in poly if r.name in NUCLEIC_DNA)
+            nonstd = sorted({r.name for r in poly if r.name not in STANDARD_AA and r.name not in NUCLEIC_RESNAMES})
             glycans = [f"{r.name}{r.seqid.num}" for r in ligs_raw if r.name in GLYCANS]
             metals = [f"{r.name}{r.seqid.num}" for r in ligs_raw if r.name in METALS]
             lig_items = []
             for r in ligs_raw:
-                if r.name in GLYCANS or r.name in METALS or r.name in SOLVENT_AND_BUFFERS:
+                if r.name in GLYCANS or r.name in METALS or _is_buffer_or_solvent(r.name):
                     continue
-                heavy = len(select_primary_atoms(r))
+                pa_lig = select_primary_atoms(r)
+                heavy = len(pa_lig)
                 if heavy >= 5:
+                    ic_lig = r.seqid.icode.strip()
+                    tier = 1 if r.name in MEMBRANE_LIPIDS else (2 if r.name in COFACTORS else 3)
                     lig_items.append(
-                        {"resname": r.name, "auth_seq_id": int(r.seqid.num), "icode": r.seqid.icode.strip(), "chain": ch.name, "heavy_atoms": heavy}
+                        {
+                            "resname": r.name,
+                            "auth_seq_id": int(r.seqid.num),
+                            "icode": ic_lig,
+                            "chain": ch.name,
+                            "heavy_atoms": heavy,
+                            "tier": tier,
+                        }
+                    )
+                    lig_coords_map[(ch.name, r.name, int(r.seqid.num), ic_lig)] = np.array(
+                        [[a.pos.x, a.pos.y, a.pos.z] for a in pa_lig], dtype=float
                     )
             cyclic_for_ch = [
                 b for b in all_covalent
-                if b.chain1 == ch.name and b.chain2 == ch.name and abs(b.auth_seq1 - b.auth_seq2) >= 2 and len(poly) <= 40
+                if b.chain1 == ch.name and b.chain2 == ch.name and abs(b.auth_seq1 - b.auth_seq2) >= 2 and len(poly) <= 40 and not is_nucleic_chain
             ]
             is_cyclic = len(cyclic_for_ch) > 0
             seq_str = "".join(AA_3_TO_1.get(r.name, "X") for r in poly)
             poly_auth_seqs = [int(r.seqid.num) for r in poly]
-            cdrs = detect_antibody_cdrs(seq_str, poly_auth_seqs)
+            cdrs = [] if is_nucleic_chain else detect_antibody_cdrs(seq_str, poly_auth_seqs)
             if len(poly) == 0:
                 role = "ligand_holder"
+            elif is_nucleic_chain:
+                role = "dna" if dna_count >= max(1, nuc_count // 2) else "rna"
             elif is_cyclic:
                 role = "cyclic_peptide"
             elif len(poly) <= 35:
                 role = "peptide"
-            elif cdrs or (95 <= len(poly) <= 155 and ("nanobody" in title.lower() or "sybody" in title.lower() or "vhh" in title.lower())):
+            elif cdrs:
+                dom = cdrs[0].get("domain", "VH/VHH")
+                if len(poly) <= 165:
+                    role = "antibody_vhh"
+                elif dom == "VL":
+                    role = "antibody_vl"
+                else:
+                    role = "antibody_vh"
+            elif 95 <= len(poly) <= 155 and ("nanobody" in title.lower() or "sybody" in title.lower() or "vhh" in title.lower()):
                 role = "antibody_vhh"
             else:
                 role = "receptor"
-            ch_bfs = [a.b_iso for r in poly for a in select_primary_atoms(r)]
+
+            # Collect polymer heavy-atom coordinates once for both mean B-factor, sequence strip, and proximity matrix
+            ch_bfs: list[float] = []
+            poly_pts: list[list[float]] = []
             seq_res_entries = []
             for r in poly:
                 pa = select_primary_atoms(r)
-                bf = float(np.mean([a.b_iso for a in pa])) if pa else 0.0
+                if pa:
+                    ch_bfs.extend(a.b_iso for a in pa)
+                    poly_pts.extend([a.pos.x, a.pos.y, a.pos.z] for a in pa)
+                    bf = float(np.mean([a.b_iso for a in pa]))
+                else:
+                    bf = 0.0
                 seq_res_entries.append(
                     {
                         "auth_seq_id": int(r.seqid.num),
@@ -780,6 +879,8 @@ class StructureStore:
                         "bfactor": round(bf, 1),
                     }
                 )
+            if poly_pts:
+                chain_poly_coords[ch.name] = np.array(poly_pts, dtype=float)
             chains.append(
                 ChainSummary(
                     auth_asym_id=ch.name,
@@ -828,31 +929,193 @@ class StructureStore:
                 exptl = "Experimental / Unannotated"
         plddt_scale_100 = bool(bfactors_all and max(bfactors_all) > 1.5)
 
-        # Auto-select default receptor & partner
+        # Proximity-verified smart biological default receptor & partner selection (Fab H+L, PROTAC, DNA/RNA, PPI, Peptide)
         poly_chains = [c for c in chains if c.polymer_length > 0]
+        chain_by_id = {c.auth_asym_id: c for c in chains}
         poly_sorted = sorted(poly_chains, key=lambda c: c.polymer_length, reverse=True)
-        default_receptor = poly_sorted[0].auth_asym_id if poly_sorted else None
-        default_partner_chain: str | None = None
+        chain_trees: dict[str, cKDTree] = {
+            cid: cKDTree(pts) for cid, pts in chain_poly_coords.items() if len(pts) > 0
+        }
+
+        # Pairwise inter-chain contact count matrix (atom pairs <= 4.5 Å, subsampled for huge chains)
+        contact_mat: dict[tuple[str, str], int] = {}
+        poly_ids_list = [c.auth_asym_id for c in poly_sorted if c.auth_asym_id in chain_trees]
+        for i in range(len(poly_ids_list)):
+            ci = poly_ids_list[i]
+            pts_i = chain_poly_coords[ci]
+            if len(pts_i) > 6000:
+                pts_i = pts_i[::2]
+            for j in range(i + 1, len(poly_ids_list)):
+                cj = poly_ids_list[j]
+                hits = chain_trees[cj].query_ball_point(pts_i, r=4.5)
+                cnt = sum(1 for h in hits if h)
+                if cnt > 0:
+                    contact_mat[(ci, cj)] = cnt
+                    contact_mat[(cj, ci)] = cnt
+
+        def _pair_contacts(a: str, b: str) -> int:
+            return contact_mat.get((a, b), 0)
+
+        default_receptor_chains: list[str] = [poly_sorted[0].auth_asym_id] if poly_sorted else []
+        default_partner_chains: list[str] = []
         default_partner_resname: str | None = None
+        default_partner_auth_seq: int | None = None
+        default_partner_icode: str = ""
         partner_kind = "none"
 
+        ab_roles = {"antibody_vh", "antibody_vl", "antibody_vhh"}
+        ab_chains = [c for c in poly_sorted if c.role in ab_roles]
+        non_ab_poly = [c for c in poly_sorted if c.role not in ab_roles and c.role not in ("dna", "rna")]
         peptides = [c for c in poly_sorted if c.role in ("cyclic_peptide", "peptide")]
-        if peptides:
-            p_ch = peptides[0]
-            default_partner_chain = p_ch.auth_asym_id
-            partner_kind = p_ch.role
-            if default_receptor == default_partner_chain and len(poly_sorted) > 1:
-                default_receptor = poly_sorted[1].auth_asym_id
-        else:
-            all_ligs = [lig for c in chains for lig in c.ligands]
-            if all_ligs:
-                best_lig = sorted(all_ligs, key=lambda lig: lig["heavy_atoms"], reverse=True)[0]
-                default_partner_chain = best_lig["chain"]
-                default_partner_resname = best_lig["resname"]
-                partner_kind = "ligand"
-            elif len(poly_sorted) >= 2:
-                default_partner_chain = poly_sorted[1].auth_asym_id
+        nucleics = [c for c in poly_sorted if c.role in ("dna", "rna")]
+        prot_only = [c for c in poly_sorted if c.role not in ("dna", "rna")]
+
+        # Evaluate candidate ligands with real polymer proximity (never pick unbound buffer or distant chain!)
+        scored_ligs: list[tuple[tuple[int, int, int, int], dict[str, Any], list[str]]] = []
+        for c in chains:
+            for lig in c.ligands:
+                lpts = lig_coords_map.get((lig["chain"], lig["resname"], lig["auth_seq_id"], lig["icode"]))
+                if lpts is None or len(lpts) == 0:
+                    continue
+                touching: list[tuple[int, str]] = []
+                for pid in poly_ids_list:
+                    hits = chain_trees[pid].query_ball_point(lpts, r=5.0)
+                    cnt = sum(len(h) for h in hits)
+                    if cnt >= 3:
+                        touching.append((cnt, pid))
+                if not touching:
+                    continue
+                touching.sort(reverse=True)
+                total_cnt = sum(t[0] for t in touching)
+                rec_list = [pid for _, pid in touching[:3]]  # supports PROTACs & dimer-interface drugs!
+                tier = int(lig.get("tier", 3))
+                # Strongly prefer drug-like (tier 3) > cofactor (tier 2) > membrane lipid (tier 1)
+                score = (tier, min(len(rec_list), 2), min(total_cnt, 200), int(lig["heavy_atoms"]))
+                scored_ligs.append((score, lig, rec_list))
+        scored_ligs.sort(key=lambda x: x[0], reverse=True)
+
+        # Priority 1: Cyclic or linear peptide bound to a contacting protein receptor
+        selected_done = False
+        if peptides and len(poly_sorted) >= 2:
+            pep_pairs: list[tuple[tuple[int, int, int], str, str, str]] = []
+            for p_ch in peptides:
+                is_cyc_p = 1 if p_ch.role == "cyclic_peptide" else 0
+                for r_ch in poly_sorted:
+                    if r_ch.auth_asym_id == p_ch.auth_asym_id or r_ch.role in ("cyclic_peptide", "peptide"):
+                        continue
+                    cnt = _pair_contacts(r_ch.auth_asym_id, p_ch.auth_asym_id)
+                    if cnt >= 5:
+                        pep_pairs.append(((is_cyc_p, cnt, r_ch.polymer_length), r_ch.auth_asym_id, p_ch.auth_asym_id, p_ch.role))
+            if pep_pairs:
+                pep_pairs.sort(reverse=True)
+                _, r_id, p_id, p_role = pep_pairs[0]
+                default_receptor_chains = [r_id]
+                default_partner_chains = [p_id]
+                partner_kind = p_role
+                selected_done = True
+
+        # Priority 2: Fab Antibody (VH+VL) or Nanobody (VHH) bound to a contacting non-antibody Antigen
+        # (unless a Tier-3 drug small molecule is specifically bound in a GPCR+Nanobody complex like 3P0G / 4MQS!)
+        has_tier3_drug = bool(scored_ligs and scored_ligs[0][0][0] == 3)
+        if not selected_done and ab_chains and non_ab_poly and not (has_tier3_drug and all(c.role == "antibody_vhh" for c in ab_chains)):
+            # Pair each VH/VHH with its contacting VL partner (if Fab), then score against contacting antigens
+            best_ab_hit: tuple[tuple[int, int, int], list[str], list[str]] | None = None
+            for ab in ab_chains:
+                fab_group = [ab.auth_asym_id]
+                if ab.role in ("antibody_vh", "antibody_vl"):
+                    # Find strongest contacting complementary antibody chain (Fab H+L partner)
+                    mate_role = "antibody_vl" if ab.role == "antibody_vh" else "antibody_vh"
+                    mates = [
+                        (_pair_contacts(ab.auth_asym_id, m.auth_asym_id), m.auth_asym_id)
+                        for m in ab_chains
+                        if m.auth_asym_id != ab.auth_asym_id and m.role in (mate_role, "antibody_vh", "antibody_vl")
+                    ]
+                    mates = [m for m in mates if m[0] >= 15]
+                    if mates:
+                        mates.sort(reverse=True)
+                        mate_id = mates[0][1]
+                        if ab.role == "antibody_vh":
+                            fab_group = [ab.auth_asym_id, mate_id]
+                        else:
+                            fab_group = [mate_id, ab.auth_asym_id]
+                for ag in non_ab_poly:
+                    ag_cnt = sum(_pair_contacts(fc, ag.auth_asym_id) for fc in fab_group)
+                    if ag_cnt >= 5:
+                        sc = (len(fab_group), ag_cnt, ag.polymer_length)
+                        if best_ab_hit is None or sc > best_ab_hit[0]:
+                            best_ab_hit = (sc, [ag.auth_asym_id], fab_group)
+            if best_ab_hit is not None:
+                _, default_receptor_chains, default_partner_chains = best_ab_hit
                 partner_kind = "protein"
+                selected_done = True
+
+        # Priority 3: Bound Drug-Like Small Molecule / PROTAC / Cofactor (with proximity-verified receptor_chains!)
+        if not selected_done and scored_ligs:
+            best_score, best_lig, rec_list = scored_ligs[0]
+            # Only let a Tier-1 lipid win if there is NO contacting protein-protein / nucleic interface!
+            has_strong_ppi = any(v >= 15 for v in contact_mat.values())
+            if best_score[0] >= 2 or not has_strong_ppi:
+                default_receptor_chains = rec_list
+                default_partner_chains = [best_lig["chain"]]
+                default_partner_resname = best_lig["resname"]
+                default_partner_auth_seq = int(best_lig["auth_seq_id"])
+                default_partner_icode = str(best_lig.get("icode", ""))
+                partner_kind = "ligand"
+                selected_done = True
+
+        # Priority 4: Protein-DNA / Protein-RNA complex (group base-paired nucleic strands together!)
+        if not selected_done and nucleics and prot_only:
+            best_pn: tuple[int, str, list[str]] | None = None
+            for p_ch in prot_only:
+                touching_nucs = [n_ch.auth_asym_id for n_ch in nucleics if _pair_contacts(p_ch.auth_asym_id, n_ch.auth_asym_id) >= 4]
+                if not touching_nucs:
+                    continue
+                # Expand with base-paired complementary strand(s)
+                nuc_group = list(touching_nucs)
+                for nid in list(nuc_group):
+                    for n2 in nucleics:
+                        if n2.auth_asym_id not in nuc_group and _pair_contacts(nid, n2.auth_asym_id) >= 10:
+                            nuc_group.append(n2.auth_asym_id)
+                total_c = sum(_pair_contacts(p_ch.auth_asym_id, nid) for nid in nuc_group)
+                if best_pn is None or total_c > best_pn[0]:
+                    best_pn = (total_c, p_ch.auth_asym_id, nuc_group)
+            if best_pn is not None:
+                _, rec_id, nuc_grp = best_pn
+                default_receptor_chains = [rec_id]
+                default_partner_chains = nuc_grp
+                partner_kind = "nucleic"
+                selected_done = True
+
+        # Priority 5: General contacting Protein-Protein or Nucleic-Nucleic pair (never pair non-touching chains!)
+        if not selected_done and len(poly_sorted) >= 2:
+            ppi_cands: list[tuple[tuple[int, int, int], str, str]] = []
+            for i in range(len(poly_sorted)):
+                ch_i = poly_sorted[i]
+                for j in range(i + 1, len(poly_sorted)):
+                    ch_j = poly_sorted[j]
+                    cnt = _pair_contacts(ch_i.auth_asym_id, ch_j.auth_asym_id)
+                    if cnt < 4:
+                        continue
+                    # Prefer heteromeric pairs (different lengths / different sequences) over crystal homodimers,
+                    # and never prefer Fab H<->L if any other contacting pair exists!
+                    is_hl_pair = {ch_i.role, ch_j.role} == {"antibody_vh", "antibody_vl"} or {
+                        ch_i.auth_asym_id.upper(), ch_j.auth_asym_id.upper()
+                    } == {"H", "L"}
+                    hetero = 1 if (abs(ch_i.polymer_length - ch_j.polymer_length) > 3 or ch_i.sequence[:30] != ch_j.sequence[:30]) else 0
+                    sc = (0 if is_hl_pair else 1, hetero, cnt)
+                    # Put longer chain as receptor, shorter as partner
+                    r_id, p_id = (ch_i.auth_asym_id, ch_j.auth_asym_id) if ch_i.polymer_length >= ch_j.polymer_length else (ch_j.auth_asym_id, ch_i.auth_asym_id)
+                    ppi_cands.append((sc, r_id, p_id))
+            if ppi_cands:
+                ppi_cands.sort(reverse=True)
+                _, r_id, p_id = ppi_cands[0]
+                default_receptor_chains = [r_id]
+                default_partner_chains = [p_id]
+                partner_kind = "nucleic" if chain_by_id[p_id].role in ("dna", "rna") else "protein"
+                selected_done = True
+
+        default_receptor = default_receptor_chains[0] if default_receptor_chains else None
+        default_partner_chain = default_partner_chains[0] if default_partner_chains else None
 
         cpx = CanonicalComplex(
             sha256=sha,
@@ -870,6 +1133,11 @@ class StructureStore:
             default_receptor_chain=default_receptor,
             default_partner_chain=default_partner_chain,
             default_partner_resname=default_partner_resname,
+            default_receptor_chains=default_receptor_chains,
+            default_partner_chains=default_partner_chains,
+            default_partner_auth_seq=default_partner_auth_seq,
+            default_partner_icode=default_partner_icode,
+            model_count=model_count,
             partner_kind=partner_kind,
             plddt_detected=plddt_detected,
             plddt_scale_100=plddt_scale_100,
@@ -888,6 +1156,8 @@ class StructureStore:
                 cpx.confidence_metrics["lis"] = computed["lis"]
                 cpx.confidence_metrics["pdockq2"] = computed["pdockq2"]
         self._mem[sha] = cpx
+        while len(self._mem) > self._max_mem:
+            self._mem.popitem(last=False)
         return cpx
 
     def superpose_onto_primary(

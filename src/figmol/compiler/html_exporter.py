@@ -7,6 +7,9 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from scipy.spatial import cKDTree
+
 from figmol._version import __version__
 from figmol.compiler.mvs_compiler import generate_methods_snippet
 from figmol.compiler.svg_composer import (
@@ -15,7 +18,7 @@ from figmol.compiler.svg_composer import (
 )
 from figmol.engine import StudioEngine
 from figmol.science.interactions import InteractionReport
-from figmol.science.structure import CanonicalComplex
+from figmol.science.structure import CanonicalComplex, select_primary_atoms
 
 
 def _extract_lightweight_3d_scene(cpx: CanonicalComplex, report: InteractionReport) -> dict[str, Any]:
@@ -32,63 +35,61 @@ def _extract_lightweight_3d_scene(cpx: CanonicalComplex, report: InteractionRepo
     par_res = report.partner_resname
 
     all_pts: list[list[float]] = []
+    par_chs_set = set(cpx.default_partner_chains) if (par_ch == cpx.default_partner_chain and cpx.default_partner_chains) else ({par_ch} if par_ch else set())
     for ch in model:
         pts: list[list[float]] = []
         for r in ch.get_polymer():
-            ca = r.find_atom("CA", "*")
+            pa = select_primary_atoms(r)
+            ca = next((a for a in pa if a.name == "CA"), None) or next((a for a in pa if a.name in ("P", "C4'")), None)
             if ca:
                 pt = [round(ca.pos.x, 2), round(ca.pos.y, 2), round(ca.pos.z, 2)]
                 pts.append(pt)
                 all_pts.append(pt)
         if pts:
-            is_par = (ch.name == par_ch and par_res is None)
+            is_par = (ch.name in par_chs_set and par_res is None)
             chains_trace.append({"chain": ch.name, "role": "partner" if is_par else "receptor", "ca": pts})
 
-    # Partner heavy atoms (for sticks)
+    # Partner heavy atoms (for sticks; O(N) polymer check + altloc-safe + Deuterium-safe)
     if par_ch and par_ch in [c.name for c in model]:
         ch = model[par_ch]
+        poly_keys = {(r.seqid.num, r.seqid.icode.strip(), r.name) for r in ch.get_polymer()}
         for r in ch:
             if r.is_water():
                 continue
+            ic = r.seqid.icode.strip()
             if par_res is not None and r.name != par_res:
                 continue
-            if par_res is None and r.name not in {rr.resname for rr in cpx.residues if rr.chain_auth == par_ch and rr.is_polymer}:
+            if par_res is None and (r.seqid.num, ic, r.name) not in poly_keys:
                 continue
-            for a in r:
-                if a.element.name == "H":
-                    continue
-                if a.altloc not in ("\x00", "", " ", "A"):
-                    continue
+            for a in select_primary_atoms(r):
                 pt = [round(a.pos.x, 2), round(a.pos.y, 2), round(a.pos.z, 2)]
-                partner_atoms_3d.append({"el": a.element.name.upper(), "name": f"{r.name}{r.seqid.num}.{a.name}", "p": pt})
+                partner_atoms_3d.append({"el": a.element.name.upper(), "name": f"{r.name}{r.seqid.num}{ic}.{a.name}", "p": pt})
                 all_pts.append(pt)
                 if len(partner_atoms_3d) >= 450:
                     break
+            if len(partner_atoms_3d) >= 450:
+                break
 
-    # Fast covalent bonds for partner sticks
-    n_pa = len(partner_atoms_3d)
-    for i in range(n_pa):
-        pi = partner_atoms_3d[i]["p"]
-        for j in range(i + 1, min(n_pa, i + 28)):
-            pj = partner_atoms_3d[j]["p"]
-            d2 = (pi[0] - pj[0]) ** 2 + (pi[1] - pj[1]) ** 2 + (pi[2] - pj[2]) ** 2
-            if 0.4 < d2 <= 3.35:
-                partner_bonds_3d.append([i, j])
+    # Fast cKDTree covalent bonds for partner sticks (catches macrocycle/PROTAC ring closures!)
+    if len(partner_atoms_3d) >= 2:
+        p_arr = np.array([a["p"] for a in partner_atoms_3d], dtype=float)
+        p_tree = cKDTree(p_arr)
+        for i, j in sorted(p_tree.query_pairs(r=1.95)):
+            if float(np.linalg.norm(p_arr[i] - p_arr[j])) > 0.65:
+                partner_bonds_3d.append([int(i), int(j)])
 
     # Contacting receptor pocket sidechain atoms + sticks + bridged waters (~3 KB so contact lines land on real atoms!)
-    pocket_keys = {(c.receptor_chain, int(c.receptor_auth_seq)) for c in report.contacts[:24] if c.kind != "IMHB"}
+    pocket_keys = {(c.receptor_chain, int(c.receptor_auth_seq), c.receptor_icode.strip()) for c in report.contacts[:24] if c.kind != "IMHB"}
     for r_if in report.interface_receptor_residues[:8]:
-        pocket_keys.add((r_if["chain"], int(r_if["auth_seq_id"])))
+        pocket_keys.add((r_if["chain"], int(r_if["auth_seq_id"]), str(r_if.get("icode", "")).strip()))
     pocket_atoms_3d: list[dict[str, Any]] = []
     pocket_bonds_3d: list[list[int]] = []
     for ch in model:
         for r in ch.get_polymer():
-            if (ch.name, int(r.seqid.num)) not in pocket_keys:
+            if (ch.name, int(r.seqid.num), r.seqid.icode.strip()) not in pocket_keys:
                 continue
             start_idx = len(pocket_atoms_3d)
-            for a in r:
-                if a.element.name == "H" or a.altloc not in ("\x00", "", " ", "A"):
-                    continue
+            for a in select_primary_atoms(r):
                 pt = [round(a.pos.x, 2), round(a.pos.y, 2), round(a.pos.z, 2)]
                 pocket_atoms_3d.append({"el": a.element.name.upper(), "p": pt})
             end_idx = len(pocket_atoms_3d)
@@ -273,9 +274,29 @@ if (SUMMARY.counts.SaltBridge) addChip("Salt: " + SUMMARY.counts.SaltBridge);
 addChip("Clashes: " + SUMMARY.steric_clashes);
 
 // Populate contacts table & methods
+// Build the contacts table with safe DOM helpers (textContent only - never innerHTML interpolation).
 const tbl = document.getElementById("contacts-tbl");
-tbl.innerHTML = "<thead><tr><th>Type</th><th>Partner</th><th>Receptor</th><th>Dist (Å)</th><th>Evidence</th></tr></thead><tbody>" +
-  CONTACTS.map(c => `<tr><td><b>${{c.kind}}</b></td><td>${{c.partner_label}}.${{c.partner_atom}}</td><td>${{c.receptor_label}}.${{c.receptor_atom}}</td><td>${{c.distance}}</td><td>${{c.evidence_level || "heavy_atom"}}</td></tr>`).join("") + "</tbody>";
+const cell = (tag, text, bold) => {{
+  const el = document.createElement(tag);
+  if (bold) {{ const b = document.createElement("b"); b.textContent = text; el.appendChild(b); }}
+  else {{ el.textContent = text; }}
+  return el;
+}};
+const thead = document.createElement("thead");
+const hrow = document.createElement("tr");
+["Type", "Partner", "Receptor", "Dist (Å)", "Evidence"].forEach(h => hrow.appendChild(cell("th", h, false)));
+thead.appendChild(hrow);
+const tbody = document.createElement("tbody");
+for (const c of CONTACTS) {{
+  const tr = document.createElement("tr");
+  tr.appendChild(cell("td", String(c.kind ?? ""), true));
+  tr.appendChild(cell("td", String(c.partner_label ?? "") + "." + String(c.partner_atom ?? ""), false));
+  tr.appendChild(cell("td", String(c.receptor_label ?? "") + "." + String(c.receptor_atom ?? ""), false));
+  tr.appendChild(cell("td", String(c.distance ?? ""), false));
+  tr.appendChild(cell("td", String(c.evidence_level || "heavy_atom"), false));
+  tbody.appendChild(tr);
+}}
+tbl.replaceChildren(thead, tbody);
 document.getElementById("methods-box").textContent = SUMMARY.methods;
 
 // Tab switch

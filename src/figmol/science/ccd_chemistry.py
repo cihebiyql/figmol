@@ -11,7 +11,6 @@ import gemmi
 import httpx
 import numpy as np
 from rdkit import Chem, RDLogger
-from rdkit.Chem import rdDetermineBonds
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -201,8 +200,14 @@ def build_rdkit_mol_with_ccd(
     try:
         rw = Chem.RWMol()
         for a in ratoms:
-            el = a["element"].capitalize()
-            atom = Chem.Atom(el)
+            raw_el = a["element"].strip().upper()
+            if raw_el == "D":
+                raw_el = "H"
+            el = raw_el.capitalize()
+            try:
+                atom = Chem.Atom(el)
+            except Exception:
+                atom = Chem.Atom("C")
             atom.SetProp("atom_name", a["atom_name"])
             rw.AddAtom(atom)
         conf = Chem.Conformer(n)
@@ -250,53 +255,42 @@ def build_rdkit_mol_with_ccd(
                         adj[j].append(i)
                         rw2.AddBond(i, j, Chem.BondType.SINGLE)
             m_conn = rw2.GetMol()
-            # Try RDKit's built-in xyz2mol perception first on clean small molecules if it succeeds
-            perceived: Chem.Mol | None = None
-            try:
-                m_try = Chem.Mol(m_conn)
-                rdDetermineBonds.DetermineBondOrders(m_try, charge=0)
-                if m_try.GetNumBonds() >= max(1, n - 3):
-                    perceived = m_try
-            except Exception:
-                perceived = None
-
-            if perceived is not None:
-                rw2 = Chem.RWMol(perceived)
-            else:
-                # Deterministic geometric fallback with FIXED sulfonyl/phosphoryl/cyano/5-ring rules
-                sssr = [list(r) for r in Chem.GetSymmSSSR(m_conn)]
-                rw2 = Chem.RWMol(m_conn)
-                planar_ring_bonds: set[tuple[int, int]] = set()
-                aromatic_atoms: set[int] = set()
-                for ring in sssr:
-                    if len(ring) in (5, 6):
-                        pts = coords[ring]
-                        _, s, _ = np.linalg.svd(pts - pts.mean(axis=0))
-                        if s[-1] < 0.14:
-                            aromatic_atoms.update(ring)
-                            for k in range(len(ring)):
-                                u, v = ring[k], ring[(k + 1) % len(ring)]
-                                planar_ring_bonds.add((min(u, v), max(u, v)))
-                for idx in aromatic_atoms:
-                    rw2.GetAtomWithIdx(idx).SetIsAromatic(True)
-                for b in list(rw2.GetBonds()):
-                    u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
-                    e1, e2 = ratoms[u]["element"], ratoms[v]["element"]
-                    d = float(np.linalg.norm(coords[u] - coords[v]))
-                    if (min(u, v), max(u, v)) in planar_ring_bonds:
-                        b.SetBondType(Chem.BondType.AROMATIC)
-                        b.SetIsAromatic(True)
-                    elif (e1 == "C" and e2 == "C" and d < 1.24) or (
-                        {e1, e2} == {"C", "N"} and d < 1.19 and (len(adj[u]) == 1 or len(adj[v]) == 1)
-                    ):
-                        b.SetBondType(Chem.BondType.TRIPLE)
-                    elif (
-                        ({e1, e2} == {"C", "O"} and d < 1.27 and (len(adj[u]) == 1 or len(adj[v]) == 1))
-                        or ({e1, e2} == {"S", "O"} and d < 1.52 and (len(adj[u]) == 1 or len(adj[v]) == 1))
-                        or ({e1, e2} == {"P", "O"} and d < 1.56 and (len(adj[u]) == 1 or len(adj[v]) == 1))
-                        or ({e1, e2} == {"C", "N"} and d < 1.32 and (len(adj[u]) <= 2 and len(adj[v]) <= 2))
-                    ):
-                        b.SetBondType(Chem.BondType.DOUBLE)
+            # Never invoke rdDetermineBonds.DetermineBondOrders on heavy-atom-only coordinates:
+            # RDKit xyz2mol requires explicit hydrogens and otherwise hallucinates cyclotriynes (c1c#cc#cc#1).
+            # Use our deterministic geometric bond-order perception (planar 5/6 aromatic rings + C=O/S=O/P=O/C#N/C=N).
+            sssr = [list(r) for r in Chem.GetSymmSSSR(m_conn)]
+            rw2 = Chem.RWMol(m_conn)
+            planar_ring_bonds: set[tuple[int, int]] = set()
+            aromatic_atoms: set[int] = set()
+            for ring in sssr:
+                if len(ring) in (5, 6):
+                    pts = coords[ring]
+                    _, s, _ = np.linalg.svd(pts - pts.mean(axis=0))
+                    if s[-1] < 0.14:
+                        aromatic_atoms.update(ring)
+                        for k in range(len(ring)):
+                            u, v = ring[k], ring[(k + 1) % len(ring)]
+                            planar_ring_bonds.add((min(u, v), max(u, v)))
+            for idx in aromatic_atoms:
+                rw2.GetAtomWithIdx(idx).SetIsAromatic(True)
+            for b in list(rw2.GetBonds()):
+                u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+                e1, e2 = ratoms[u]["element"], ratoms[v]["element"]
+                d = float(np.linalg.norm(coords[u] - coords[v]))
+                if (min(u, v), max(u, v)) in planar_ring_bonds:
+                    b.SetBondType(Chem.BondType.AROMATIC)
+                    b.SetIsAromatic(True)
+                elif (e1 == "C" and e2 == "C" and d < 1.24) or (
+                    {e1, e2} == {"C", "N"} and d < 1.19 and (len(adj[u]) == 1 or len(adj[v]) == 1)
+                ):
+                    b.SetBondType(Chem.BondType.TRIPLE)
+                elif (
+                    ({e1, e2} == {"C", "O"} and d < 1.27 and (len(adj[u]) == 1 or len(adj[v]) == 1))
+                    or ({e1, e2} == {"S", "O"} and d < 1.52 and (len(adj[u]) == 1 or len(adj[v]) == 1))
+                    or ({e1, e2} == {"P", "O"} and d < 1.56 and (len(adj[u]) == 1 or len(adj[v]) == 1))
+                    or ({e1, e2} == {"C", "N"} and d < 1.32 and (len(adj[u]) <= 2 and len(adj[v]) <= 2))
+                ):
+                    b.SetBondType(Chem.BondType.DOUBLE)
 
         m_out = rw2.GetMol()
         try:
@@ -400,8 +394,9 @@ def classify_ligand_atom_chemistry(
                 a["implicit_h"] = 0
             elif deg == 1:
                 d_bond = float(np.linalg.norm(a["coord"] - a["nbr_coords"][0])) if a.get("nbr_coords") else 1.4
-                if is_double_bonded or bonded_to_s_or_p or is_carboxylate_or_phos or formal_chg < 0 or d_bond <= 1.28:
-                    # Carbonyl C=O, sulfonyl S=O, phosphoryl P=O, carboxylate O-, nitro: ACCEPTOR ONLY!
+                is_n_oxide = deg == 1 and nbr_atoms and nbr_atoms[0].GetSymbol().upper() == "N"
+                if is_double_bonded or bonded_to_s_or_p or is_carboxylate_or_phos or is_n_oxide or formal_chg < 0 or d_bond <= 1.28:
+                    # Carbonyl C=O, sulfonyl S=O, phosphoryl P=O, carboxylate O-, nitro/N-oxide: ACCEPTOR ONLY!
                     a["is_donor"] = False
                     a["is_acceptor"] = True
                     a["hybridization"] = "sp2"
@@ -444,8 +439,9 @@ def classify_ligand_atom_chemistry(
                 a["hybridization"] = "sp3"
                 a["implicit_h"] = max(0, 4 - deg)
             elif deg == 3:
-                if is_arom or is_amide_or_sulfon:
-                    # Bridgehead aromatic N or tertiary amide/sulfonamide: delocalized lone pair -> neither donor nor acceptor!
+                term_o_nbrs = sum(1 for na in nbr_atoms if na.GetSymbol().upper() == "O" and na.GetDegree() == 1)
+                if term_o_nbrs >= 2 or is_arom or is_amide_or_sulfon:
+                    # Nitro -NO2, bridgehead aromatic N, or tertiary amide/sulfonamide: neither donor nor acceptor!
                     a["is_donor"] = False
                     a["is_acceptor"] = False
                     a["hybridization"] = "sp2"
@@ -487,11 +483,27 @@ def classify_ligand_atom_chemistry(
                             a["implicit_h"] = 1
                         a["hybridization"] = "sp2_arom"
                     else:
-                        # 6-membered pyridine / pyrimidine / quinazoline =N-: strictly in-plane acceptor-only!
-                        a["is_donor"] = False
-                        a["is_acceptor"] = True
-                        a["hybridization"] = "sp2_arom"
-                        a["implicit_h"] = 0
+                        # 6-membered heteroaromatic N: distinguish lactam/pyridone/guanine/thymine -NH-
+                        # (adjacent to an exocyclic C=O) from pyridine/pyrimidine/quinazoline =N- acceptor!
+                        has_adjacent_carbonyl = any(
+                            na.GetSymbol().upper() == "C"
+                            and any(
+                                nb.GetSymbol().upper() == "O"
+                                and nb.GetDegree() == 1
+                                for nb in na.GetNeighbors()
+                            )
+                            for na in nbr_atoms
+                        )
+                        if has_adjacent_carbonyl:
+                            a["is_donor"] = True
+                            a["is_acceptor"] = False
+                            a["hybridization"] = "sp2_arom"
+                            a["implicit_h"] = 1
+                        else:
+                            a["is_donor"] = False
+                            a["is_acceptor"] = True
+                            a["hybridization"] = "sp2_arom"
+                            a["implicit_h"] = 0
                 elif has_double:
                     # Imine =N-R: acceptor only
                     a["is_donor"] = False

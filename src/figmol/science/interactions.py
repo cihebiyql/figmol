@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +23,7 @@ from figmol.science.structure import (
     COFACTORS,
     GLYCANS,
     METALS,
+    NUCLEIC_RESNAMES,
     SOLVENT_AND_BUFFERS,
     STANDARD_AA,
     VDW_RADII,
@@ -40,6 +42,35 @@ RESIDUE_PHYS_CLASS: dict[str, str] = {
     "SER": "polar", "THR": "polar", "ASN": "polar", "GLN": "polar", "CYS": "polar",
     "ALA": "hydrophobic", "VAL": "hydrophobic", "LEU": "hydrophobic", "ILE": "hydrophobic",
     "MET": "hydrophobic", "PRO": "hydrophobic", "GLY": "hydrophobic", "NLE": "hydrophobic",
+    "DA": "acidic", "DT": "acidic", "DG": "acidic", "DC": "acidic",
+    "A": "acidic", "U": "acidic", "G": "acidic", "C": "acidic",
+}
+
+# Static canonical DNA/RNA H-bond roles, negative phosphates, and nucleobase aromatic rings (zero RDKit overhead!)
+NUCLEIC_NEG_ATOMS = {"OP1", "OP2", "O1P", "O2P", "OP3"}
+NUCLEIC_BASE_HBOND: dict[str, dict[str, tuple[bool, bool, str]]] = {
+    "A": {"N1": (False, True, "sp2_arom"), "N3": (False, True, "sp2_arom"), "N7": (False, True, "sp2_arom"), "N6": (True, False, "sp2")},
+    "DA": {"N1": (False, True, "sp2_arom"), "N3": (False, True, "sp2_arom"), "N7": (False, True, "sp2_arom"), "N6": (True, False, "sp2")},
+    "G": {"N1": (True, False, "sp2_arom"), "N2": (True, False, "sp2"), "N3": (False, True, "sp2_arom"), "N7": (False, True, "sp2_arom"), "O6": (False, True, "sp2")},
+    "DG": {"N1": (True, False, "sp2_arom"), "N2": (True, False, "sp2"), "N3": (False, True, "sp2_arom"), "N7": (False, True, "sp2_arom"), "O6": (False, True, "sp2")},
+    "C": {"N3": (False, True, "sp2_arom"), "N4": (True, False, "sp2"), "O2": (False, True, "sp2")},
+    "DC": {"N3": (False, True, "sp2_arom"), "N4": (True, False, "sp2"), "O2": (False, True, "sp2")},
+    "T": {"N3": (True, False, "sp2_arom"), "O2": (False, True, "sp2"), "O4": (False, True, "sp2")},
+    "DT": {"N3": (True, False, "sp2_arom"), "O2": (False, True, "sp2"), "O4": (False, True, "sp2")},
+    "U": {"N3": (True, False, "sp2_arom"), "O2": (False, True, "sp2"), "O4": (False, True, "sp2")},
+    "DU": {"N3": (True, False, "sp2_arom"), "O2": (False, True, "sp2"), "O4": (False, True, "sp2")},
+}
+NUCLEIC_AROMATIC_RINGS: dict[str, list[list[str]]] = {
+    "A": [["N1", "C2", "N3", "C4", "C5", "C6"], ["N7", "C8", "N9", "C4", "C5"]],
+    "DA": [["N1", "C2", "N3", "C4", "C5", "C6"], ["N7", "C8", "N9", "C4", "C5"]],
+    "G": [["N1", "C2", "N3", "C4", "C5", "C6"], ["N7", "C8", "N9", "C4", "C5"]],
+    "DG": [["N1", "C2", "N3", "C4", "C5", "C6"], ["N7", "C8", "N9", "C4", "C5"]],
+    "C": [["N1", "C2", "N3", "C4", "C5", "C6"]],
+    "DC": [["N1", "C2", "N3", "C4", "C5", "C6"]],
+    "T": [["N1", "C2", "N3", "C4", "C5", "C6"]],
+    "DT": [["N1", "C2", "N3", "C4", "C5", "C6"]],
+    "U": [["N1", "C2", "N3", "C4", "C5", "C6"]],
+    "DU": [["N1", "C2", "N3", "C4", "C5", "C6"]],
 }
 
 
@@ -200,15 +231,22 @@ class InteractionReport:
 
 
 def _infer_atom_graph(atoms: list[dict[str, Any]]) -> list[list[int]]:
-    """Build heavy-atom covalent neighbor adjacency list grouped strictly by (chain, auth_seq, icode)."""
+    """Build heavy-atom covalent neighbor adjacency list (intra-residue + inter-residue peptide C(i-1)-N(i) links)."""
     n = len(atoms)
     adj: list[list[int]] = [[] for _ in range(n)]
     if n == 0:
         return adj
     pt = Chem.GetPeriodicTable()
     by_res: dict[tuple[str, int, str], list[int]] = {}
+    backbone_c: list[int] = []
+    backbone_n: list[int] = []
     for idx, a in enumerate(atoms):
         by_res.setdefault((a["chain"], a["auth_seq"], a["icode"]), []).append(idx)
+        if a["is_polymer"]:
+            if a["atom_name"] == "C":
+                backbone_c.append(idx)
+            elif a["atom_name"] == "N":
+                backbone_n.append(idx)
     for idxs in by_res.values():
         k = len(idxs)
         for i in range(k):
@@ -227,6 +265,20 @@ def _infer_atom_graph(atoms: list[dict[str, Any]]) -> list[list[int]]:
                 if 0.6 < d <= (ri + rj) * 1.24:
                     adj[idxs[i]].append(idxs[j])
                     adj[idxs[j]].append(idxs[i])
+    # Link peptide bonds C(i-1)-N(i) across adjacent polymer residues (accurate backbone N-H cone geometry!)
+    if backbone_c and backbone_n:
+        c_arr = np.array([atoms[i]["coord"] for i in backbone_c], dtype=float)
+        n_arr = np.array([atoms[i]["coord"] for i in backbone_n], dtype=float)
+        c_tree = cKDTree(c_arr)
+        for ni_local, hits in enumerate(c_tree.query_ball_point(n_arr, r=1.58)):
+            n_idx = backbone_n[ni_local]
+            na = atoms[n_idx]
+            for ci_local in hits:
+                c_idx = backbone_c[ci_local]
+                ca = atoms[c_idx]
+                if ca["chain"] == na["chain"] and (ca["auth_seq"], ca["icode"]) != (na["auth_seq"], na["icode"]):
+                    adj[n_idx].append(c_idx)
+                    adj[c_idx].append(n_idx)
     return adj
 
 
@@ -238,6 +290,7 @@ def _collect_atoms(
     include_polymer_only: bool = False,
     include_hetero_cofactors: bool = False,
     target_ligand_seq: tuple[int, str] | None = None,
+    exclude_res_keys: set[tuple[str, int, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[np.ndarray]]:
     """Collect altloc-deduplicated heavy atoms + optional explicit H coordinates for Baker-Hubbard geometry."""
     label_lookup = {(r.chain_auth, r.auth_seq_id, r.icode): r.label_seq_id for r in cpx.residues}
@@ -260,6 +313,8 @@ def _collect_atoms(
         if r.is_water():
             continue
         ic = r.seqid.icode.strip()
+        if exclude_res_keys and (chain_name, int(r.seqid.num), ic) in exclude_res_keys:
+            continue
         is_poly = (r.seqid.num, ic, r.name) in poly_ids
         if resname_filter is not None:
             if r.name != resname_filter:
@@ -281,7 +336,7 @@ def _collect_atoms(
         for a in prim_all:
             el = a.element.name.upper()
             coord = np.array([a.pos.x, a.pos.y, a.pos.z], dtype=float)
-            if el == "H":
+            if a.element.is_hydrogen:
                 explicit_hs.append(coord)
                 continue
             out.append(
@@ -337,7 +392,7 @@ def _assign_chemistry_and_roles(
         a["is_apolar_carbon"] = False
         a["is_positive_center"] = False
         a["is_negative_center"] = False
-        if (not a["is_polymer"] or a["resname"] not in STANDARD_AA) and not a.get("is_metal"):
+        if (not a["is_polymer"] or (a["resname"] not in STANDARD_AA and a["resname"] not in NUCLEIC_RESNAMES)) and not a.get("is_metal"):
             nonstd_groups.setdefault((a["chain"], a["auth_seq"], a["icode"]), []).append(idx)
 
     rdkit_mols: dict[tuple[str, int, str], Chem.Mol] = {}
@@ -370,6 +425,27 @@ def _assign_chemistry_and_roles(
             continue
 
         if a["is_polymer"]:
+            if rname in NUCLEIC_RESNAMES:
+                # Static canonical DNA/RNA backbone & nucleobase chemistry (zero RDKit overhead!)
+                if aname in NUCLEIC_NEG_ATOMS:
+                    a["is_acceptor"] = True
+                    a["is_negative_center"] = True
+                    a["hybridization"] = "sp2"
+                elif aname in {"O3'", "O5'", "O4'"}:
+                    a["is_acceptor"] = True
+                    a["hybridization"] = "sp3"
+                elif aname == "O2'":
+                    a["is_donor"] = True
+                    a["is_acceptor"] = True
+                    a["hybridization"] = "sp3"
+                elif rname in NUCLEIC_BASE_HBOND and aname in NUCLEIC_BASE_HBOND[rname]:
+                    d_flag, a_flag, hyb = NUCLEIC_BASE_HBOND[rname][aname]
+                    a["is_donor"] = d_flag
+                    a["is_acceptor"] = a_flag
+                    a["hybridization"] = hyb
+                elif el == "C" and aname in {"C5", "C6", "C7", "C5M", "C2'", "C3'"} and not any(ne in {"N", "O"} for ne in nbr_els):
+                    a["is_apolar_carbon"] = True
+                continue
             if aname == "N":
                 a["is_positive_center"] = False
                 a["is_negative_center"] = False
@@ -566,6 +642,27 @@ def _residue_aromatic_rings(
                         "normal": vh[-1],
                     }
                 )
+        elif rname in NUCLEIC_AROMATIC_RINGS:
+            for ring_names in NUCLEIC_AROMATIC_RINGS[rname]:
+                wset = set(ring_names)
+                r_sub = [a for a in ratoms if a["atom_name"] in wset]
+                if len(r_sub) >= 5:
+                    pts = np.array([a["coord"] for a in r_sub], dtype=float)
+                    center = pts.mean(axis=0)
+                    _, _, vh = np.linalg.svd(pts - center)
+                    rings.append(
+                        {
+                            "chain": ch,
+                            "auth_seq": seq,
+                            "icode": ic,
+                            "label_seq": ratoms[0]["label_seq"],
+                            "resname": rname,
+                            "atom_name": "RING",
+                            "ring_atoms": [a["atom_name"] for a in r_sub],
+                            "center": center,
+                            "normal": vh[-1],
+                        }
+                    )
         else:
             mol = rdkit_mols.get((ch, seq, ic))
             if mol is not None:
@@ -580,6 +677,12 @@ def _residue_aromatic_rings(
                     center = pts.mean(axis=0)
                     _, s, vh = np.linalg.svd(pts - center)
                     if s[-1] < 0.14 or all(mol.GetAtomWithIdx(i).GetIsAromatic() for i in ring_idxs):
+                        r_atom_names = [
+                            mol.GetAtomWithIdx(i).GetProp("atom_name")
+                            if mol.GetAtomWithIdx(i).HasProp("atom_name")
+                            else f"A{i}"
+                            for i in ring_idxs
+                        ]
                         rings.append(
                             {
                                 "chain": ch,
@@ -587,8 +690,8 @@ def _residue_aromatic_rings(
                                 "icode": ic,
                                 "label_seq": ratoms[0]["label_seq"],
                                 "resname": rname,
-                                "atom_name": "RING:" + ",".join(ratoms[i]["atom_name"] for i in ring_idxs),
-                                "ring_atoms": [ratoms[i]["atom_name"] for i in ring_idxs],
+                                "atom_name": "RING:" + ",".join(r_atom_names),
+                                "ring_atoms": r_atom_names,
                                 "center": center,
                                 "normal": vh[-1],
                             }
@@ -630,6 +733,7 @@ def _collect_charged_groups(
                     "resname": rname,
                     "atom_name": rep_atom,
                     "atoms": [x["atom_name"] for x in alist],
+                    "atom_dicts": alist,
                     "center": center,
                 }
             )
@@ -682,10 +786,26 @@ def _build_ligand_2d_layout(
 
     mol2d = Chem.Mol(mol)
     rdDepictor.SetPreferCoordGen(True)
-    rdDepictor.Compute2DCoords(mol2d)
-    conf2d = mol2d.GetConformer()
+    try:
+        rdDepictor.Compute2DCoords(mol2d)
+        conf2d = mol2d.GetConformer()
+        raw_pts = np.array(
+            [[conf2d.GetAtomPosition(i).x, conf2d.GetAtomPosition(i).y] for i in range(mol2d.GetNumAtoms())],
+            dtype=float,
+        )
+    except Exception:
+        # Deterministic PCA 3D->2D fallback for unusual macrocycles / organometallics
+        coords3d = np.array(
+            [
+                [mol.GetConformer().GetAtomPosition(i).x, mol.GetConformer().GetAtomPosition(i).y, mol.GetConformer().GetAtomPosition(i).z]
+                for i in range(mol.GetNumAtoms())
+            ],
+            dtype=float,
+        )
+        centered = coords3d - coords3d.mean(axis=0)
+        _, _, vh = np.linalg.svd(centered, full_matrices=False)
+        raw_pts = centered @ vh[:2].T
 
-    raw_pts = np.array([[conf2d.GetAtomPosition(i).x, conf2d.GetAtomPosition(i).y] for i in range(mol2d.GetNumAtoms())], dtype=float)
     min_xy = raw_pts.min(axis=0)
     max_xy = raw_pts.max(axis=0)
     span = np.maximum(max_xy - min_xy, 1e-3)
@@ -694,23 +814,60 @@ def _build_ligand_2d_layout(
     center = 0.5 * (min_xy + max_xy)
     norm_pts = (raw_pts - center) * scale + np.array([0.50, 0.50])
 
+    # Map strictly by atom_name (NEVER positional index!) so metal-containing ligands (HEM, Fe-S, Pt drugs) NEVER crash!
+    partner_by_name = {a["atom_name"]: a for a in partner_atoms}
     atom_name_to_xy: dict[str, list[float]] = {}
     nodes: list[dict[str, Any]] = []
-    for i, a in enumerate(partner_atoms):
-        xy = [round(float(norm_pts[i, 0]), 4), round(float(norm_pts[i, 1]), 4)]
-        atom_name_to_xy[a["atom_name"]] = xy
+    mol_atom_names: list[str] = []
+    for idx in range(mol2d.GetNumAtoms()):
+        at = mol2d.GetAtomWithIdx(idx)
+        aname = at.GetProp("atom_name") if at.HasProp("atom_name") else f"A{idx}"
+        mol_atom_names.append(aname)
+        xy = [round(float(norm_pts[idx, 0]), 4), round(float(norm_pts[idx, 1]), 4)]
+        atom_name_to_xy[aname] = xy
+        a = partner_by_name.get(aname)
+        el = a["element"] if a is not None else at.GetSymbol().upper()
+        lbl = format_2d_atom_label(a) if a is not None else ("" if el == "C" else el.capitalize())
         nodes.append(
             {
-                "index": i,
-                "atom_name": a["atom_name"],
-                "element": a["element"],
-                "formula_label": format_2d_atom_label(a),
+                "index": idx,
+                "atom_name": aname,
+                "element": el,
+                "formula_label": lbl,
                 "x": xy[0],
                 "y": xy[1],
             }
         )
 
+    # Project any omitted metal atoms (e.g. FE in HEM) onto the 2D centroid of their 3D coordinated ligand atoms
     bonds: list[dict[str, Any]] = []
+    for a in partner_atoms:
+        if a["atom_name"] in atom_name_to_xy:
+            continue
+        nbr_xys: list[list[float]] = []
+        nbr_node_idxs: list[int] = []
+        for idx, nm in enumerate(mol_atom_names):
+            pa = partner_by_name.get(nm)
+            if pa is not None and float(np.linalg.norm(pa["coord"] - a["coord"])) <= 2.65:
+                nbr_xys.append(atom_name_to_xy[nm])
+                nbr_node_idxs.append(idx)
+        m_xy = np.mean(nbr_xys, axis=0).tolist() if nbr_xys else [0.50, 0.50]
+        m_xy_r = [round(float(m_xy[0]), 4), round(float(m_xy[1]), 4)]
+        m_idx = len(nodes)
+        atom_name_to_xy[a["atom_name"]] = m_xy_r
+        nodes.append(
+            {
+                "index": m_idx,
+                "atom_name": a["atom_name"],
+                "element": a["element"],
+                "formula_label": a["element"].capitalize(),
+                "x": m_xy_r[0],
+                "y": m_xy_r[1],
+            }
+        )
+        for ni in nbr_node_idxs[:4]:
+            bonds.append({"a1": m_idx, "a2": ni, "order": 1.0})
+
     aromatic_rings_2d: list[list[list[float]]] = []
     for b in mol2d.GetBonds():
         btype = b.GetBondType()
@@ -743,12 +900,12 @@ def _build_ligand_2d_layout(
 
     res_groups: dict[tuple[str, int, str, str], list[ContactRecord]] = {}
     for c in contacts:
-        if c.kind in ("IMHB", "CovalentBridge"):
+        if c.kind == "IMHB":
             continue
         res_groups.setdefault((c.receptor_chain, c.receptor_auth_seq, c.receptor_icode, c.receptor_resname), []).append(c)
 
     priority = {
-        "SaltBridge": 0, "Metal": 0, "HBond": 1, "PiStacking": 2,
+        "CovalentBridge": 0, "SaltBridge": 0, "Metal": 0, "HBond": 1, "PiStacking": 2,
         "CationPi": 2, "Halogen": 2, "WaterBridge": 3, "CHPi": 4, "SPi": 4, "AmidePi": 4, "Hydrophobic": 5,
     }
 
@@ -813,10 +970,9 @@ def _build_ligand_2d_layout(
             p["angle"] = ang
 
     pill_out: list[dict[str, Any]] = []
-    edges_out: list[dict[str, Any]] = []
     for p in pills:
-        px = float(np.clip(0.50 + orbit_rx * math.cos(p["angle"]), 0.11, 0.89))
-        py = float(np.clip(0.50 + orbit_ry * math.sin(p["angle"]), 0.10, 0.90))
+        px = float(np.clip(0.50 + orbit_rx * math.cos(p["angle"]), 0.13, 0.87))
+        py = float(np.clip(0.50 + orbit_ry * math.sin(p["angle"]), 0.11, 0.89))
         pill_out.append(
             {
                 "id": p["id"],
@@ -827,16 +983,47 @@ def _build_ligand_2d_layout(
                 "res_class": p["res_class"],
                 "buried_sasa_a2": p["buried_sasa_a2"],
                 "label": p["label"],
-                "x": round(px, 4),
-                "y": round(py, 4),
+                "x": px,
+                "y": py,
                 "primary_kind": p["primary_kind"],
                 "hydrophobic_only": p["hydrophobic_only"],
                 "anchor_x": p["anchor"][0],
                 "anchor_y": p["anchor"][1],
+                "_contacts": p["contacts"],
             }
         )
+
+    # Post-clamp 2D AABB repulsion so residue pills near top/bottom borders NEVER overlap each other!
+    pw_half, ph_half = 0.095, 0.044
+    for _ in range(32):
+        moved = False
+        for i in range(len(pill_out)):
+            for j in range(i + 1, len(pill_out)):
+                a, b = pill_out[i], pill_out[j]
+                dx = b["x"] - a["x"]
+                dy = b["y"] - a["y"]
+                ox = (pw_half * 2.0) - abs(dx)
+                oy = (ph_half * 2.0) - abs(dy)
+                if ox > 0 and oy > 0:
+                    moved = True
+                    if oy <= ox:
+                        sy = 1.0 if dy >= 0 else -1.0
+                        a["y"] = float(np.clip(a["y"] - sy * oy * 0.52, 0.09, 0.91))
+                        b["y"] = float(np.clip(b["y"] + sy * oy * 0.52, 0.09, 0.91))
+                    else:
+                        sx = 1.0 if dx >= 0 else -1.0
+                        a["x"] = float(np.clip(a["x"] - sx * ox * 0.52, 0.12, 0.88))
+                        b["x"] = float(np.clip(b["x"] + sx * ox * 0.52, 0.12, 0.88))
+        if not moved:
+            break
+
+    edges_out: list[dict[str, Any]] = []
+    for po in pill_out:
+        po["x"] = round(float(po["x"]), 4)
+        po["y"] = round(float(po["y"]), 4)
+        clist = po.pop("_contacts")
         seen_kinds: set[str] = set()
-        for c in sorted(p["contacts"], key=lambda x: (priority.get(x.kind, 6), x.distance)):
+        for c in sorted(clist, key=lambda x: (priority.get(x.kind, 6), x.distance)):
             if c.kind in seen_kinds and c.kind == "Hydrophobic":
                 continue
             seen_kinds.add(c.kind)
@@ -847,8 +1034,8 @@ def _build_ligand_2d_layout(
                 "distance": round(c.distance, 2),
                 "x1": anc[0],
                 "y1": anc[1],
-                "x2": round(px, 4),
-                "y2": round(py, 4),
+                "x2": po["x"],
+                "y2": po["y"],
                 "partner_atom": c.partner_atom,
                 "receptor_atom": c.receptor_atom,
                 "evidence_level": c.evidence_level,
@@ -1009,7 +1196,16 @@ class InteractionEngine:
     """T1 v2 cached interaction engine: CCD chemistry, hybridization lone-pair cones, explicit H, ΔSASA & clashes."""
 
     def __init__(self) -> None:
-        self._cache: dict[str, InteractionReport] = {}
+        self._cache: OrderedDict[str, InteractionReport] = OrderedDict()
+        self._max_cache = 24
+
+    def _cache_put(self, cache_key: str, report: InteractionReport) -> InteractionReport:
+        """Insert into the LRU cache, evicting oldest entries so empty reports can never grow it unbounded."""
+        self._cache[cache_key] = report
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > self._max_cache:
+            self._cache.popitem(last=False)
+        return report
 
     def analyze(
         self,
@@ -1019,24 +1215,70 @@ class InteractionEngine:
         partner_chain: str | None = None,
         partner_resname: str | None = None,
         numbering: str = "auth",
+        receptor_chains: list[str] | None = None,
+        partner_chains: list[str] | None = None,
+        partner_auth_seq: int | None = None,
+        partner_icode: str = "",
     ) -> InteractionReport:
-        rec_ch = receptor_chain or cpx.default_receptor_chain
-        par_ch = partner_chain or cpx.default_partner_chain
+        # Resolve multi-chain receptor/partner groups (supports Fab H+L vs Antigen, PROTAC E3+Target, dsDNA!)
+        if receptor_chains:
+            rec_chs = list(dict.fromkeys(receptor_chains))
+        elif receptor_chain:
+            if (
+                receptor_chain == cpx.default_receptor_chain
+                and cpx.default_receptor_chains
+                and len(cpx.default_receptor_chains) > 1
+            ):
+                rec_chs = list(cpx.default_receptor_chains)
+            else:
+                rec_chs = [receptor_chain]
+        else:
+            rec_chs = list(cpx.default_receptor_chains) if cpx.default_receptor_chains else (
+                [cpx.default_receptor_chain] if cpx.default_receptor_chain else []
+            )
+
+        if partner_chains:
+            par_chs = list(dict.fromkeys(partner_chains))
+        elif partner_chain:
+            if (
+                partner_chain == cpx.default_partner_chain
+                and partner_resname == cpx.default_partner_resname
+                and cpx.default_partner_chains
+                and len(cpx.default_partner_chains) > 1
+            ):
+                par_chs = list(cpx.default_partner_chains)
+            else:
+                par_chs = [partner_chain]
+        else:
+            par_chs = list(cpx.default_partner_chains) if cpx.default_partner_chains else (
+                [cpx.default_partner_chain] if cpx.default_partner_chain else []
+            )
+
+        rec_ch = rec_chs[0] if rec_chs else None
+        par_ch = par_chs[0] if par_chs else None
         par_res = partner_resname if partner_resname is not None else cpx.default_partner_resname
+        if partner_auth_seq is None and par_res is not None and par_res == cpx.default_partner_resname and par_ch == cpx.default_partner_chain:
+            partner_auth_seq = cpx.default_partner_auth_seq
+            partner_icode = cpx.default_partner_icode
+
         cache_key = (
-            f"v2:{cpx.sha256}:{rec_ch}:{par_ch}:{par_res}:{numbering}:"
+            f"v3:{cpx.sha256}:{','.join(rec_chs)}:{','.join(par_chs)}:{par_res}:{partner_auth_seq}{partner_icode}:{numbering}:"
             f"{rules.hbond_cutoff}:{rules.salt_bridge_cutoff}:{rules.pi_stacking_cutoff}:"
             f"{rules.hydrophobic_cutoff}:{rules.show_imhb}:{rules.protonate_his}:{rules.include_weak_pi}"
         )
         if cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
             return self._cache[cache_key]
 
         st = cpx._gemmi_structure
         assert st is not None
         model = st[0]
+        model_chain_names = {c.name for c in model}
+        rec_chs = [c for c in rec_chs if c in model_chain_names]
+        par_chs = [c for c in par_chs if c in model_chain_names]
         contacts: list[ContactRecord] = []
 
-        if not rec_ch or not par_ch or rec_ch not in [c.name for c in model] or par_ch not in [c.name for c in model]:
+        if not rec_chs or not par_chs:
             empty = InteractionReport(
                 partner_chain=par_ch,
                 partner_resname=par_res,
@@ -1047,19 +1289,83 @@ class InteractionEngine:
                 interface_partner_residues=[],
                 summary_counts={},
                 layout_2d={"mode": "ppi_ribbon_2d", "left_nodes": [], "right_nodes": [], "edges": [], "imhb_arcs": [], "covalent_bridges": []},
-                engine_meta={"engine": "FigMOL v2 CCD & Hybridization-Cone Interaction Engine"},
+                engine_meta={"engine": "FigMOL v3 CCD & Hybridization-Cone Interaction Engine"},
             )
-            self._cache[cache_key] = empty
-            return empty
+            return self._cache_put(cache_key, empty)
 
         is_ligand_mode = par_res is not None
-        partner_atoms, partner_hs = _collect_atoms(
-            model, cpx, par_ch, resname_filter=par_res, include_polymer_only=not is_ligand_mode
-        )
-        # Receptor includes polymer + catalytic metals, cofactors (HEM/ATP/NAD), and glycans!
-        receptor_atoms, receptor_hs = _collect_atoms(
-            model, cpx, rec_ch, resname_filter=None, include_polymer_only=True, include_hetero_cofactors=True
-        )
+        target_lig_seq = (int(partner_auth_seq), partner_icode.strip()) if (is_ligand_mode and partner_auth_seq is not None) else None
+        partner_atoms: list[dict[str, Any]] = []
+        partner_hs: list[np.ndarray] = []
+        if is_ligand_mode:
+            pa_chunk, ph_chunk = _collect_atoms(
+                model, cpx, par_chs[0], resname_filter=par_res, include_polymer_only=False, target_ligand_seq=target_lig_seq
+            )
+            partner_atoms.extend(pa_chunk)
+            partner_hs.extend(ph_chunk)
+        else:
+            for pch in par_chs:
+                pa_chunk, ph_chunk = _collect_atoms(model, cpx, pch, resname_filter=None, include_polymer_only=True)
+                partner_atoms.extend(pa_chunk)
+                partner_hs.extend(ph_chunk)
+
+        # CRITICAL: Always exclude exact partner residue keys from receptor_atoms (eliminates cofactor self-clashes on GDP/ADP/HEM/BTN!)
+        partner_res_keys: set[tuple[str, int, str]] = {
+            (a["chain"], int(a["auth_seq"]), str(a["icode"])) for a in partner_atoms
+        }
+        rec_ch_set = set(rec_chs)
+        par_ch_set = set(par_chs)
+
+        receptor_atoms: list[dict[str, Any]] = []
+        receptor_hs: list[np.ndarray] = []
+        for rch in rec_chs:
+            if not is_ligand_mode and rch in par_ch_set:
+                continue
+            ra_chunk, rh_chunk = _collect_atoms(
+                model,
+                cpx,
+                rch,
+                resname_filter=None,
+                include_polymer_only=True,
+                include_hetero_cofactors=True,
+                exclude_res_keys=partner_res_keys,
+            )
+            receptor_atoms.extend(ra_chunk)
+            receptor_hs.extend(rh_chunk)
+
+        # Pull catalytic metals on OTHER chains within 5.0 Å of partner (e.g., Zn/Mg on dedicated mmCIF chain!)
+        if partner_atoms:
+            p_tmp_tree = cKDTree(np.array([a["coord"] for a in partner_atoms], dtype=float))
+            seen_metal_res = {(a["chain"], a["auth_seq"], a["icode"]) for a in receptor_atoms} | partner_res_keys
+            for ch in model:
+                if ch.name in rec_ch_set:
+                    continue
+                for r in ch.get_ligands():
+                    if r.name not in METALS:
+                        continue
+                    ic = r.seqid.icode.strip()
+                    if (ch.name, int(r.seqid.num), ic) in seen_metal_res:
+                        continue
+                    for a in select_primary_atoms(r):
+                        mc = np.array([a.pos.x, a.pos.y, a.pos.z], dtype=float)
+                        if p_tmp_tree.query(mc)[0] <= 5.0:
+                            receptor_atoms.append(
+                                {
+                                    "chain": ch.name,
+                                    "resname": r.name,
+                                    "auth_seq": int(r.seqid.num),
+                                    "icode": ic,
+                                    "label_seq": int(r.seqid.num),
+                                    "atom_name": a.name,
+                                    "element": a.element.name.upper(),
+                                    "coord": mc,
+                                    "is_polymer": False,
+                                    "is_metal": True,
+                                    "is_n_terminus": False,
+                                }
+                            )
+                            seen_metal_res.add((ch.name, int(r.seqid.num), ic))
+
         if not partner_atoms or not receptor_atoms:
             empty = InteractionReport(
                 partner_chain=par_ch,
@@ -1071,12 +1377,11 @@ class InteractionEngine:
                 interface_partner_residues=[],
                 summary_counts={},
                 layout_2d={"mode": "ppi_ribbon_2d", "left_nodes": [], "right_nodes": [], "edges": [], "imhb_arcs": [], "covalent_bridges": []},
-                engine_meta={"engine": "FigMOL v2 CCD & Hybridization-Cone Interaction Engine"},
+                engine_meta={"engine": "FigMOL v3 CCD & Hybridization-Cone Interaction Engine"},
             )
-            self._cache[cache_key] = empty
-            return empty
+            return self._cache_put(cache_key, empty)
 
-        # 8.5 Å KD-Tree pre-cut
+        # 8.5 Å KD-Tree pre-cut (on receptor AND on huge protein partners >600 atoms!)
         p_coords = np.array([a["coord"] for a in partner_atoms], dtype=float)
         r_coords = np.array([a["coord"] for a in receptor_atoms], dtype=float)
         r_tree = cKDTree(r_coords)
@@ -1084,13 +1389,24 @@ class InteractionEngine:
         near_receptor_atoms = [receptor_atoms[i] for i in near_r_idxs]
         near_r_coords = np.array([a["coord"] for a in near_receptor_atoms], dtype=float) if near_receptor_atoms else np.zeros((0, 3))
 
+        # Preserve full partner_atoms for SASA/small-peptides/ligands, but trim huge >800-atom partners for graph/chemistry!
+        if not is_ligand_mode and len(partner_atoms) > 800:
+            p_tree_full = cKDTree(p_coords)
+            near_p_atom_idxs = {idx for sub in p_tree_full.query_ball_point(near_r_coords, r=8.5) for idx in sub} if len(near_r_coords) > 0 else set()
+            near_p_res = {(partner_atoms[i]["chain"], partner_atoms[i]["auth_seq"], partner_atoms[i]["icode"]) for i in near_p_atom_idxs}
+            active_partner_atoms = [a for a in partner_atoms if (a["chain"], a["auth_seq"], a["icode"]) in near_p_res]
+            active_p_coords = np.array([a["coord"] for a in active_partner_atoms], dtype=float) if active_partner_atoms else np.zeros((0, 3))
+        else:
+            active_partner_atoms = partner_atoms
+            active_p_coords = p_coords
+
         # Attach explicit H if present in structure
-        has_explicit_h = _attach_explicit_hydrogens(partner_atoms, partner_hs) | _attach_explicit_hydrogens(
+        has_explicit_h = _attach_explicit_hydrogens(active_partner_atoms, partner_hs) | _attach_explicit_hydrogens(
             near_receptor_atoms, receptor_hs
         )
 
-        # Collect covalent pairs & bridged atoms (with icode support!)
-        is_cyclic_partner_chain = any(c.auth_asym_id == par_ch and c.is_cyclic for c in cpx.chains)
+        # Collect covalent pairs & bridged atoms (STRICTLY excluding intra-receptor disulfides/glycans in ligand mode!)
+        is_cyclic_partner_chain = any(c.auth_asym_id in par_ch_set and c.is_cyclic for c in cpx.chains)
         cov_set: set[tuple[str, int, str, str, int, str]] = set()
         cov_atoms: set[tuple[str, int, str, str]] = set()
 
@@ -1098,55 +1414,88 @@ class InteractionEngine:
             vals = [v for v in (cpx.residue_plddt(ch1, seq1, ic1), cpx.residue_plddt(ch2, seq2, ic2)) if v is not None]
             return min(vals) if vals else None
 
+        rec_res_keys: set[tuple[str, int, str]] = {(a["chain"], int(a["auth_seq"]), str(a["icode"])) for a in receptor_atoms}
         for b in cpx.covalent_bonds:
             cov_set.add((b.chain1, b.auth_seq1, b.atom1, b.chain2, b.auth_seq2, b.atom2))
             cov_set.add((b.chain2, b.auth_seq2, b.atom2, b.chain1, b.auth_seq1, b.atom1))
             cov_atoms.add((b.chain1, b.auth_seq1, "", b.atom1))
             cov_atoms.add((b.chain2, b.auth_seq2, "", b.atom2))
-            is_inter_chain = (b.chain1 == par_ch and b.chain2 == rec_ch) or (b.chain2 == par_ch and b.chain1 == rec_ch)
-            is_lig_warhead = is_ligand_mode and (
-                (b.chain1 == par_ch and b.resname1 == par_res and b.chain2 == rec_ch)
-                or (b.chain2 == par_ch and b.resname2 == par_res and b.chain1 == rec_ch)
+
+            side1_is_partner = (b.chain1, b.auth_seq1, "") in partner_res_keys or (is_ligand_mode and b.chain1 == par_ch and b.resname1 == par_res)
+            side2_is_partner = (b.chain2, b.auth_seq2, "") in partner_res_keys or (is_ligand_mode and b.chain2 == par_ch and b.resname2 == par_res)
+            side1_is_receptor = (b.chain1, b.auth_seq1, "") in rec_res_keys or (not is_ligand_mode and b.chain1 in rec_ch_set)
+            side2_is_receptor = (b.chain2, b.auth_seq2, "") in rec_res_keys or (not is_ligand_mode and b.chain2 in rec_ch_set)
+
+            is_inter_entity = (side1_is_partner and side2_is_receptor and not side2_is_partner) or (
+                side2_is_partner and side1_is_receptor and not side1_is_partner
             )
             is_partner_cyclic_closure = (
-                is_cyclic_partner_chain and b.chain1 == par_ch and b.chain2 == par_ch and b.bond_type in ("CyclicClosure", "Disulf")
+                (not is_ligand_mode)
+                and is_cyclic_partner_chain
+                and b.chain1 in par_ch_set
+                and b.chain2 in par_ch_set
+                and b.bond_type in ("CyclicClosure", "Disulf")
             )
-            if is_inter_chain or is_lig_warhead or is_partner_cyclic_closure:
+            if is_inter_entity or is_partner_cyclic_closure:
+                # Always orient partner_* on the partner side and receptor_* on the receptor side!
+                flip = is_inter_entity and side2_is_partner and not side1_is_partner
+                if flip:
+                    pc1, pr1, ps1, pl1, pa1, pco1 = b.chain2, b.resname2, b.auth_seq2, b.label_seq2, b.atom2, b.coord2
+                    rc2, rr2, rs2, rl2, ra2, rco2 = b.chain1, b.resname1, b.auth_seq1, b.label_seq1, b.atom1, b.coord1
+                else:
+                    pc1, pr1, ps1, pl1, pa1, pco1 = b.chain1, b.resname1, b.auth_seq1, b.label_seq1, b.atom1, b.coord1
+                    rc2, rr2, rs2, rl2, ra2, rco2 = b.chain2, b.resname2, b.auth_seq2, b.label_seq2, b.atom2, b.coord2
                 contacts.append(
                     ContactRecord(
                         id=f"cov_{len(contacts)+1}",
                         kind="CovalentBridge",
-                        partner_chain=b.chain1,
-                        partner_resname=b.resname1,
-                        partner_auth_seq=b.auth_seq1,
-                        partner_label_seq=b.label_seq1,
-                        partner_atom=b.atom1,
-                        partner_coord=b.coord1,
-                        receptor_chain=b.chain2,
-                        receptor_resname=b.resname2,
-                        receptor_auth_seq=b.auth_seq2,
-                        receptor_label_seq=b.label_seq2,
-                        receptor_atom=b.atom2,
-                        receptor_coord=b.coord2,
+                        partner_chain=pc1,
+                        partner_resname=pr1,
+                        partner_auth_seq=ps1,
+                        partner_label_seq=pl1,
+                        partner_atom=pa1,
+                        partner_coord=pco1,
+                        receptor_chain=rc2,
+                        receptor_resname=rr2,
+                        receptor_auth_seq=rs2,
+                        receptor_label_seq=rl2,
+                        receptor_atom=ra2,
+                        receptor_coord=rco2,
                         distance=b.distance,
                         evidence_level="annotated" if not b.repaired else "heavy_atom",
-                        plddt_min=_min_plddt(b.chain1, b.auth_seq1, "", b.chain2, b.auth_seq2, ""),
+                        plddt_min=_min_plddt(pc1, ps1, "", rc2, rs2, ""),
                     )
                 )
 
         # Chemistry & topology enrichment (embedded _chem_comp_bond / CCD + RDKit + fixed pharmacophore rules)
-        p_adj = _infer_atom_graph(partner_atoms)
+        p_adj = _infer_atom_graph(active_partner_atoms)
         r_adj = _infer_atom_graph(near_receptor_atoms)
         p_mols = _assign_chemistry_and_roles(
-            partner_atoms, p_adj, cov_atoms, allow_ccd_network=False, embedded_ccd=cpx.embedded_ccd_bonds
+            active_partner_atoms, p_adj, cov_atoms, allow_ccd_network=False, embedded_ccd=cpx.embedded_ccd_bonds
         )
         r_mols = _assign_chemistry_and_roles(
             near_receptor_atoms, r_adj, cov_atoms, allow_ccd_network=False, embedded_ccd=cpx.embedded_ccd_bonds
         )
-        p_rings = _residue_aromatic_rings(partner_atoms, p_mols)
+        p_rings = _residue_aromatic_rings(active_partner_atoms, p_mols)
         r_rings = _residue_aromatic_rings(near_receptor_atoms, r_mols)
 
-        # Compute Shrake-Rupley ΔSASA (physical buried surface area in Å²!)
+        # Build 1-2 & 1-3 covalent warhead exclusion set so covalent inhibitors NEVER trigger false steric clashes!
+        p_key_to_idx = {(a["chain"], a["auth_seq"], a["atom_name"]): i for i, a in enumerate(active_partner_atoms)}
+        r_key_to_idx = {(a["chain"], a["auth_seq"], a["atom_name"]): i for i, a in enumerate(near_receptor_atoms)}
+        cov_exclude_pairs: set[tuple[int, int]] = set()
+        for c in contacts:
+            if c.kind != "CovalentBridge":
+                continue
+            pi = p_key_to_idx.get((c.partner_chain, c.partner_auth_seq, c.partner_atom))
+            ri = r_key_to_idx.get((c.receptor_chain, c.receptor_auth_seq, c.receptor_atom))
+            if pi is not None and ri is not None:
+                p_zone = [pi] + p_adj[pi]
+                r_zone = [ri] + r_adj[ri]
+                for pz in p_zone:
+                    for rz in r_zone:
+                        cov_exclude_pairs.add((pz, rz))
+
+        # Compute exact 2-sided Shrake-Rupley ΔSASA (physical buried surface area in Å²!)
         sasa_info = compute_interface_sasa(partner_atoms, receptor_atoms)
         sasa_rec: dict[tuple[str, int, str], dict[str, float]] = sasa_info["receptor_by_res"]
         sasa_par: dict[tuple[str, int, str], dict[str, float]] = sasa_info["partner_by_res"]
@@ -1154,21 +1503,36 @@ class InteractionEngine:
         cid_counter = 1
         steric_clashes: list[dict[str, Any]] = []
         seen_salt_res_pairs: set[tuple[str, int, str, str, int, str]] = set()
+        salt_charged_atom_pairs: set[tuple[str, int, str, str, str, int, str, str]] = set()
         seen_hbond_pairs: set[tuple[str, int, str, str, str, int, str, str]] = set()
         best_hydrophobic_per_pair: dict[tuple[str, int, str, str, int, str], ContactRecord] = {}
 
-        # 1. Salt Bridges (per residue-pair charged-group centroid, zero 6x Arg-Asp overcounting!)
-        p_pos, p_neg = _collect_charged_groups(partner_atoms, protonate_his=rules.protonate_his)
+        # 1. Salt Bridges: min heavy-atom pair distance <= salt_bridge_cutoff (4.0 Å), deduplicated per residue pair!
+        p_pos, p_neg = _collect_charged_groups(active_partner_atoms, protonate_his=rules.protonate_his)
         r_pos, r_neg = _collect_charged_groups(near_receptor_atoms, protonate_his=rules.protonate_his)
         for pg_list, rg_list in ((p_pos, r_neg), (p_neg, r_pos)):
             for pg in pg_list:
                 for rg in rg_list:
-                    d = float(np.linalg.norm(pg["center"] - rg["center"]))
-                    if 1.8 <= d <= rules.salt_bridge_cutoff:
+                    best_d = 99.0
+                    best_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+                    for pa_d in pg["atom_dicts"]:
+                        for ra_d in rg["atom_dicts"]:
+                            dij = float(np.linalg.norm(pa_d["coord"] - ra_d["coord"]))
+                            if dij < best_d:
+                                best_d = dij
+                                best_pair = (pa_d, ra_d)
+                    if best_pair is not None and 1.8 <= best_d <= rules.salt_bridge_cutoff:
                         skey = (pg["chain"], pg["auth_seq"], pg["icode"], rg["chain"], rg["auth_seq"], rg["icode"])
                         if skey in seen_salt_res_pairs:
                             continue
                         seen_salt_res_pairs.add(skey)
+                        for pa_d in pg["atom_dicts"]:
+                            for ra_d in rg["atom_dicts"]:
+                                salt_charged_atom_pairs.add(
+                                    (pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], pa_d["atom_name"],
+                                     ra_d["chain"], ra_d["auth_seq"], ra_d["icode"], ra_d["atom_name"])
+                                )
+                        pa_best, ra_best = best_pair
                         contacts.append(
                             ContactRecord(
                                 id=f"sb_{cid_counter}",
@@ -1178,16 +1542,16 @@ class InteractionEngine:
                                 partner_auth_seq=pg["auth_seq"],
                                 partner_icode=pg["icode"],
                                 partner_label_seq=pg["label_seq"],
-                                partner_atom=pg["atom_name"],
-                                partner_coord=[round(float(x), 3) for x in pg["center"]],
+                                partner_atom=pa_best["atom_name"],
+                                partner_coord=[round(float(x), 3) for x in pa_best["coord"]],
                                 receptor_chain=rg["chain"],
                                 receptor_resname=rg["resname"],
                                 receptor_auth_seq=rg["auth_seq"],
                                 receptor_icode=rg["icode"],
                                 receptor_label_seq=rg["label_seq"],
-                                receptor_atom=rg["atom_name"],
-                                receptor_coord=[round(float(x), 3) for x in rg["center"]],
-                                distance=d,
+                                receptor_atom=ra_best["atom_name"],
+                                receptor_coord=[round(float(x), 3) for x in ra_best["coord"]],
+                                distance=best_d,
                                 evidence_level="heavy_atom",
                                 plddt_min=_min_plddt(pg["chain"], pg["auth_seq"], pg["icode"], rg["chain"], rg["auth_seq"], rg["icode"]),
                                 buried_sasa_a2=sasa_rec.get((rg["chain"], rg["auth_seq"], rg["icode"]), {}).get("buried_sasa_a2"),
@@ -1197,13 +1561,15 @@ class InteractionEngine:
 
         # 2. Pairwise Metal Coordination, Single-Structure Clash Gate, H-Bonds, Halogen σ-hole, & Apolar Hydrophobic
         metal_coord_count: dict[tuple[str, int, str, str], int] = {}
-        if len(near_r_coords) > 0:
+        if len(near_r_coords) > 0 and len(active_p_coords) > 0:
             near_tree = cKDTree(near_r_coords)
             max_cut = max(rules.hbond_cutoff, rules.halogen_cutoff, rules.hydrophobic_cutoff, 2.8)
-            hits = near_tree.query_ball_point(p_coords, r=max_cut)
+            hits = near_tree.query_ball_point(active_p_coords, r=max_cut)
             for p_i, r_list in enumerate(hits):
-                pa = partner_atoms[p_i]
+                pa = active_partner_atoms[p_i]
                 for r_i in r_list:
+                    if (p_i, r_i) in cov_exclude_pairs:
+                        continue
                     ra = near_receptor_atoms[r_i]
                     d = float(np.linalg.norm(pa["coord"] - ra["coord"]))
                     if (pa["chain"], pa["auth_seq"], pa["atom_name"], ra["chain"], ra["auth_seq"], ra["atom_name"]) in cov_set:
@@ -1263,9 +1629,12 @@ class InteractionEngine:
                     if d < 1.8:
                         continue
 
-                    # 2c. Hydrogen Bond (skip residue pairs already subsumed by a SaltBridge to avoid double counting, documented in Methods)
-                    res_pair_key = (pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"])
-                    if d <= rules.hbond_cutoff and is_hb_pair and res_pair_key not in seen_salt_res_pairs:
+                    # 2c. Hydrogen Bond (skip ONLY the charged atom pairs already subsumed by SaltBridge, preserving backbone H-bonds!)
+                    charged_pair_key = (
+                        pa["chain"], pa["auth_seq"], pa["icode"], pa["atom_name"],
+                        ra["chain"], ra["auth_seq"], ra["icode"], ra["atom_name"],
+                    )
+                    if d <= rules.hbond_cutoff and is_hb_pair and charged_pair_key not in salt_charged_atom_pairs:
                         # Evaluate whichever direction(s) are valid donor->acceptor
                         best_hb: tuple[float | None, float | None, float | None, str] | None = None
                         for d_at, a_at in ((pa, ra), (ra, pa)):
@@ -1491,7 +1860,7 @@ class InteractionEngine:
         # 5. Extended Weak Aromatic Interactions (CH-pi, S-pi, Amide-pi) when enabled
         if rules.include_weak_pi:
             seen_weak_pi: set[tuple[str, int, str, str, int, str, str]] = set()
-            for a_list, rings_other, p_is_atom in ((partner_atoms, r_rings, True), (near_receptor_atoms, p_rings, False)):
+            for a_list, rings_other, p_is_atom in ((active_partner_atoms, r_rings, True), (near_receptor_atoms, p_rings, False)):
                 for a in a_list:
                     if a["element"] == "S" and a["resname"] in {"MET", "CYS"}:
                         for ring in rings_other:
@@ -1557,7 +1926,7 @@ class InteractionEngine:
                                     cid_counter += 1
 
             # Amide-pi stacking
-            p_amides = _extract_amide_planes(partner_atoms)
+            p_amides = _extract_amide_planes(active_partner_atoms)
             r_amides = _extract_amide_planes(near_receptor_atoms)
             for am_list, r_list_pi, p_is_am in ((p_amides, r_rings, True), (r_amides, p_rings, False)):
                 for am in am_list:
@@ -1599,8 +1968,8 @@ class InteractionEngine:
                                     )
                                     cid_counter += 1
 
-        # 6. Water Bridges (query_ball_point catches bifurcated water bridges + tetrahedral angle gate 75°-155°!)
-        p_hb_capable = [a for a in partner_atoms if a["is_donor"] or a["is_acceptor"]]
+        # 6. Water Bridges (query_ball_point catches bifurcated water bridges + tetrahedral angle gate 72°-155°!)
+        p_hb_capable = [a for a in active_partner_atoms if a["is_donor"] or a["is_acceptor"]]
         r_hb_capable = [a for a in near_receptor_atoms if a["is_donor"] or a["is_acceptor"]]
         if p_hb_capable and r_hb_capable:
             p_pol_tree = cKDTree(np.array([a["coord"] for a in p_hb_capable]))
@@ -1678,8 +2047,8 @@ class InteractionEngine:
 
         # 7. Smart Intramolecular H-Bonds (IMHB) on peptides/cyclic peptides (preserves beta-hairpin dual H-bonds!)
         partner_poly_len = next((c.polymer_length for c in cpx.chains if c.auth_asym_id == par_ch), 0)
-        if rules.show_imhb and not is_ligand_mode and 4 <= partner_poly_len <= 40:
-            p_hb_atoms = [a for a in partner_atoms if a["is_donor"] or a["is_acceptor"]]
+        if rules.show_imhb and not is_ligand_mode and cpx.partner_kind in ("cyclic_peptide", "peptide") and 4 <= partner_poly_len <= 40:
+            p_hb_atoms = [a for a in active_partner_atoms if a.get("is_donor") or a.get("is_acceptor")]
             seen_imhb_atoms: set[tuple[int, str, int, str]] = set()
             for i in range(len(p_hb_atoms)):
                 a1 = p_hb_atoms[i]
@@ -1836,7 +2205,7 @@ class InteractionEngine:
                 "explicit_hydrogens_used": has_explicit_h,
                 "altloc_filtered": True,
                 "hbond_cutoff_A": rules.hbond_cutoff,
-                "salt_bridge_mode": "residue-pair charged-group centroid (charge-assisted H-bonds classified as SaltBridge)",
+                "salt_bridge_mode": "minimum charged heavy-atom pair distance per residue pair (backbone H-bonds preserved)",
                 "his_protonation": "protonated" if rules.protonate_his else "neutral (pH 7.4 default)",
                 "halogen_sigma_hole_min_deg": 140.0,
                 "water_bridge_angle_window_deg": [72.0, 155.0],
@@ -1844,5 +2213,4 @@ class InteractionEngine:
                 "sasa_probe_radius_A": 1.4,
             },
         )
-        self._cache[cache_key] = report
-        return report
+        return self._cache_put(cache_key, report)

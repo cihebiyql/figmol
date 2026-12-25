@@ -2,6 +2,7 @@ id: T7_goodsell_illustrative
 name: "Goodsell Illustrative Cover"
 name_zh: "T7 · Goodsell 期刊插画风"
 description: "柔和扁平色块 + 细腻手绘墨线描边 + Multi-Scale SSAO，适合综述 Graphical Abstract、科普配图与组会封面。"
+description_en: "Soft flat colour fields, delicate hand-drawn ink silhouettes and multi-scale SSAO — ideal for review graphical abstracts, outreach figures and group-meeting covers."
 journal_ref: "Molecular Landscapes / Nature Reviews"
 category: editorial
 palette: goodsell_pastel

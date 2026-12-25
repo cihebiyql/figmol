@@ -2,6 +2,7 @@ id: T8_pocket_single_col
 name: "Single-Column Pocket Close-up"
 name_zh: "T8 · 单栏极简口袋特写"
 description: "标准 Nature 85mm 单栏构图：干净透明受体表面 + CPK 撞色棒状配体/多肽 + 关键氢键盐桥与零重叠细引线标注。"
+description_en: "The Nature 85 mm single-column composition: a clean transparent receptor surface, a CPK-contrasted ligand or peptide, and key hydrogen bonds and salt bridges with zero-overlap hairline leaders."
 journal_ref: "Nature Single-Column (85 mm)"
 category: interaction
 palette: nature_clean

@@ -28,6 +28,7 @@ from figmol.spec.models import (
     CameraPose,
     FigureSpec,
     LabelOverride,
+    Layout2DOverride,
     SpecHistory,
     SpecPatch,
     StructureBinding,
@@ -135,23 +136,27 @@ def compute_panel_layout(spec: FigureSpec, dpi_override: int | None = None) -> t
 def collect_projection_anchors(cpx: CanonicalComplex, report: InteractionReport) -> dict[str, list[float]]:
     """Collect 3D world coordinates for residue anchors, bond midpoints, pocket box, and scale ruler."""
     anchors: dict[str, list[float]] = {}
-    res_lookup = {(r.chain_auth, r.auth_seq_id): r for r in cpx.residues}
+    res_lookup = {(r.chain_auth, r.auth_seq_id, r.icode.strip()): r for r in cpx.residues}
+    res_lookup_no_ic = {(r.chain_auth, r.auth_seq_id): r for r in cpx.residues}
     for c in report.contacts:
-        for ch, aseq, coord in (
-            (c.receptor_chain, c.receptor_auth_seq, c.receptor_coord),
-            (c.partner_chain, c.partner_auth_seq, c.partner_coord),
+        for ch, aseq, ic, coord in (
+            (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip(), c.receptor_coord),
+            (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip(), c.partner_coord),
         ):
-            key = f"res:{ch}:{aseq}"
+            key = f"res:{ch}:{aseq}{ic}"
             if key not in anchors:
-                r = res_lookup.get((ch, aseq))
+                r = res_lookup.get((ch, aseq, ic)) or res_lookup_no_ic.get((ch, aseq))
                 anchors[key] = r.centroid if r else coord
+            # Backward-compatible un-icoded alias when ic == ""
+            if not ic and f"res:{ch}:{aseq}" not in anchors:
+                anchors[f"res:{ch}:{aseq}"] = anchors[key]
         mid = [
             round(0.5 * (c.partner_coord[i] + c.receptor_coord[i]), 3)
             for i in range(3)
         ]
         anchors[f"bond:{c.id}"] = mid
 
-    # Partner centroid & pocket bounding corners (for T1 overview inset zoom box!)
+    # Partner centroid & pocket bounding corners (for T1 overview inset zoom box & scale bar)
     p_coords = [c.partner_coord for c in report.contacts[:16]]
     if report.interface_partner_residues:
         p_coords.extend(r["coord"] for r in report.interface_partner_residues[:16])
@@ -161,13 +166,17 @@ def collect_projection_anchors(cpx: CanonicalComplex, report: InteractionReport)
         anchors["partner_centroid"] = [round(float(x), 3) for x in ctr]
         mn = arr.min(axis=0) - 2.2
         mx = arr.max(axis=0) + 2.2
-        # 8 bounding box corners so Mol* camera projection gives exact inset rectangle on overview panel
         for idx, (x, y, z) in enumerate(
             [(mn[0], mn[1], mn[2]), (mx[0], mn[1], mn[2]), (mn[0], mx[1], mn[2]), (mx[0], mx[1], mn[2]),
              (mn[0], mn[1], mx[2]), (mx[0], mn[1], mx[2]), (mn[0], mx[1], mx[2]), (mx[0], mx[1], mx[2])]
         ):
             anchors[f"pocket_corner_{idx}"] = [round(float(x), 3), round(float(y), 3), round(float(z), 3)]
-        # 5 Å world ruler endpoints anchored at pocket centroid
+        anchors["scale_a"] = [round(float(ctr[0]), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
+        anchors["scale_b"] = [round(float(ctr[0] + 5.0), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
+    elif cpx.residues:
+        # Monomers / 0-contact complexes still emit a valid scale anchor at structure centroid
+        ctr = np.mean([r.centroid for r in cpx.residues[:400]], axis=0)
+        anchors["partner_centroid"] = [round(float(x), 3) for x in ctr]
         anchors["scale_a"] = [round(float(ctr[0]), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
         anchors["scale_b"] = [round(float(ctr[0] + 5.0), 3), round(float(ctr[1]), 3), round(float(ctr[2]), 3)]
     return anchors
@@ -245,14 +254,26 @@ class StudioEngine:
             if partner_chain is None and sup.get("reference_partner_chain"):
                 partner_chain = sup["reference_partner_chain"]
 
+        rec_chains_init = [receptor_chain] if receptor_chain else list(cpx.default_receptor_chains)
+        par_chains_init = [partner_chain] if partner_chain else list(cpx.default_partner_chains)
+        eff_par_res = partner_resname if partner_resname is not None else cpx.default_partner_resname
+        eff_par_seq = cpx.default_partner_auth_seq if (eff_par_res == cpx.default_partner_resname and (partner_chain is None or partner_chain == cpx.default_partner_chain)) else None
+        eff_par_ic = cpx.default_partner_icode if eff_par_seq is not None else ""
+
         base = FigureSpec(
             structures=bindings,
             receptor_chain=receptor_chain or cpx.default_receptor_chain,
+            receptor_chains=rec_chains_init,
             partner_chain=partner_chain or cpx.default_partner_chain,
-            partner_resname=partner_resname if partner_resname is not None else cpx.default_partner_resname,
+            partner_chains=par_chains_init,
+            partner_resname=eff_par_res,
+            partner_auth_seq=eff_par_seq,
+            partner_icode=eff_par_ic,
             numbering="auth",
         )
         new_spec = recipe.apply_to(base, preserve_camera=False)
+        if cpx.partner_kind == "none" and template_id is None and new_spec.layout.mode == "overview_inset":
+            new_spec.layout.mode = "single_3d"
         # Auto-frame optimal cameras
         report = self._compute_interactions(new_spec, cpx)
         inset_cam, overview_cam = compute_optimal_cameras(
@@ -261,6 +282,10 @@ class StudioEngine:
             receptor_chain=new_spec.receptor_chain,
             partner_chain=new_spec.partner_chain,
             partner_resname=new_spec.partner_resname,
+            receptor_chains=new_spec.receptor_chains or None,
+            partner_chains=new_spec.partner_chains or None,
+            partner_auth_seq=new_spec.partner_auth_seq,
+            partner_icode=new_spec.partner_icode,
             tight_single_col=(new_spec.layout.mode == "single_3d" and new_spec.layout.width_mm <= 105.0),
         )
         new_spec.camera = inset_cam
@@ -279,6 +304,10 @@ class StudioEngine:
                 receptor_chain=updated.receptor_chain,
                 partner_chain=updated.partner_chain,
                 partner_resname=updated.partner_resname,
+                receptor_chains=updated.receptor_chains or None,
+                partner_chains=updated.partner_chains or None,
+                partner_auth_seq=updated.partner_auth_seq,
+                partner_icode=updated.partner_icode,
                 tight_single_col=(updated.layout.mode == "single_3d" and updated.layout.width_mm <= 105.0),
             )
             updated.camera = inset_cam
@@ -323,6 +352,16 @@ class StudioEngine:
                         f"Chain '{val}' does not exist in {self._active_complex.source_path.name}. "
                         f"Available chains: {sorted(valid_chains)}"
                     )
+            # Keep multi-chain lists in sync when user switches receptor/partner chain in the UI
+            if "receptor_chain" in patch.updates and "receptor_chains" not in patch.updates:
+                rc = patch.updates["receptor_chain"]
+                patch.updates["receptor_chains"] = [rc] if rc else []
+            if "partner_chain" in patch.updates and "partner_chains" not in patch.updates:
+                pc = patch.updates["partner_chain"]
+                patch.updates["partner_chains"] = [pc] if pc else []
+            if "partner_resname" in patch.updates and "partner_auth_seq" not in patch.updates:
+                patch.updates["partner_auth_seq"] = None
+                patch.updates["partner_icode"] = ""
         self.history.apply_patch(patch)
         return self.build_view_payload()
 
@@ -342,13 +381,32 @@ class StudioEngine:
         payload["equivalent_cli"] = self.build_equivalent_cli()
         return payload
 
-    def update_camera(self, pose: CameraPose, is_overview: bool = False) -> dict[str, Any]:
+    def update_camera(
+        self,
+        pose: CameraPose,
+        is_overview: bool = False,
+        record_history: bool = True,
+        return_payload: bool = True,
+    ) -> dict[str, Any]:
+        """Store the live 3D camera pose.
+
+        `record_history=False` updates the active history entry in place, which is what the Web UI
+        uses while the researcher orbits the structure by hand: the manually chosen viewpoint is
+        preserved for every later style/surface/selection edit, for Export and for `equivalent_cli`,
+        without flooding Undo with hundreds of camera steps.
+        """
         spec = self.spec
         if is_overview:
             spec.overview_camera = pose
         else:
             spec.camera = pose
-        self.history.push(spec, "Camera adjust")
+        if record_history:
+            self.history.push(spec, "Camera adjust")
+        else:
+            self.history.replace_current(spec)
+        if not return_payload:
+            # Live orbiting fires often: skip the full interaction + MVS recompute.
+            return {"ok": True, "recorded_in_history": record_history}
         return self.build_view_payload()
 
     def update_label_override(self, label_id: str, dx: float, dy: float, hidden: bool = False, custom_text: str | None = None) -> dict[str, Any]:
@@ -359,13 +417,133 @@ class StudioEngine:
         self.history.push(spec, f"Move label {label_id}")
         return self.build_view_payload()
 
+    def update_layout2d_override(self, node_id: str, x: float, y: float) -> dict[str, Any]:
+        """Persist dragged 2D interaction node coordinate back into reproducible FigureSpec JSON."""
+        spec = self.spec
+        spec.annotations.layout_2d_overrides[node_id] = Layout2DOverride(x=round(float(x), 4), y=round(float(y), 4))
+        self.history.push(spec, f"Move 2D node {node_id}")
+        return self.build_view_payload()
+
+    def import_layout2d_overrides(self, overrides: dict[str, dict[str, float]]) -> dict[str, Any]:
+        """Replace or clear 2D layout overrides cleanly from JSON."""
+        spec = self.spec
+        spec.annotations.layout_2d_overrides = {
+            k: Layout2DOverride(x=round(float(v["x"]), 4), y=round(float(v["y"]), 4))
+            for k, v in overrides.items()
+            if isinstance(v, dict) and "x" in v and "y" in v
+        }
+        self.history.push(spec, "Import 2D layout JSON" if overrides else "Reset 2D layout")
+        return self.build_view_payload()
+
+    def compare_with_variant(self, variant_path_or_id: str) -> dict[str, Any]:
+        """Compute 3D/2D Δ-Difference Interaction Report between active reference complex and a variant."""
+        if self._active_complex is None:
+            raise RuntimeError("No reference structure loaded yet. Call open_structure first.")
+        from figmol.science.diff_interactions import compare_interactions
+
+        ref_cpx = self._active_complex
+        ref_rep = self._compute_interactions(self.spec, ref_cpx)
+        var_cpx = self.store.load(variant_path_or_id)
+        var_rep = self.interactions.analyze(var_cpx, self.spec.interactions, numbering=self.spec.numbering)
+        return compare_interactions(ref_cpx, ref_rep, var_cpx, var_rep, numbering=self.spec.numbering)
+
+    def lint_active_structure(self, clash_overlap_threshold: float = 0.40) -> dict[str, Any]:
+        """Run zero-GPL StructLint checkup (SARIF + JSON) on the currently loaded structure."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+        from figmol.science.struct_lint import lint_structure
+
+        return lint_structure(self._active_complex, clash_overlap_threshold=clash_overlap_threshold)
+
+    def fix_active_structure(
+        self,
+        out_dir: str | Path,
+        stem: str = "fixed_structure",
+        strip_waters: bool = False,
+        strip_buffers: bool = True,
+        strip_altlocs: bool = True,
+    ) -> dict[str, Any]:
+        """Run deterministic StructFixer on active structure and write cleaned mmCIF + diff report."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+        from figmol.science.struct_lint import fix_structure
+
+        safe_dir = validate_safe_out_dir(str(out_dir))
+        safe_stem = validate_safe_stem(stem)
+        out_file = safe_child_path(safe_dir, f"{safe_stem}.cif")
+        return fix_structure(
+            self._active_complex.source_path,
+            out_path=out_file,
+            strip_waters=strip_waters,
+            strip_buffers=strip_buffers,
+            strip_altlocs=strip_altlocs,
+            store=self.store,
+        )
+
+    def assess_developability(self, target_chain: str | None = None) -> dict[str, Any]:
+        """Run green-light developability assessment (PTM, SASA, TAP patches, 3D risk map; SAP patent US9922164B2 avoided)."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+        from figmol.science.developability import assess_developability as _assess
+
+        report = self._compute_interactions(self.spec, self._active_complex)
+        return _assess(self._active_complex, report=report, target_chain=target_chain)
+
+    def detect_pockets(self, receptor_chain: str | None = None, max_pockets: int = 5) -> dict[str, Any]:
+        """Run green-light pocket detection & docking box estimation."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet.")
+        from figmol.science.plugins import detect_pockets as _detect
+
+        return _detect(self._active_complex, receptor_chain=receptor_chain or self.spec.receptor_chain, max_pockets=max_pockets)
+
+    def scan_ddg_proxy(self, max_positions: int = 12) -> dict[str, Any]:
+        """Run interface ΔΔG proxy scan (optional ThermoMPNN/Pythia plugin surface)."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet.")
+        from figmol.science.plugins import scan_interface_ddg_proxy
+
+        report = self._compute_interactions(self.spec, self._active_complex)
+        return scan_interface_ddg_proxy(self._active_complex, report, max_positions=max_positions)
+
+    def audit_active_peptide(self, peptide_chain: str | None = None, expected_spec: Any = None) -> dict[str, Any]:
+        """Run 3D stereochemistry (L/D chirality) and cyclic ring-closure bond-length audit."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet.")
+        from figmol.science.peptide_cofold import audit_folded_peptide
+
+        return audit_folded_peptide(
+            self._active_complex,
+            peptide_chain=peptide_chain or self.spec.partner_chain,
+            expected_spec=expected_spec,
+        )
+
+    def _sync_active_complex_to_spec(self) -> None:
+        spec = self.spec
+        if not spec.structures:
+            return
+        target_path = spec.structures[0].path
+        if self._active_complex is None or str(self._active_complex.source_path) != target_path:
+            try:
+                self._active_complex = self.store.load(target_path)
+            except Exception:
+                pass
+
     def undo(self) -> dict[str, Any]:
         self.history.undo()
+        self._sync_active_complex_to_spec()
         return self.build_view_payload()
 
     def redo(self) -> dict[str, Any]:
         self.history.redo()
+        self._sync_active_complex_to_spec()
         return self.build_view_payload()
+
+    def export_interactive_html(self, out_path: str | Path) -> Path:
+        """Export standalone zero-CDN interactive offline HTML file for the currently loaded complex."""
+        from figmol.compiler.html_exporter import export_standalone_interactive_html
+
+        return export_standalone_interactive_html(self, out_path=Path(out_path))
 
     def query_modifications(self, chain: str, auth_seq_id: int, goal: str = "", limit: int = 8) -> dict[str, Any]:
         if self._active_complex is None:
@@ -384,6 +562,94 @@ class StudioEngine:
             self._active_complex, chain=chain, auth_seq_id=auth_seq_id, ccd_code=ccd_code, ligand_smiles=ligand_smiles, covalent_atom=covalent_atom
         )
 
+    def export_contacts_table(self, fmt: str = "csv") -> str:
+        """Export every detected interface contact as a publication Supplementary Table.
+
+        Supported `fmt`: ``csv`` / ``tsv`` (Excel, Origin, Prism) and ``markdown`` (Notion, Feishu,
+        GitHub, Word paste). Columns mirror the on-screen evidence exactly, so what a reviewer reads
+        in Table S1 is literally what the figure drew.
+        """
+        fmt = fmt.lower().strip()
+        if fmt not in ("csv", "tsv", "markdown", "md"):
+            raise ValueError(f"Unsupported contacts table format '{fmt}'. Use csv, tsv or markdown.")
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+
+        spec = self.spec
+        cpx = self._active_complex
+        report = self._compute_interactions(spec, cpx)
+        headers = [
+            "#",
+            "Type",
+            "Partner chain",
+            "Partner residue",
+            "Partner atom",
+            "Receptor chain",
+            "Receptor residue",
+            "Receptor atom",
+            "Distance (A)",
+            "Donor angle (deg)",
+            "Acceptor angle (deg)",
+            "Evidence",
+            "Buried dSASA (A^2)",
+            "Min pLDDT",
+            "Bridging water",
+        ]
+
+        def _fmt(value: Any) -> str:
+            if value is None:
+                return "-"
+            if isinstance(value, float):
+                return f"{value:.2f}" if abs(value) < 100 else f"{value:.1f}"
+            return str(value)
+
+        rows: list[list[str]] = []
+        for idx, c in enumerate(report.contacts, start=1):
+            d = c.to_dict(numbering=spec.numbering)
+            water = d.get("via_water")
+            rows.append(
+                [
+                    str(idx),
+                    _fmt(d["kind"]),
+                    _fmt(d["partner_chain"]),
+                    _fmt(d["partner_label"]),
+                    _fmt(d["partner_atom"]),
+                    _fmt(d["receptor_chain"]),
+                    _fmt(d["receptor_label"]),
+                    _fmt(d["receptor_atom"]),
+                    _fmt(d["distance"]),
+                    _fmt(d["donor_angle_deg"]),
+                    _fmt(d["acceptor_angle_deg"]),
+                    _fmt(d["evidence_level"]),
+                    _fmt(d["buried_sasa_a2"]),
+                    _fmt(d["plddt_min"]),
+                    f"{water['chain']}:{water['seq']}" if isinstance(water, dict) else "-",
+                ]
+            )
+
+        if fmt in ("csv", "tsv"):
+            import csv
+            import io
+
+            buf = io.StringIO()
+            writer = csv.writer(buf, delimiter="\t" if fmt == "tsv" else ",", lineterminator="\n")
+            writer.writerow(headers)
+            writer.writerows(rows)
+            return buf.getvalue()
+
+        md = [
+            "| " + " | ".join(headers) + " |",
+            "| " + " | ".join("---" for _ in headers) + " |",
+        ]
+        md.extend("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in rows)
+        caption = (
+            f"**Table S1.** Interface contacts between partner "
+            f"{report.partner_chain or '?'}:{report.partner_resname or 'polymer'} and receptor chain "
+            f"{report.receptor_chain or '?'} of {cpx.source_path.name} "
+            f"(FigMOL v{__version__}; buried interface area {report.buried_area_a2:.1f} Å²)."
+        )
+        return caption + "\n\n" + "\n".join(md) + "\n"
+
     def _compute_interactions(self, spec: FigureSpec, cpx: CanonicalComplex) -> InteractionReport:
         return self.interactions.analyze(
             cpx,
@@ -392,6 +658,10 @@ class StudioEngine:
             partner_chain=spec.partner_chain,
             partner_resname=spec.partner_resname,
             numbering=spec.numbering,
+            receptor_chains=spec.receptor_chains or None,
+            partner_chains=spec.partner_chains or None,
+            partner_auth_seq=spec.partner_auth_seq,
+            partner_icode=spec.partner_icode,
         )
 
     def build_equivalent_cli(self) -> str:
@@ -417,6 +687,7 @@ class StudioEngine:
                 "name": r.name,
                 "name_zh": r.name_zh,
                 "description": r.description,
+                "description_en": r.description_en or r.description,
                 "journal_ref": r.journal_ref,
                 "category": r.category,
                 "palette": r.palette,

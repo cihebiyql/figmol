@@ -185,6 +185,20 @@ def render_3d_overlay_svg_group(
     # Consistent chain tagging rule: multi-chain interfaces tag BOTH chains uniformly; single-chain ligand pockets omit chain!
     multi_chain_labels = cpx.partner_kind != "ligand"
     par_ch_id = spec.partner_chain or cpx.default_partner_chain
+    par_ch_set = set(spec.partner_chains) if spec.partner_chains else ({par_ch_id} if par_ch_id else set())
+
+    bg_hex = (spec.postprocessing.background or "#FFFFFF").lstrip("#")
+    is_dark_bg = False
+    if len(bg_hex) == 6:
+        try:
+            r_b, g_b, b_b = int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16)
+            is_dark_bg = (0.299 * r_b + 0.587 * g_b + 0.114 * b_b) < 110.0
+        except ValueError:
+            is_dark_bg = False
+    ink_col = "#F1F5F9" if is_dark_bg else pal["ink"]
+    pill_fill = "rgba(15,23,42,0.92)" if is_dark_bg else "rgba(255,255,255,0.94)"
+    dot_stroke = "#0F172A" if is_dark_bg else "#FFFFFF"
+    leader_col = "#94A3B8" if is_dark_bg else "#64748B"
 
     anchors: list[dict[str, Any]] = []
     avoid_pts: list[tuple[float, float]] = []
@@ -200,33 +214,33 @@ def render_3d_overlay_svg_group(
             for side in ("receptor", "partner"):
                 ch = c.receptor_chain if side == "receptor" else c.partner_chain
                 aseq = c.receptor_auth_seq if side == "receptor" else c.partner_auth_seq
+                ic = (c.receptor_icode if side == "receptor" else c.partner_icode).strip()
                 lseq = c.receptor_label_seq if side == "receptor" else c.partner_label_seq
                 rname = c.receptor_resname if side == "receptor" else c.partner_resname
-                is_partner_res = (ch == par_ch_id) and multi_chain_labels
+                is_partner_res = (ch in par_ch_set) and multi_chain_labels
                 if not multi_chain_labels and side == "partner":
                     continue
                 if is_partner_res and c.kind != "CovalentBridge" and len(anchors) >= max(4, spec.annotations.max_labels - 2):
                     continue
-                key = f"res:{ch}:{aseq}"
+                key = f"res:{ch}:{aseq}{ic}"
                 if key in seen_res:
                     continue
-                pt = projected_points.get(key)
+                pt = projected_points.get(key) or projected_points.get(f"res:{ch}:{aseq}")
                 if not pt:
                     continue
                 px, py = panel_x + pt[0], panel_y + pt[1]
                 if not (panel_x + 12 <= px <= panel_x + panel_w - 12 and panel_y + 12 <= py <= panel_y + panel_h - 12):
                     continue
-                override = spec.annotations.label_overrides.get(key)
+                override = spec.annotations.label_overrides.get(key) or spec.annotations.label_overrides.get(f"res:{ch}:{aseq}")
                 if override and override.hidden:
                     continue
                 seen_res.add(key)
                 seq_shown = aseq if spec.numbering == "auth" else lseq
-                pretty = format_res_label(rname, seq_shown)
+                pretty = format_res_label(rname, seq_shown, ic if spec.numbering == "auth" else "")
                 if override and override.custom_text:
                     pretty = override.custom_text
-                # Uniform rule: multi-chain complex labels BOTH receptor & partner with (chain); single-chain ligand omits chain
                 label_txt = f"{pretty} ({ch})" if multi_chain_labels else pretty
-                res_plddt = cpx.residue_plddt(ch, aseq)
+                res_plddt = cpx.residue_plddt(ch, aseq, ic)
                 low_conf = res_plddt is not None and res_plddt < 70.0
                 if low_conf:
                     label_txt = f"{label_txt} *"
@@ -240,7 +254,7 @@ def render_3d_overlay_svg_group(
                         "ay": py,
                         "bw": bw,
                         "bh": bh,
-                        "color": pal["peptide_carbon"] if is_partner_res else pal["ink"],
+                        "color": ("#7DD3FC" if is_dark_bg else pal["peptide_carbon"]) if is_partner_res else ink_col,
                         "accent": "#F59E0B" if low_conf else type_colors.get(c.kind, pal["hbond"]),
                         "low_conf": low_conf,
                         "dx": override.dx if override else 0.0,
@@ -277,10 +291,10 @@ def render_3d_overlay_svg_group(
         sy = ly + (dy / dist) * min(bh * 0.45, dist * 0.4)
         elems.append(
             f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{ax:.1f}" y2="{ay:.1f}" '
-            f'stroke="#64748B" stroke-width="{1.15*scale_factor:.2f}" stroke-linecap="round" opacity="0.78" />'
+            f'stroke="{leader_col}" stroke-width="{1.15*scale_factor:.2f}" stroke-linecap="round" opacity="0.78" />'
         )
         elems.append(
-            f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{2.6*scale_factor:.2f}" fill="{p["accent"]}" stroke="#FFFFFF" stroke-width="{1.0*scale_factor:.2f}" />'
+            f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{2.6*scale_factor:.2f}" fill="{p["accent"]}" stroke="{dot_stroke}" stroke-width="{1.0*scale_factor:.2f}" />'
         )
     for p in placed:
         lx, ly = p["lx"], p["ly"]
@@ -288,7 +302,7 @@ def render_3d_overlay_svg_group(
         dash_attr = f' stroke-dasharray="{3.5*scale_factor:.1f},{2*scale_factor:.1f}"' if p.get("low_conf") else ""
         elems.append(
             f'<rect x="{lx - bw/2:.1f}" y="{ly - bh/2:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-            f'rx="{4.0*scale_factor:.1f}" fill="rgba(255,255,255,0.94)" stroke="{p["accent"]}" stroke-width="{1.15*scale_factor:.2f}"{dash_attr} />'
+            f'rx="{4.0*scale_factor:.1f}" fill="{pill_fill}" stroke="{p["accent"]}" stroke-width="{1.15*scale_factor:.2f}"{dash_attr} />'
         )
         elems.append(
             f'<text x="{lx:.1f}" y="{ly + fs*0.35:.1f}" text-anchor="middle" '
@@ -393,11 +407,11 @@ def render_3d_overlay_svg_group(
         sy = panel_y + panel_h - 14.0 * scale_factor
         elems.append(
             f'<line x1="{sx1:.1f}" y1="{sy:.1f}" x2="{sx2:.1f}" y2="{sy:.1f}" '
-            f'stroke="{pal["ink"]}" stroke-width="{2.2*scale_factor:.2f}" stroke-linecap="round" />'
+            f'stroke="{ink_col}" stroke-width="{2.2*scale_factor:.2f}" stroke-linecap="round" />'
         )
         elems.append(
             f'<text x="{(sx1+sx2)/2:.1f}" y="{sy - 5*scale_factor:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pal["ink"]}">{ang} Å</text>'
+            f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{ink_col}">{ang} Å</text>'
         )
 
     return "\n".join(elems), placed_meta
@@ -1141,6 +1155,19 @@ def compose_full_annotation_svg(
             ]
         elif spec.layers.receptor_repr == "surface_hydrophobicity":
             base_legend = [("#0284C7", "Hydrophilic", False), ("#F8FAFC", "Neutral", False), ("#D97706", "Hydrophobic", False)]
+        elif spec.layers.receptor_repr == "surface_interface":
+            base_legend = [
+                ("#F1F5F9", "Unbound surface", False),
+                ("#FCA5A5", "Peripheral (5–20 Å²)", False),
+                ("#EF4444", "Strong (20–45 Å²)", False),
+                ("#B91C1C", "Hot-spot (≥ 45 Å²)", False),
+                ("#0F766E", f"Partner ({spec.partner_chain or cpx.default_partner_chain or ''})", False),
+            ]
+        elif spec.layers.receptor_repr == "surface_bfactor":
+            if cpx.plddt_detected:
+                base_legend = [(col, lbl, False) for _, _, col, lbl in PLDDT_BANDS]
+            else:
+                base_legend = [("#1D4ED8", "Rigid (low B)", False), ("#E2E8F0", "Medium", False), ("#DC2626", "Flexible (high B)", False)]
 
         if spec.interactions.enabled and not (superposition_info and spec.layout.mode == "superposition_compare"):
             visible = set(spec.interactions.show_types_3d)
@@ -1153,6 +1180,7 @@ def compose_full_annotation_svg(
                 ("CovalentBridge", pal["covalent_bridge"], "Covalent bridge"),
                 ("IMHB", pal["imhb"], "IMHB"),
                 ("WaterBridge", pal["water_bridge"], "Water bridge"),
+                ("Metal", pal["metal"], "Metal coord."),
             ]
             for k, col, name in mapping:
                 if k in visible and report.summary_counts.get(k, 0) > 0:

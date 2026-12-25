@@ -46,3 +46,56 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.7);
 }
+
+/* ---- Craft layer: motion, focus & surfaces ------------------------------------------------- */
+
+@keyframes figmol-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.figmol-fade-in {
+  animation: figmol-fade-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Welcome stage: barely-there porcelain depth instead of a flat white slab */
+.figmol-welcome {
+  background:
+    radial-gradient(90rem 42rem at 50% -14rem, rgba(14, 165, 233, 0.07), transparent 62%),
+    linear-gradient(180deg, #f8fafc 0%, #ffffff 58%);
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Keyboard users get a crisp ring; pointer users never see a stray outline */
+:focus-visible {
+  outline: 2px solid rgba(2, 132, 199, 0.55);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Range sliders: slimmer track, confident thumb */
+input[type='range'] {
+  height: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .figmol-fade-in {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}

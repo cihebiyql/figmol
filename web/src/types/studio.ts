@@ -7,6 +7,14 @@ export interface CameraPose {
   auto_framed?: boolean;
 }
 
+export interface SavedScene {
+  id: string;
+  name: string;
+  camera: CameraPose;
+  note?: string;
+  thumbnail?: string;
+}
+
 export interface PostprocessingSpec {
   ssao_enabled: boolean;
   ssao_intensity: number;
@@ -45,8 +53,10 @@ export interface CustomMeasurementItem {
 export interface PickedAtomInfo {
   chain: string;
   auth_seq: number;
+  icode?: string;
   resname: string;
   atom_name: string;
+  bfactor?: number;
   coord: [number, number, number];
   label: string;
 }
@@ -56,6 +66,7 @@ export interface TemplateItem {
   name: string;
   name_zh: string;
   description: string;
+  description_en?: string;
   journal_ref: string;
   category: string;
   palette: string;
@@ -95,12 +106,24 @@ export interface TriageCandidate {
   filename: string;
   path: string;
   source_kind: string;
+  model_family?: string;
+  compliance_warning?: string | null;
   partner_kind: string;
   receptor_chain: string | null;
   partner: string;
+  partner_sequence?: string;
   composite_score: number;
+  is_pareto_optimal?: boolean;
+  seq_cluster_id?: string;
+  epitope_cluster_id?: string;
+  decision?: 'accept' | 'hold' | 'veto' | 'unreviewed';
+  starred?: boolean;
+  veto_reasons?: string[];
+  note?: string;
   iptm?: number | null;
   ptm?: number | null;
+  confidence_score?: number | null;
+  affinity_pred_value?: number | null;
   ipsae?: number | null;
   pdockq2?: number | null;
   lis?: number | null;
@@ -124,9 +147,21 @@ export interface TriageResponse {
   succeeded_count: number;
   error_count: number;
   errors: Array<{ file: string; error: string }>;
+  model_families?: Record<string, number>;
+  sequence_clustering?: { method: string; min_seq_id: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; representative: string }> };
+  epitope_clustering?: { method: string; threshold: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; signature_residues: string[] }> };
+  pareto_frontier_paths?: string[];
+  veto_reason_presets?: string[];
   hotspots: string[];
   candidates: TriageCandidate[];
   ifp_heatmap_svg: string;
+}
+
+export interface HistoryItem {
+  index: number;
+  reason: string;
+  timestamp: string;
+  active: boolean;
 }
 
 export interface StudioStatePayload {
@@ -136,15 +171,22 @@ export interface StudioStatePayload {
     palette: string;
     numbering: 'auth' | 'label';
     receptor_chain: string | null;
+    receptor_chains?: string[];
     partner_chain: string | null;
+    partner_chains?: string[];
     partner_resname: string | null;
+    partner_auth_seq?: number | null;
+    partner_icode?: string;
     postprocessing: PostprocessingSpec;
     layers: Record<string, any>;
     interactions: Record<string, any>;
     annotations: {
       show_residue_labels: boolean;
       show_distance_badges: boolean;
-      label_overrides: Record<string, { id: string; dx: number; dy: number; hidden: boolean }>;
+      show_scale_bar?: boolean;
+      max_labels?: number;
+      label_overrides: Record<string, { id: string; dx: number; dy: number; hidden: boolean; custom_text?: string | null }>;
+      layout_2d_overrides?: Record<string, { x: number; y: number }>;
     };
     layout: {
       mode: string;
@@ -155,6 +197,7 @@ export interface StudioStatePayload {
     };
     camera: CameraPose | null;
     overview_camera: CameraPose | null;
+    saved_scenes?: SavedScene[];
   };
   palette_colors?: Record<string, string>;
   inspect?: {
@@ -176,7 +219,7 @@ export interface StudioStatePayload {
       polymer_length: number;
       is_cyclic: boolean;
       nonstandard_residues: string[];
-      ligands: Array<{ resname: string; auth_seq_id: number; heavy_atoms: number }>;
+      ligands: Array<{ resname: string; auth_seq_id: number; icode?: string; heavy_atoms: number; tier?: number }>;
       water_count: number;
       cdr_regions?: Array<{
         name: string;
@@ -288,6 +331,7 @@ export interface StudioStatePayload {
     can_redo: boolean;
     depth: number;
     cursor?: number;
+    items?: HistoryItem[];
   };
   mod_db: {
     available: boolean;

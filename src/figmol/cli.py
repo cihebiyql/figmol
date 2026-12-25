@@ -157,11 +157,137 @@ def triage(
 
 
 @app.command()
+def contacts(
+    structure: str = typer.Argument(..., help="Local .cif/.pdb path or 4-char PDB ID"),
+    fmt: str = typer.Option("markdown", "--fmt", "-f", help="Table format: csv, tsv or markdown"),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Write the table to this file instead of stdout"),
+    receptor: str | None = typer.Option(None, "--receptor", help="Receptor chain (auth_asym_id)"),
+    partner: str | None = typer.Option(None, "--partner", help="Partner chain (auth_asym_id)"),
+    partner_resname: str | None = typer.Option(None, "--ligand", help="Partner ligand residue name (e.g. AQ4)"),
+    numbering: str = typer.Option("auth", "--numbering", help="Residue numbering: auth or label"),
+) -> None:
+    """Export a publication Supplementary Table of all interface contacts (CSV / TSV / Markdown)."""
+    engine = StudioEngine()
+    engine.open_structure(
+        structure, receptor_chain=receptor, partner_chain=partner, partner_resname=partner_resname
+    )
+    if numbering != "auth":
+        engine.apply_patch(SpecPatch(reason="cli-contacts", updates={"numbering": numbering}))
+    text = engine.export_contacts_table(fmt=fmt)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8", newline="\n")
+        console.print(f"[green]Exported contacts table:[/green] {out}")
+    else:
+        # Raw stdout: never let Rich re-wrap a table meant for Excel / Markdown paste or a pipe.
+        typer.echo(text)
+
+
+@app.command()
 def inspect(structure: str = typer.Argument(..., help="Local .cif/.pdb path or PDB ID")) -> None:
     """Inspect chains, roles, ligands, cyclic closures, and pLDDT/PAE availability."""
     engine = StudioEngine()
     cpx = engine.store.load(structure)
     console.print_json(json.dumps(cpx.to_inspect_dict(), ensure_ascii=False))
+
+
+@app.command()
+def lint(
+    structure: str = typer.Argument(..., help="Local .cif/.pdb path or PDB ID"),
+    sarif_out: Path | None = typer.Option(None, "--sarif", help="Write SARIF v2.1.0 report to file"),
+    clash_overlap: float = typer.Option(0.40, "--clash-overlap", help="vdW overlap threshold (Å)"),
+) -> None:
+    """Run zero-GPL StructLint structural hygiene check (clashes, Ramachandran, chirality, breaks, PoseBusters-style)."""
+    engine = StudioEngine()
+    engine.open_structure(structure)
+    res = engine.lint_active_structure(clash_overlap_threshold=clash_overlap)
+    console.print(
+        f"[bold]StructLint Grade {res['grade']}[/bold] (Score {res['score']}/100) — "
+        f"Errors: {res['counts']['error']}, Warnings: {res['counts']['warning']}, "
+        f"Clashscore: {res['stats']['clashscore']}, Rama Favored: {res['stats']['rama_favored_pct']}%"
+    )
+    if sarif_out is not None:
+        sarif_out.parent.mkdir(parents=True, exist_ok=True)
+        sarif_out.write_text(json.dumps(res["sarif"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        console.print(f"[green]SARIF written:[/green] {sarif_out}")
+
+
+@app.command()
+def fix(
+    structure: str = typer.Argument(..., help="Local .cif/.pdb path"),
+    out_dir: Path = typer.Option(Path("./output"), "--out-dir", "-o", help="Output directory for fixed mmCIF"),
+    stem: str = typer.Option("fixed_structure", "--stem", "-s", help="Output filename stem"),
+    strip_waters: bool = typer.Option(False, "--strip-waters", help="Remove crystallographic water molecules"),
+    keep_buffers: bool = typer.Option(False, "--keep-buffers", help="Keep buffer/solvent molecules"),
+) -> None:
+    """Run deterministic zero-GPL StructFixer and emit before/after hygiene diff."""
+    engine = StudioEngine()
+    engine.open_structure(structure)
+    res = engine.fix_active_structure(
+        out_dir=out_dir, stem=stem, strip_waters=strip_waters, strip_buffers=not keep_buffers
+    )
+    console.print_json(json.dumps(res, ensure_ascii=False))
+
+
+@app.command()
+def diff(
+    reference: str = typer.Argument(..., help="Reference (WT) .cif/.pdb path or PDB ID"),
+    variant: str = typer.Argument(..., help="Variant (mutant/modified) .cif/.pdb path or PDB ID"),
+    svg_out: Path | None = typer.Option(None, "--svg", help="Optional output path for Δ-Difference 2D Vector SVG"),
+) -> None:
+    """Compute 3D/2D Δ-Difference interactions and ΔΔSASA between Reference and Variant complexes."""
+    engine = StudioEngine()
+    engine.open_structure(reference)
+    res = engine.compare_with_variant(variant)
+    console.print_json(json.dumps(res["summary"], ensure_ascii=False))
+    if svg_out is not None:
+        svg_out.parent.mkdir(parents=True, exist_ok=True)
+        svg_out.write_text(res["delta_svg"], encoding="utf-8", newline="\n")
+        console.print(f"[green]Δ-Interaction SVG written:[/green] {svg_out}")
+
+
+@app.command()
+def developability(
+    structure: str = typer.Argument(..., help="Local .cif/.pdb path or PDB ID"),
+    chain: str | None = typer.Option(None, "--chain", "-c", help="Target chain ID (defaults to partner/binder)"),
+) -> None:
+    """Run green-light developability assessment (PTM, SASA, TAP PSH/PPC/PNC, 3D risk map; SAP patent US9922164B2 avoided)."""
+    engine = StudioEngine()
+    engine.open_structure(structure)
+    res = engine.assess_developability(target_chain=chain)
+    summary = {k: v for k, v in res.items() if k != "surface_heatmap"}
+    console.print_json(json.dumps(summary, ensure_ascii=False))
+
+
+@app.command("peptide-compile")
+def peptide_compile_cmd(
+    sequence: str = typer.Argument(..., help="Peptide 1-letter scaffold sequence"),
+    out_dir: Path = typer.Option(Path("./output"), "--out-dir", "-o", help="Output folder for Boltz-2/Protenix-v1/AF3/CRO files"),
+    name: str = typer.Option("cyclic_design", "--name", help="Design name"),
+    cyclic: bool = typer.Option(False, "--cyclic", help="Add head-to-tail macrocyclization"),
+    mod: list[str] = typer.Option([], "--mod", help="Modification as POS:CCD (e.g. 2:AIB 5:MLE)"),
+) -> None:
+    """Compile a modified/cyclic peptide into Boltz-2 YAML, Protenix-v1 JSON, AF3 JSON, HELM & CRO synthesis CSV."""
+    from figmol.science.peptide_cofold import (
+        CyclizationBridgeSpec,
+        PeptideDesignSpec,
+        PeptideModificationSpec,
+        compile_peptide_cofold,
+    )
+
+    mods: list[PeptideModificationSpec] = []
+    for item in mod:
+        pos_s, ccd = item.split(":", 1)
+        mods.append(PeptideModificationSpec(position=int(pos_s), ccd_code=ccd.strip().upper()))
+    bridges = [CyclizationBridgeSpec(bridge_type="head_to_tail", pos1=1, pos2=len(sequence))] if cyclic else []
+    spec = PeptideDesignSpec(name=name, sequence=sequence, modifications=mods, bridges=bridges)
+    res = compile_peptide_cofold(spec)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{name}_boltz2.yaml").write_text(res["boltz2_yaml"], encoding="utf-8", newline="\n")
+    (out_dir / f"{name}_protenix_v1.json").write_text(res["protenix_v1_json"], encoding="utf-8", newline="\n")
+    (out_dir / f"{name}_af3.json").write_text(res["af3_json"], encoding="utf-8", newline="\n")
+    (out_dir / f"{name}_cro.csv").write_text(res["cro_synthesis_csv"], encoding="utf-8", newline="\n")
+    console.print(f"[bold green]Compiled {name}[/bold green] (HELM: {res['helm']}, MW≈{res['estimated_mw_da']} Da) -> {out_dir}")
 
 
 @app.command()

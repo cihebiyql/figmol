@@ -1,24 +1,42 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StudioStatePayload } from '../types/studio';
 
 interface Props {
   state: StudioStatePayload;
   lang: 'zh' | 'en';
-  onFocusResidue: (chain: string, authSeq: number, coord?: [number, number, number]) => void;
+  hoveredResidue?: { chain: string; authSeq: number; icode?: string } | null;
+  onHoverResidue?: (res: { chain: string; authSeq: number; icode?: string } | null) => void;
+  onFocusResidue: (chain: string, authSeq: number, coord?: [number, number, number], icode?: string) => void;
+  /** Focus a whole CDR / loop range directly in 3D (antibody ergonomics). */
+  onFocusRange?: (chain: string, startAuthSeq: number, endAuthSeq: number, label: string) => void;
   onClose?: () => void;
 }
 
 /**
  * Crisp docked 1D Sequence + ΔSASA + pLDDT + CDR + Cyclic Exposed-NH Strip synced to 3D.
- * Auto-scrolls to the first interface hotspot so users immediately see active pocket residues.
+ * Memoized for silky 60fps 3D rotation, insertion-code safe, and supports clicking ANY residue (interface or not!).
  */
-export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
+export const SequenceStrip = React.memo(function SequenceStrip({
+  state,
+  lang,
+  hoveredResidue,
+  onHoverResidue,
+  onFocusResidue,
+  onFocusRange,
+  onClose,
+}: Props) {
   const chains = useMemo(
     () => (state.inspect?.chains ?? []).filter((c) => (c.sequence_residues?.length ?? 0) > 0),
     [state.inspect],
   );
   const [selectedChain, setSelectedChain] = useState<string>('');
+  const [jumpText, setJumpText] = useState<string>('');
   const trackRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset selectedChain whenever a new structure is opened!
+  useEffect(() => {
+    setSelectedChain('');
+  }, [state.inspect?.sha256]);
 
   const activeChain = useMemo(() => {
     if (!chains.length) return null;
@@ -31,10 +49,12 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
   const ifaceMap = useMemo(() => {
     const m = new Map<string, { sasa: number; coord: [number, number, number] }>();
     for (const r of state.interactions?.interface_receptor_residues ?? []) {
-      m.set(`${r.chain}:${r.auth_seq_id}`, { sasa: r.buried_sasa_a2 ?? 0, coord: r.coord });
+      const ic = (r as any).icode?.trim?.() ?? '';
+      m.set(`${r.chain}:${r.auth_seq_id}:${ic}`, { sasa: r.buried_sasa_a2 ?? 0, coord: r.coord });
     }
     for (const r of state.interactions?.interface_partner_residues ?? []) {
-      m.set(`${r.chain}:${r.auth_seq_id}`, { sasa: r.buried_sasa_a2 ?? 0, coord: r.coord });
+      const ic = (r as any).icode?.trim?.() ?? '';
+      m.set(`${r.chain}:${r.auth_seq_id}:${ic}`, { sasa: r.buried_sasa_a2 ?? 0, coord: r.coord });
     }
     return m;
   }, [state.interactions]);
@@ -47,23 +67,51 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
     return s;
   }, [state.interactions]);
 
+  /** Centre a residue tile using real DOM geometry (no brittle hardcoded 19 px tile math). */
+  const scrollToIndex = useCallback((idx: number, behavior: ScrollBehavior = 'smooth') => {
+    const track = trackRef.current;
+    if (!track) return;
+    const tile = track.querySelector<HTMLElement>(`[data-res-idx="${idx}"]`);
+    if (tile) {
+      tile.scrollIntoView({ inline: 'center', block: 'nearest', behavior });
+    }
+  }, []);
+
   // Auto-scroll smoothly toward the first interface hotspot on structure/chain change
   useEffect(() => {
     if (!activeChain || !trackRef.current) return;
     const list = activeChain.sequence_residues ?? [];
-    const firstHot = list.findIndex((r) => ifaceMap.has(`${activeChain.auth_asym_id}:${r.auth_seq_id}`));
+    const firstHot = list.findIndex((r) => ifaceMap.has(`${activeChain.auth_asym_id}:${r.auth_seq_id}:${r.icode ?? ''}`));
     if (firstHot > 8) {
-      trackRef.current.scrollLeft = Math.max(0, (firstHot - 6) * 19);
+      scrollToIndex(firstHot, 'smooth');
     } else {
       trackRef.current.scrollLeft = 0;
     }
-  }, [activeChain?.auth_asym_id, state.inspect?.sha256, ifaceMap]);
+  }, [activeChain?.auth_asym_id, state.inspect?.sha256, ifaceMap, scrollToIndex]);
 
   if (!activeChain) return null;
 
   const cdrs = activeChain.cdr_regions ?? [];
   const cdrAt = (seq: number) => cdrs.find((c) => seq >= c.start_auth_seq && seq <= c.end_auth_seq)?.name ?? null;
   const isPred = state.inspect?.source_kind === 'predicted';
+
+  const handleJump = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = jumpText.trim();
+    if (!raw || !activeChain) return;
+    const m = raw.match(/(-?\d+)([A-Za-z]?)/);
+    if (!m) return;
+    const seqNum = Number(m[1]);
+    const ic = (m[2] ?? '').toUpperCase();
+    const list = activeChain.sequence_residues ?? [];
+    const idx = list.findIndex((r) => r.auth_seq_id === seqNum && (!ic || (r.icode ?? '').toUpperCase() === ic));
+    if (idx >= 0) {
+      scrollToIndex(idx, 'smooth');
+      const r = list[idx];
+      const iface = ifaceMap.get(`${activeChain.auth_asym_id}:${r.auth_seq_id}:${r.icode ?? ''}`);
+      onFocusResidue(activeChain.auth_asym_id, r.auth_seq_id, iface?.coord, r.icode);
+    }
+  };
 
   return (
     <div className="shrink-0 bg-white border-t border-slate-200 px-3.5 py-2 select-none">
@@ -87,14 +135,37 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
               {(ch.cdr_regions?.length ?? 0) > 0 ? ' · CDR' : ''}
             </button>
           ))}
-          {cdrs.length > 0 && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 shrink-0">
-              {cdrs.map((c) => `${c.name} ${c.start_auth_seq}-${c.end_auth_seq}`).join(' · ')}
-            </span>
-          )}
+          {cdrs.map((c) => (
+            <button
+              key={`cdr-${c.name}-${c.start_auth_seq}`}
+              data-testid={`cdr-${c.name}`}
+              onClick={() => {
+                const list = activeChain.sequence_residues ?? [];
+                const idx = list.findIndex((r) => r.auth_seq_id >= c.start_auth_seq);
+                if (idx >= 0) scrollToIndex(idx, 'smooth');
+                onFocusRange?.(activeChain.auth_asym_id, c.start_auth_seq, c.end_auth_seq, c.name);
+              }}
+              title={
+                lang === 'zh'
+                  ? `在 3D 中聚焦 ${c.name} 环 (${c.start_auth_seq}–${c.end_auth_seq})：${c.sequence}`
+                  : `Focus ${c.name} loop (${c.start_auth_seq}–${c.end_auth_seq}) in 3D: ${c.sequence}`
+              }
+              className="text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100 hover:border-violet-400 shrink-0 font-semibold cursor-pointer transition"
+            >
+              {c.name} {c.start_auth_seq}-{c.end_auth_seq}
+            </button>
+          ))}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 text-[10px] text-slate-500">
+        <div className="flex items-center gap-2.5 shrink-0 text-[10px] text-slate-500">
+          <form onSubmit={handleJump} className="hidden lg:flex items-center">
+            <input
+              value={jumpText}
+              onChange={(e) => setJumpText(e.target.value)}
+              placeholder={lang === 'zh' ? '跳转残基…' : 'Jump #…'}
+              className="w-20 px-1.5 py-0.5 rounded border border-slate-200 text-[10px] text-slate-700 focus:outline-none focus:border-sky-400"
+            />
+          </form>
           <span className="hidden sm:inline-flex items-center gap-1">
             <span className="w-2 h-2 rounded-[2px] bg-sky-600 inline-block" />
             {lang === 'zh' ? '界面热点' : 'Interface'}
@@ -122,10 +193,16 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
 
       <div ref={trackRef} className="flex items-end gap-[2px] overflow-x-auto pb-1">
         {(activeChain.sequence_residues ?? []).map((r, i) => {
-          const k = `${activeChain.auth_asym_id}:${r.auth_seq_id}`;
+          const ic = (r.icode ?? '').trim();
+          const k = `${activeChain.auth_asym_id}:${r.auth_seq_id}:${ic}`;
           const iface = ifaceMap.get(k);
           const cdr = cdrAt(r.auth_seq_id);
-          const isExpNh = exposedNhSet.has(k);
+          const isExpNh = exposedNhSet.has(`${activeChain.auth_asym_id}:${r.auth_seq_id}`);
+          const isHov3d =
+            hoveredResidue &&
+            hoveredResidue.chain === activeChain.auth_asym_id &&
+            hoveredResidue.authSeq === r.auth_seq_id &&
+            (!hoveredResidue.icode || hoveredResidue.icode === ic);
           const sasaH = iface ? Math.min(12, Math.max(3, Math.round(iface.sasa / 8))) : 0;
           const bg = isPred
             ? r.bfactor >= 90
@@ -143,20 +220,25 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
 
           return (
             <button
-              key={`${r.auth_seq_id}${r.icode}-${i}`}
-              onClick={() => onFocusResidue(activeChain.auth_asym_id, r.auth_seq_id, iface?.coord)}
-              title={`${r.resname}${r.auth_seq_id}${r.icode}${iface ? ` · ΔSASA ${iface.sasa} Å²` : ''}${cdr ? ` · ${cdr}` : ''}${isExpNh ? ' · Exposed NH (N-Me candidate)' : ''}`}
-              className="flex flex-col items-center group shrink-0 cursor-pointer"
+              key={`${r.auth_seq_id}${ic}-${i}`}
+              data-res-idx={i}
+              onClick={() => onFocusResidue(activeChain.auth_asym_id, r.auth_seq_id, iface?.coord, ic)}
+              onMouseEnter={() => onHoverResidue?.({ chain: activeChain.auth_asym_id, authSeq: r.auth_seq_id, icode: ic })}
+              onMouseLeave={() => onHoverResidue?.(null)}
+              title={`${r.resname}${r.auth_seq_id}${ic}${iface ? ` · ΔSASA ${iface.sasa} Å²` : ''}${cdr ? ` · ${cdr}` : ''}${isExpNh ? ' · Exposed NH (N-Me candidate)' : ''}`}
+              className="flex flex-col items-center group shrink-0 w-[17px] cursor-pointer"
             >
               <div className="h-[12px] flex items-end justify-center w-[17px]">
                 {sasaH > 0 && <div className="w-[9px] rounded-t bg-amber-400" style={{ height: `${sasaH}px` }} />}
               </div>
               <span
-                className={`w-[17px] h-[18px] text-[10px] font-mono font-bold leading-[18px] text-center rounded-[3px] group-hover:ring-2 ring-slate-900 ${bg}`}
+                className={`w-[17px] h-[18px] text-[10px] font-mono font-bold leading-[18px] text-center rounded-[3px] group-hover:ring-2 ring-slate-900 ${
+                  isHov3d ? 'ring-2 ring-rose-500 scale-110' : ''
+                } ${bg}`}
               >
                 {r.aa1}
               </span>
-              <div className="h-[12px] flex items-center justify-center">
+              <div className="h-[12px] flex items-center justify-center overflow-visible">
                 {isExpNh ? (
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                 ) : cdr ? (
@@ -171,4 +253,4 @@ export function SequenceStrip({ state, lang, onFocusResidue, onClose }: Props) {
       </div>
     </div>
   );
-}
+});

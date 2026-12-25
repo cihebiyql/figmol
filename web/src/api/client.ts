@@ -116,11 +116,21 @@ export const studioApi = {
     if (!resp.ok) throw new Error(await resp.text());
     return await resp.text();
   },
-  updateCamera: (pose: Record<string, any>, is_overview = false) =>
-    apiJson<{ ok: boolean }>('/api/camera', {
+  // Live camera settles use record_history=false and return a tiny ack (no payload recompute).
+  updateCamera: (pose: Record<string, any>, is_overview = false, record_history = false) =>
+    apiJson<Record<string, any>>('/api/camera', {
       method: 'POST',
-      body: JSON.stringify({ pose, is_overview }),
+      body: JSON.stringify({ pose, is_overview, record_history }),
     }),
+  exportContactsTable: async (fmt: 'csv' | 'tsv' | 'markdown' = 'csv'): Promise<string> => {
+    const resp = await fetch('/api/interactions/table', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ fmt }),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.text();
+  },
   createWithinSelection: (body: {
     name: string;
     radius_angstrom: number;
@@ -141,4 +151,53 @@ export const studioApi = {
     if (!resp.ok) throw new Error(await resp.text());
     return (await resp.json()) as StudioStatePayload;
   },
+  exportEscapeHatch: async (fmt: 'pml' | 'cxc'): Promise<string> => {
+    const resp = await fetch(`/api/escape-hatch/${fmt}`, {
+      method: 'GET',
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.text();
+  },
+  updateTriageLedger: (body: {
+    folder: string;
+    candidate_key: string;
+    decision: 'accept' | 'hold' | 'veto' | 'unreviewed';
+    reasons?: string[];
+    note?: string;
+    starred?: boolean;
+  }) => apiJson<{ ok: boolean; entry: any }>('/api/triage/ledger', { method: 'POST', body: JSON.stringify(body) }),
+  exportShortlistFasta: async (body: { folder?: string | null; only_accepted_or_starred?: boolean; top_n?: number }): Promise<string> => {
+    const resp = await fetch('/api/batch/triage-fasta', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.text();
+  },
+  diffInteractions: (variant_path_or_id: string) =>
+    apiJson<any>('/api/interactions/diff', { method: 'POST', body: JSON.stringify({ variant_path_or_id }) }),
+  updateLayout2dOverride: (node_id: string, x: number, y: number) =>
+    apiJson<StudioStatePayload>('/api/layout2d-override', { method: 'POST', body: JSON.stringify({ node_id, x, y }) }),
+  importLayout2dOverrides: (overrides: Record<string, { x: number; y: number }>) =>
+    apiJson<StudioStatePayload>('/api/layout2d-import', { method: 'POST', body: JSON.stringify({ overrides }) }),
+  runStructLint: (clash_overlap = 0.4) => apiJson<any>(`/api/struct/lint?clash_overlap=${clash_overlap}`),
+  runStructFix: (body: { out_dir: string; stem?: string; strip_waters?: boolean; strip_buffers?: boolean; strip_altlocs?: boolean }) =>
+    apiJson<any>('/api/struct/fix', { method: 'POST', body: JSON.stringify(body) }),
+  runDevelopability: (target_chain?: string | null) =>
+    apiJson<any>('/api/developability', { method: 'POST', body: JSON.stringify({ target_chain: target_chain ?? null }) }),
+  listPeptideMonomers: (query = '', limit = 60) =>
+    apiJson<{ clean_edition: boolean; db_stats: any; monomers: any[] }>(
+      `/api/peptide/monomers?query=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
+  compilePeptideCofold: (spec: Record<string, any>) =>
+    apiJson<any>('/api/peptide/compile', { method: 'POST', body: JSON.stringify({ spec }) }),
+  auditPeptideStructure: (peptide_chain?: string | null, expected_spec?: Record<string, any> | null) =>
+    apiJson<any>('/api/peptide/audit', {
+      method: 'POST',
+      body: JSON.stringify({ peptide_chain: peptide_chain ?? null, expected_spec: expected_spec ?? null }),
+    }),
+  detectPockets: (receptor_chain?: string | null) =>
+    apiJson<any>(`/api/plugins/pockets${receptor_chain ? `?receptor_chain=${encodeURIComponent(receptor_chain)}` : ''}`),
 };

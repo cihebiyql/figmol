@@ -19,29 +19,32 @@ def parse_natural_language_command(text: str, current: FigureSpec) -> tuple[Spec
     notes: list[str] = []
     template_to_apply: str | None = None
 
-    # 1. Template switches
-    if any(k in low for k in ("t1", "双联", "放大框", "overview", "inset", "总览")):
+    # 1. Template switches (word-boundary anchored so "Met24"/"T123" NEVER trigger template switches!)
+    def _has_tpl(code: str) -> bool:
+        return bool(re.search(rf"(?<![a-z0-9]){code}(?![a-z0-9])", low))
+
+    if _has_tpl("t1") or any(k in low for k in ("双联", "放大框", "overview", "inset", "总览")):
         template_to_apply = "T1_overview_inset"
         notes.append("切换至 T1 总览+界面放大双联母版")
-    elif any(k in low for k in ("t2", "2d", "二维", "平面互作", "ligplot", "jmc")):
+    elif _has_tpl("t2") or any(k in low for k in ("2d", "二维", "平面互作", "ligplot", "jmc")):
         template_to_apply = "T2_pocket_2d_split"
         notes.append("切换至 T2 3D+2D 矢量互作双拼母版")
-    elif any(k in low for k in ("t3", "静电", "esp", "疏水", "表面性质", "hydrophob")):
+    elif _has_tpl("t3") or any(k in low for k in ("表面性质", "静电母版", "疏水母版")):
         template_to_apply = "T3_surface_physicochem"
         notes.append("切换至 T3 表面物化性质映射母版")
-    elif any(k in low for k in ("t4", "叠合", "阻断", "superpos", "表位对比")):
+    elif _has_tpl("t4") or any(k in low for k in ("叠合", "阻断", "superpos", "表位对比")):
         template_to_apply = "T4_epitope_superposition"
         notes.append("切换至 T4 表位叠合与空间阻断母版")
-    elif any(k in low for k in ("t5", "plddt", "pae", "置信度", "alphafold", "boltz")):
+    elif _has_tpl("t5") or any(k in low for k in ("plddt", "pae", "置信度", "alphafold", "boltz")):
         template_to_apply = "T5_ai_confidence_pae"
         notes.append("切换至 T5 AI 折叠置信度 (pLDDT + PAE) 母版")
-    elif any(k in low for k in ("t6", "环肽", "闭环", "imhb", "分子内氢键", "修饰特写")):
+    elif _has_tpl("t6") or any(k in low for k in ("环肽", "闭环", "imhb", "分子内氢键", "修饰特写")):
         template_to_apply = "T6_cyclic_modification"
         notes.append("切换至 T6 环肽闭环与化学修饰母版")
-    elif any(k in low for k in ("t7", "goodsell", "插画", "手绘", "封面", "illustrative")):
+    elif _has_tpl("t7") or any(k in low for k in ("goodsell", "插画", "手绘", "封面", "illustrative")):
         template_to_apply = "T7_goodsell_illustrative"
         notes.append("切换至 T7 Goodsell 期刊插画母版")
-    elif any(k in low for k in ("t8", "单栏", "single col", "极简口袋")):
+    elif _has_tpl("t8") or any(k in low for k in ("单栏", "single col", "极简口袋")):
         template_to_apply = "T8_pocket_single_col"
         notes.append("切换至 T8 85mm 单栏口袋特写母版")
 
@@ -64,7 +67,15 @@ def parse_natural_language_command(text: str, current: FigureSpec) -> tuple[Spec
     elif any(k in low for k in ("分子表面", "molecular surface")):
         layers["surface_type"] = "molecular"
         notes.append("表面模式切换为精细分子表面 (Molecular)")
-    if any(k in low for k in ("疏水", "hydrophob")):
+    if any(k in low for k in ("结合表位表面", "表位表面", "界面表面", "结合足迹", "footprint", "epitope surface")):
+        layers["receptor_repr"] = "surface_interface"
+        layers["receptor_surface_opacity"] = 0.95
+        notes.append("受体表面切换为结合表位足迹 (ΔSASA 埋藏热区) 着色")
+    elif any(k in low for k in ("b 因子", "b因子", "bfactor", "b-factor", "柔性表面", "置信度表面")):
+        layers["receptor_repr"] = "surface_bfactor"
+        layers["receptor_surface_opacity"] = 0.95
+        notes.append("受体表面按 B 因子 / pLDDT 柔性-置信度着色")
+    elif any(k in low for k in ("疏水", "hydrophob")):
         layers["receptor_repr"] = "surface_hydrophobicity"
         layers["receptor_surface_opacity"] = 0.90
         notes.append("受体表面按 Kyte-Doolittle 疏水性着色")
@@ -113,8 +124,8 @@ def parse_natural_language_command(text: str, current: FigureSpec) -> tuple[Spec
         layers["receptor_color"] = "#CBD5E1"
         notes.append("受体主色调整为淡灰 (#CBD5E1)")
 
-    # Residue highlight extraction e.g. "高亮 B:26" or "标出 Lys26" or "高亮 A链 198"
-    hl_matches = re.findall(r"\b([A-Za-z])\s*[:：]\s*(\d+)\b", raw)
+    # Residue highlight extraction e.g. "高亮 B:26", "高亮 H:100A", "高亮 A:10-20"
+    hl_matches = re.findall(r"\b([A-Za-z0-9]{1,3})\s*[:：]\s*(-?\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)\b", raw)
     if hl_matches:
         hl = [f"{ch.upper()}:{num}" for ch, num in hl_matches]
         layers["highlight_residues"] = hl
@@ -216,5 +227,9 @@ def parse_natural_language_command(text: str, current: FigureSpec) -> tuple[Spec
     if layout:
         updates["layout"] = layout
 
-    explanation = "；".join(notes) if notes else "已解析口语指令并保持当前论文级默认构图"
+    explanation = (
+        "；".join(notes)
+        if notes
+        else "未识别出具体操作关键词（可尝试：'切换为 T2' / '结合表位表面' / '疏水表面' / '暗色背景' / '隐藏水分子' / '高亮 A:769' / '600 DPI'）"
+    )
     return SpecPatch(reason=f"NL: {raw[:48]}", updates=updates), template_to_apply, explanation

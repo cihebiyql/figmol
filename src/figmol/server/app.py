@@ -52,6 +52,11 @@ class NLRequest(BaseModel):
 class CameraUpdateRequest(BaseModel):
     pose: CameraPose
     is_overview: bool = False
+    record_history: bool = True
+
+
+class ContactsTableRequest(BaseModel):
+    fmt: str = "csv"
 
 
 class LabelOverrideRequest(BaseModel):
@@ -88,7 +93,59 @@ class BatchTriageRequest(BaseModel):
     folder: str | None = None
     anchor_residues: list[str] = []
     max_files: int = 100
-    recursive: bool = False
+    recursive: bool = True
+    seq_cluster_identity: float = 0.70
+    epitope_jaccard_threshold: float = 0.45
+
+
+class TriageLedgerUpdateRequest(BaseModel):
+    folder: str
+    candidate_key: str
+    decision: str  # accept | hold | veto | unreviewed
+    reasons: list[str] = []
+    note: str = ""
+    starred: bool | None = None
+
+
+class TriageFastaRequest(BaseModel):
+    folder: str | None = None
+    only_accepted_or_starred: bool = False
+    top_n: int = 96
+
+
+class DiffInteractionsRequest(BaseModel):
+    variant_path_or_id: str
+
+
+class Layout2DOverrideRequest(BaseModel):
+    node_id: str
+    x: float
+    y: float
+
+
+class Layout2DImportRequest(BaseModel):
+    overrides: dict[str, dict[str, float]] = {}
+
+
+class StructFixRequest(BaseModel):
+    out_dir: str
+    stem: str = "fixed_structure"
+    strip_waters: bool = False
+    strip_buffers: bool = True
+    strip_altlocs: bool = True
+
+
+class DevelopabilityRequest(BaseModel):
+    target_chain: str | None = None
+
+
+class PeptideCompileRequest(BaseModel):
+    spec: dict[str, Any]
+
+
+class PeptideAuditRequest(BaseModel):
+    peptide_chain: str | None = None
+    expected_spec: dict[str, Any] | None = None
 
 
 class StandaloneHtmlRequest(BaseModel):
@@ -313,8 +370,31 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
     @app.post("/api/camera")
     async def update_camera(req: CameraUpdateRequest, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
         _verify_token(x_figmol_token)
-        eng.update_camera(req.pose, is_overview=req.is_overview)
-        return _view_payload()
+        return eng.update_camera(
+            req.pose,
+            is_overview=req.is_overview,
+            record_history=req.record_history,
+            # Live camera settles (record_history=False) must stay cheap: no interaction/MVS recompute.
+            return_payload=req.record_history,
+        )
+
+    @app.post("/api/interactions/table")
+    async def interactions_table(
+        req: ContactsTableRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> PlainTextResponse:
+        """Publication Supplementary Table S1 of every detected interface contact (CSV / TSV / Markdown)."""
+        _verify_token(x_figmol_token)
+        try:
+            text = eng.export_contacts_table(fmt=req.fmt)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        media = {
+            "csv": "text/csv",
+            "tsv": "text/tab-separated-values",
+            "markdown": "text/markdown",
+            "md": "text/markdown",
+        }.get(req.fmt.lower().strip(), "text/plain")
+        return PlainTextResponse(text, media_type=media)
 
     @app.post("/api/label-override")
     async def label_override(req: LabelOverrideRequest, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
@@ -397,7 +477,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
 
     @app.post("/api/batch/triage")
     async def batch_triage(req: BatchTriageRequest, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
-        """Scan a local directory of AF3/Boltz-2/PDB structures and return ranked ipSAE/ΔSASA/IFP triage + heatmap SVG."""
+        """Scan a local directory of heterogeneous AI/PDB structures and return clustered Lightroom triage + IFP heatmap."""
         _verify_token(x_figmol_token)
         from figmol.science.batch_triage import triage_folder
 
@@ -415,7 +495,178 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 anchor_residues=req.anchor_residues,
                 max_files=req.max_files,
                 recursive=req.recursive,
+                seq_cluster_identity=req.seq_cluster_identity,
+                epitope_jaccard_threshold=req.epitope_jaccard_threshold,
             )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/triage/ledger")
+    async def triage_ledger_update(
+        req: TriageLedgerUpdateRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Persist accept/hold/veto tags & reason notes to the folder's local Lightroom ledger."""
+        _verify_token(x_figmol_token)
+        from figmol.science.batch_triage import TriageLedger
+
+        try:
+            safe_folder = validate_safe_out_dir(req.folder)
+            ledger = TriageLedger(safe_folder / ".figmol_triage_ledger.json")
+            entry = ledger.update(
+                candidate_key=req.candidate_key,
+                decision=req.decision,
+                reasons=req.reasons,
+                note=req.note,
+                starred=req.starred,
+            )
+            return {"ok": True, "candidate_key": req.candidate_key, "entry": entry}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/batch/triage-fasta")
+    async def batch_triage_fasta(req: TriageFastaRequest, x_figmol_token: str | None = Header(default=None)) -> PlainTextResponse:
+        """Export shortlisted candidate sequences as FASTA ready for SeqClone 96/384 batch cloning."""
+        _verify_token(x_figmol_token)
+        from figmol.science.batch_triage import export_shortlist_fasta, triage_folder
+
+        target_dir = req.folder or str(Path(__file__).resolve().parents[3] / "benchmarks")
+        try:
+            safe_folder = validate_safe_out_dir(target_dir)
+            res = triage_folder(safe_folder, store=eng.store, interaction_engine=eng.interactions)
+            fasta = export_shortlist_fasta(
+                res, only_accepted_or_starred=req.only_accepted_or_starred, top_n=req.top_n
+            )
+            return PlainTextResponse(fasta, media_type="text/plain; charset=utf-8")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/interactions/diff")
+    async def diff_interactions(
+        req: DiffInteractionsRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Compute 3D/2D Δ-Difference Interaction Diagram between active reference complex and variant."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.compare_with_variant(req.variant_path_or_id)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/layout2d-override")
+    async def layout2d_override(
+        req: Layout2DOverrideRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Write back dragged 2D residue pill coordinates into FigureSpec JSON."""
+        _verify_token(x_figmol_token)
+        eng.update_layout2d_override(req.node_id, req.x, req.y)
+        payload = _view_payload()
+        await _broadcast_state(payload)
+        return payload
+
+    @app.post("/api/layout2d-import")
+    async def layout2d_import(
+        req: Layout2DImportRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Import or reset 2D layout override coordinates."""
+        _verify_token(x_figmol_token)
+        eng.import_layout2d_overrides(req.overrides)
+        payload = _view_payload()
+        await _broadcast_state(payload)
+        return payload
+
+    @app.get("/api/struct/lint")
+    async def struct_lint(
+        clash_overlap: float = 0.40, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Run zero-GPL StructLint checkup (SARIF v2.1.0 + JSON) on active structure."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.lint_active_structure(clash_overlap_threshold=clash_overlap)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/struct/fix")
+    async def struct_fix(req: StructFixRequest, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Run deterministic StructFixer on active structure and emit cleaned mmCIF + diff."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.fix_active_structure(
+                out_dir=req.out_dir,
+                stem=req.stem,
+                strip_waters=req.strip_waters,
+                strip_buffers=req.strip_buffers,
+                strip_altlocs=req.strip_altlocs,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/developability")
+    async def developability(
+        req: DevelopabilityRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Run green-light developability drawer assessment (SAP patent US9922164B2 avoided)."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.assess_developability(target_chain=req.target_chain)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/peptide/monomers")
+    async def peptide_monomers(
+        query: str = "", limit: int = 60, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Query commercial-clean RCSB CCD (CC0-1.0) & PubChem (Public Domain) peptide monomers."""
+        _verify_token(x_figmol_token)
+        return {
+            "clean_edition": eng.mod_catalog.is_clean_edition,
+            "db_stats": eng.mod_catalog.stats(),
+            "monomers": eng.mod_catalog.list_monomers(query=query, limit=limit),
+        }
+
+    @app.post("/api/peptide/compile")
+    async def peptide_compile(
+        req: PeptideCompileRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Compile PeptideDesignSpec into Boltz-2 YAML, Protenix-v1 JSON, AF3 JSON, HELM, BILN & CRO CSV."""
+        _verify_token(x_figmol_token)
+        from figmol.science.peptide_cofold import PeptideDesignSpec, compile_peptide_cofold
+
+        try:
+            parsed = PeptideDesignSpec.model_validate(req.spec)
+            return compile_peptide_cofold(parsed)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/peptide/audit")
+    async def peptide_audit(
+        req: PeptideAuditRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Audit active 3D folded peptide structure for chirality flips and ring-closure bond strain."""
+        _verify_token(x_figmol_token)
+        from figmol.science.peptide_cofold import PeptideDesignSpec
+
+        try:
+            exp = PeptideDesignSpec.model_validate(req.expected_spec) if req.expected_spec else None
+            return eng.audit_active_peptide(peptide_chain=req.peptide_chain, expected_spec=exp)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/plugins/pockets")
+    async def plugins_pockets(
+        receptor_chain: str | None = None, max_pockets: int = 5, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Detect candidate binding pockets and docking boxes (fpocket/P2Rank optional + built-in fallback)."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.detect_pockets(receptor_chain=receptor_chain, max_pockets=max_pockets)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/plugins/ddg")
+    async def plugins_ddg(max_positions: int = 12, x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Interface ΔΔG mutational sensitivity proxy (ThermoMPNN/Pythia plugin surface)."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.scan_ddg_proxy(max_positions=max_positions)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -473,10 +724,10 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
     async def superpose_upload(file: UploadFile = File(...), x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
         """Upload a second .cif/.pdb file and align it onto the active complex."""
         _verify_token(x_figmol_token)
-        raw = await file.read()
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(raw) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="Uploaded structure exceeds 50 MB limit.")
-        safe_name = Path(file.filename or "mobile.cif").name
+        safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in (file.filename or "mobile.cif"))
         dest = eng.store.cache_dir / f"mob_{safe_name}"
         dest.write_bytes(raw)
         try:
@@ -486,6 +737,28 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             return payload
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/escape-hatch/{fmt}")
+    async def escape_hatch_script(
+        fmt: str,
+        x_figmol_token: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> PlainTextResponse:
+        """Download reproducible PyMOL (.pml) or UCSF ChimeraX (.cxc) escape-hatch script for the current scene."""
+        _verify_token(x_figmol_token, token)
+        if eng.active_complex is None:
+            raise HTTPException(status_code=400, detail="No structure loaded yet.")
+        from figmol.compiler.mvs_compiler import compile_chimerax_escape_hatch, compile_pymol_escape_hatch
+
+        report = eng._compute_interactions(eng.spec, eng.active_complex)
+        fmt_l = fmt.lower().strip()
+        if fmt_l == "pml":
+            text = compile_pymol_escape_hatch(eng.spec, eng.active_complex, report)
+            return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
+        if fmt_l == "cxc":
+            text = compile_chimerax_escape_hatch(eng.spec, eng.active_complex, report)
+            return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
+        raise HTTPException(status_code=400, detail="Unsupported escape-hatch format. Use 'pml' or 'cxc'.")
 
     @app.post("/api/export-html")
     async def export_html(req: StandaloneHtmlRequest, x_figmol_token: str | None = Header(default=None)) -> HTMLResponse:

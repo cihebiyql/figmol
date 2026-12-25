@@ -2,6 +2,7 @@ id: T1_overview_inset
 name: "Overview + Interface Inset"
 name_zh: "T1 · 总览 + 界面放大双联图"
 description: "Nature/Cell Fig 2 标配：左屏展示淡灰白整体结构与虚线放大框，右屏特写结合口袋、关键侧链、分级彩色互作虚线与防重叠矢量标注。"
+description_en: "The Nature/Cell Fig. 2 standard: a pale whole-complex overview with a dashed zoom box on the left, and a close-up of the binding pocket with key side chains, colour-coded contact dashes and collision-free vector labels on the right."
 journal_ref: "Nature / Cell / Science Fig 2a–b"
 category: interaction
 palette: nature_clean

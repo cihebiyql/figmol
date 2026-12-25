@@ -775,3 +775,157 @@ def test_gate6_surface_controls_selections_measurements_and_web_align(tmp_path: 
     assert sup_r.status_code == 200
     assert sup_r.json()["superposition"]["ca_rmsd"] < 1.5
     assert sup_r.json()["spec"]["template_id"] == "T4_epitope_superposition"
+
+
+def test_gate7_camera_preservation_scenes_contacts_table_and_footprint_surface(tmp_path: Path):
+    """v0.3 ergonomics & science: manual camera preservation, scene bookmarks, Supplementary Table S1, footprint surface."""
+    from figmol.spec.models import CameraPose, SpecPatch
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache")
+    eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
+    auto_cam = eng.spec.camera
+    assert auto_cam is not None and auto_cam.auto_framed
+
+    # 1. A manually orbited camera survives later style edits WITHOUT flooding Undo
+    manual = CameraPose(position=[11.0, 22.0, 33.0], target=[1.0, 2.0, 3.0], up=[0.0, 1.0, 0.0], auto_framed=False)
+    depth_before = eng.history.depth
+    eng.update_camera(manual, record_history=False, return_payload=False)
+    assert eng.history.depth == depth_before, "live camera sync must not grow the undo stack"
+    assert eng.spec.camera is not None and eng.spec.camera.position == [11.0, 22.0, 33.0]
+
+    payload = eng.apply_patch(SpecPatch(reason="opacity", updates={"layers": {"receptor_surface_opacity": 0.5}}))
+    assert payload["spec"]["camera"]["position"] == [11.0, 22.0, 33.0], "style edits must not snap back to auto-frame"
+    cam_node = [c for c in payload["mvs_primary"]["root"]["children"] if c["kind"] == "camera"][0]
+    assert cam_node["params"]["position"] == [11.0, 22.0, 33.0]
+
+    # Re-opening a structure (and only that) is allowed to auto-frame again
+    eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
+    assert eng.spec.camera is not None and eng.spec.camera.auto_framed
+    eng.update_camera(manual, record_history=False, return_payload=False)
+
+    # 2. Scene bookmarks live in the FigureSpec, survive template switches, and persist into YAML
+    scene = {"id": "sc_1", "name": "Hinge pocket", "camera": manual.model_dump(mode="json")}
+    eng.apply_patch(SpecPatch(reason="save scene", updates={"saved_scenes": [scene]}))
+    assert [s.name for s in eng.spec.saved_scenes] == ["Hinge pocket"]
+    eng.apply_template("T6_cyclic_modification")
+    assert [s.name for s in eng.spec.saved_scenes] == ["Hinge pocket"], "scenes must survive template switches"
+
+    res = eng.write_template(recipe_id="scene_tpl", name="Scene template")
+    recipe = TemplateRecipe.from_yaml(res["yaml"])
+    assert [s.name for s in recipe.saved_scenes] == ["Hinge pocket"]
+    assert recipe.saved_scenes[0].camera.position == [11.0, 22.0, 33.0]
+
+    # 3. Supplementary Table S1 export (CSV / TSV / Markdown) matches the displayed contacts exactly
+    eng.apply_template("T2_pocket_2d_split")
+    report = eng._compute_interactions(eng.spec, eng.active_complex)
+    csv_text = eng.export_contacts_table("csv")
+    csv_rows = [r for r in csv_text.strip().splitlines() if r]
+    assert len(csv_rows) == len(report.contacts) + 1
+    assert csv_rows[0].startswith("#,Type,Partner chain")
+    assert "Distance (A)" in csv_rows[0] and "Buried dSASA (A^2)" in csv_rows[0]
+    assert "\t" in eng.export_contacts_table("tsv").splitlines()[0]
+    md = eng.export_contacts_table("markdown")
+    assert md.startswith("**Table S1.**") and md.count("\n|") >= len(report.contacts)
+    assert "Met769" in md
+    with pytest.raises(ValueError):
+        eng.export_contacts_table("xlsx")
+
+    # 4. Interface footprint & B-factor surfaces compile real graded color selectors + honest Methods
+    fp = eng.apply_patch(
+        SpecPatch(reason="footprint", updates={"layers": {"receptor_repr": "surface_interface", "receptor_surface_opacity": 0.95}})
+    )
+    mvs_txt = json.dumps(fp["mvs_primary"])
+    assert '"type": "surface"' in mvs_txt
+    assert "#B91C1C" in mvs_txt or "#EF4444" in mvs_txt, "footprint hot-patch colors must be compiled"
+    assert "buried surface area" in fp["methods_snippet"]
+    assert "#0F766E" in mvs_txt, "partner must stay contrast-safe against the crimson footprint"
+
+    bf = eng.apply_patch(SpecPatch(reason="bfactor", updates={"layers": {"receptor_repr": "surface_bfactor"}}))
+    bf_txt = json.dumps(bf["mvs_primary"])
+    assert any(c in bf_txt for c in ("#1D4ED8", "#60A5FA", "#FB923C", "#DC2626"))
+    assert "B-factor" in bf["methods_snippet"] or "pLDDT" in bf["methods_snippet"]
+
+    # NL control of the new surfaces stays deterministic and offline
+    eng.apply_nl_command("结合表位表面")
+    assert eng.spec.layers.receptor_repr == "surface_interface"
+
+    # 5. HTTP surface: cheap live camera sync + contacts table endpoint, both token-protected
+    app = create_app(engine=eng, session_token="v4-tok")
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": "v4-tok"}
+    assert client.post("/api/interactions/table", json={"fmt": "csv"}).status_code == 403
+    tbl = client.post("/api/interactions/table", json={"fmt": "markdown"}, headers=hdr)
+    assert tbl.status_code == 200 and tbl.text.startswith("**Table S1.**")
+    assert client.post("/api/interactions/table", json={"fmt": "xlsx"}, headers=hdr).status_code == 400
+
+    depth_before = eng.history.depth
+    cam_resp = client.post(
+        "/api/camera",
+        json={"pose": manual.model_dump(mode="json"), "record_history": False},
+        headers=hdr,
+    )
+    assert cam_resp.status_code == 200 and cam_resp.json() == {"ok": True, "recorded_in_history": False}
+    assert eng.history.depth == depth_before
+    assert eng.spec.camera is not None and eng.spec.camera.position == [11.0, 22.0, 33.0]
+
+
+def test_gate8_duplicate_ligand_selection_cache_eviction_and_safe_html_table(tmp_path: Path):
+    """v0.4 hardening: duplicate-ligand disambiguation, empty-report LRU eviction, XSS-safe HTML table, MCP path guards."""
+    from figmol.compiler.html_exporter import export_standalone_interactive_html
+    from figmol.spec.models import SpecPatch
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache")
+    eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
+    cpx = eng.active_complex
+    assert cpx is not None
+
+    # 1. A ligand copy is addressable by (resname, auth_seq, icode) so duplicates on one chain stay distinguishable
+    lig = next(lg for ch in cpx.chains for lg in ch.ligands if lg["heavy_atoms"] >= 6)
+    lig_chain = next(ch.auth_asym_id for ch in cpx.chains if lig in ch.ligands)
+    eng.apply_patch(
+        SpecPatch(
+            reason="pick ligand copy",
+            updates={
+                "partner_chain": lig_chain,
+                "partner_resname": lig["resname"],
+                "partner_auth_seq": lig["auth_seq_id"],
+                "partner_icode": lig.get("icode", ""),
+            },
+        )
+    )
+    assert eng.spec.partner_auth_seq == lig["auth_seq_id"], "explicit ligand copy must survive the patch"
+    report = eng._compute_interactions(eng.spec, cpx)
+    assert report.contacts, "the explicitly selected ligand copy must still produce contacts"
+    assert {c.partner_auth_seq for c in report.contacts} == {lig["auth_seq_id"]}
+
+    # Patching only the resname still resets the copy pointer (auto-pick the default copy)
+    eng.apply_patch(SpecPatch(reason="reset copy", updates={"partner_resname": lig["resname"]}))
+    assert eng.spec.partner_auth_seq is None and eng.spec.partner_icode == ""
+
+    # 2. Empty reports (missing chain pair) must honour LRU eviction instead of growing the cache forever
+    rules = eng.spec.interactions.model_copy(deep=True)
+    for i in range(80):
+        rules.hbond_cutoff = 2.5 + i * 0.01
+        eng.interactions.analyze(cpx, rules, receptor_chain="A", partner_chain="ZZ-missing")
+    assert len(eng.interactions._cache) <= eng.interactions._max_cache
+
+    # 3. The standalone HTML builds its CONTACTS table with DOM helpers, never raw innerHTML interpolation
+    html_txt = export_standalone_interactive_html(eng, tmp_path / "share_safe.html").read_text(encoding="utf-8")
+    assert "tbl.innerHTML" not in html_txt
+    assert "tbl.replaceChildren(" in html_txt and "textContent" in html_txt
+
+    # 4. Every built-in T1-T8 recipe ships an English description so EN mode leaves zero Chinese behind
+    builtin = [r for r in eng.templates.list_recipes() if r.id.startswith("T")]
+    assert len(builtin) >= 8
+    for r in builtin:
+        assert r.description_en, f"{r.id} is missing description_en"
+        assert not any("\u4e00" <= c <= "\u9fff" for c in r.description_en), f"{r.id} description_en must be pure English"
+    tpl_payload = {t["id"]: t for t in eng.build_view_payload()["templates"]}
+    assert tpl_payload["T2_pocket_2d_split"]["description_en"].startswith("The J. Med. Chem.")
+
+    # 5. MCP export_contacts_table keeps every write inside the validated directory
+    import figmol.mcp_server.server as mcp_mod
+
+    assert "safe_child_path" in Path(mcp_mod.__file__).read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        validate_safe_stem("../escape")

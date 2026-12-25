@@ -2,18 +2,45 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from figmol._version import MOLSTAR_VERSION, __version__
 from figmol.science.interactions import InteractionReport
 from figmol.science.structure import (
+    GLYCANS,
     HYDROPHOBICITY_KD,
     METALS,
     RESIDUE_CHARGE,
     CanonicalComplex,
 )
 from figmol.spec.models import PLDDT_BANDS, CameraPose, FigureSpec
+
+_RES_TOKEN_RE = re.compile(r"^([A-Za-z0-9]+):(-?\d+)([A-Za-z]?)(?:-(-?\d+)([A-Za-z]?))?$")
+
+
+def _res_sel(chain: str, auth_seq: int, icode: str = "") -> dict[str, Any]:
+    d: dict[str, Any] = {"auth_asym_id": chain, "auth_seq_id": int(auth_seq)}
+    ic = icode.strip()
+    if ic:
+        d["pdbx_PDB_ins_code"] = ic
+    return d
+
+
+def _parse_residue_tokens(tokens: list[str]) -> list[dict[str, Any]]:
+    sels: list[dict[str, Any]] = []
+    for tok in tokens:
+        m = _RES_TOKEN_RE.match(tok.strip())
+        if not m:
+            continue
+        ch, s1, ic1, s2, _ = m.groups()
+        if s2 is not None:
+            lo, hi = sorted((int(s1), int(s2)))
+            sels.append({"auth_asym_id": ch, "beg_auth_seq_id": lo, "end_auth_seq_id": hi})
+        else:
+            sels.append(_res_sel(ch, int(s1), ic1 or ""))
+    return sels
 
 CPK_HETEROATOMS: list[tuple[str, str]] = [
     ("N", "#2563EB"),
@@ -46,7 +73,7 @@ def _plddt_color_nodes(cpx: CanonicalComplex, chains: list[str] | None = None) -
         val = r.b_factor_mean * scale
         for lo, hi, color, _ in PLDDT_BANDS:
             if lo <= val < hi:
-                buckets[color].append({"auth_asym_id": r.chain_auth, "auth_seq_id": r.auth_seq_id})
+                buckets[color].append(_res_sel(r.chain_auth, r.auth_seq_id, r.icode))
                 break
     nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#CBD5E1"}}]
     for _, _, color, _ in PLDDT_BANDS:
@@ -56,11 +83,12 @@ def _plddt_color_nodes(cpx: CanonicalComplex, chains: list[str] | None = None) -
     return nodes
 
 
-def _physicochem_color_nodes(cpx: CanonicalComplex, chain: str, mode: str) -> list[dict[str, Any]]:
+def _physicochem_color_nodes(cpx: CanonicalComplex, chains: list[str], mode: str) -> list[dict[str, Any]]:
     """Color receptor surface by electrostatic formal charge (ESP proxy) or Kyte-Doolittle hydrophobicity."""
+    ch_set = set(chains)
     buckets: dict[str, list[dict[str, Any]]] = {}
     for r in cpx.residues:
-        if not r.is_polymer or r.chain_auth != chain:
+        if not r.is_polymer or r.chain_auth not in ch_set:
             continue
         if mode == "surface_esp":
             q = RESIDUE_CHARGE.get(r.resname, 0.0)
@@ -69,7 +97,7 @@ def _physicochem_color_nodes(cpx: CanonicalComplex, chain: str, mode: str) -> li
             elif q > 0.1:
                 col = "#93C5FD"  # weak positive (His) -> soft blue
             elif q <= -0.9:
-                col = "#DC2626"  # acidic negative -> crimson red
+                col = "#DC2626"  # acidic negative -> crimson red (also DNA/RNA phosphate!)
             elif r.resname in {"ASN", "GLN", "SER", "THR", "TYR"}:
                 col = "#F1F5F9"  # polar neutral -> clean porcelain
             else:
@@ -86,13 +114,106 @@ def _physicochem_color_nodes(cpx: CanonicalComplex, chain: str, mode: str) -> li
                 col = "#BAE6FD"  # mildly polar -> pale cyan
             else:
                 col = "#F8FAFC"
-        buckets.setdefault(col, []).append({"auth_asym_id": r.chain_auth, "auth_seq_id": r.auth_seq_id})
+        buckets.setdefault(col, []).append(_res_sel(r.chain_auth, r.auth_seq_id, r.icode))
 
     nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#F8FAFC"}}]
     for col, sels in buckets.items():
         if sels:
             nodes.append({"kind": "color", "params": {"color": col, "selector": sels}})
     return nodes
+
+
+INTERFACE_FOOTPRINT_BANDS: list[tuple[float, str, str]] = [
+    (45.0, "#B91C1C", "Core hot-spot (ΔSASA ≥ 45 Å²)"),
+    (20.0, "#EF4444", "Strong footprint (20–45 Å²)"),
+    (5.0, "#FCA5A5", "Peripheral (5–20 Å²)"),
+    (0.0, "#FED7D7", "Rim contact (< 5 Å²)"),
+]
+
+BFACTOR_BANDS: list[str] = ["#1D4ED8", "#60A5FA", "#E2E8F0", "#FB923C", "#DC2626"]
+
+
+def _interface_footprint_color_nodes(
+    cpx: CanonicalComplex,
+    report: InteractionReport,
+    chains: list[str],
+) -> list[dict[str, Any]]:
+    """Paint the receptor binding footprint (buried ΔSASA hot-patch) onto a porcelain surface."""
+    ch_set = set(chains)
+    graded: dict[str, list[dict[str, Any]]] = {color: [] for _, color, _ in INTERFACE_FOOTPRINT_BANDS}
+    seen: set[tuple[str, int, str]] = set()
+
+    for r in report.interface_receptor_residues:
+        if r.get("chain") not in ch_set:
+            continue
+        key = (str(r["chain"]), int(r["auth_seq_id"]), str(r.get("icode", "")).strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        burial = float(r.get("buried_sasa_a2") or 0.0)
+        for lo, color, _ in INTERFACE_FOOTPRINT_BANDS:
+            if burial >= lo:
+                graded[color].append(_res_sel(key[0], key[1], key[2]))
+                break
+
+    rim_color = INTERFACE_FOOTPRINT_BANDS[-1][1]
+    for c in report.contacts:
+        if c.receptor_chain not in ch_set:
+            continue
+        key = (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        graded[rim_color].append(_res_sel(key[0], key[1], key[2]))
+
+    nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#F1F5F9"}}]
+    for _, color, _ in INTERFACE_FOOTPRINT_BANDS:
+        if graded[color]:
+            nodes.append({"kind": "color", "params": {"color": color, "selector": graded[color]}})
+    return nodes
+
+
+def _bfactor_color_nodes(cpx: CanonicalComplex, chains: list[str]) -> list[dict[str, Any]]:
+    """Map crystallographic B-factor (or AI pLDDT) onto the surface as a flexibility/confidence view."""
+    if cpx.plddt_detected:
+        return _plddt_color_nodes(cpx, chains)
+
+    ch_set = set(chains)
+    values = [r.b_factor_mean for r in cpx.residues if r.is_polymer and r.chain_auth in ch_set]
+    if not values:
+        return [{"kind": "color", "params": {"color": "#E2E8F0"}}]
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    buckets: dict[str, list[dict[str, Any]]] = {c: [] for c in BFACTOR_BANDS}
+    n = len(BFACTOR_BANDS)
+    for r in cpx.residues:
+        if not r.is_polymer or r.chain_auth not in ch_set:
+            continue
+        frac = 0.5 if span <= 1e-6 else (r.b_factor_mean - lo) / span
+        idx = min(n - 1, max(0, int(frac * n)))
+        buckets[BFACTOR_BANDS[idx]].append(_res_sel(r.chain_auth, r.auth_seq_id, r.icode))
+
+    nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#E2E8F0"}}]
+    for color in BFACTOR_BANDS:
+        if buckets[color]:
+            nodes.append({"kind": "color", "params": {"color": color, "selector": buckets[color]}})
+    return nodes
+
+
+def _polymer_chain_selector(cpx: CanonicalComplex, chain: str, split_from_ligand: bool = False) -> Any:
+    """Compact MolViewSpec selector for a polymer chain (uses label_asym_id when clean, avoiding 3000-node bloat!)."""
+    ch_sum = next((c for c in cpx.chains if c.auth_asym_id == chain), None)
+    if ch_sum is not None and ch_sum.polymer_length > 0:
+        # In mmCIF, polymer residues share one distinct label_asym_id separate from non-polymer ligands/waters!
+        poly_labels = sorted({r.chain_label for r in cpx.residues if r.chain_auth == chain and r.is_polymer and r.chain_label})
+        if len(poly_labels) == 1:
+            return {"label_asym_id": poly_labels[0]}
+        if len(poly_labels) > 1:
+            return [{"label_asym_id": lid} for lid in poly_labels]
+    if split_from_ligand:
+        poly_sels = [_res_sel(r.chain_auth, r.auth_seq_id, r.icode) for r in cpx.residues if r.chain_auth == chain and r.is_polymer]
+        return poly_sels if poly_sels else "protein"
+    return {"auth_asym_id": chain}
 
 
 def compile_mvs(
@@ -107,9 +228,27 @@ def compile_mvs(
 ) -> dict[str, Any]:
     """Compile FigureSpec + CanonicalComplex + InteractionReport into a valid MolViewSpec v1.8 JSON."""
     pal = spec.resolved_palette()
-    rec_ch = spec.receptor_chain or cpx.default_receptor_chain
-    par_ch = spec.partner_chain or cpx.default_partner_chain
+    rec_chs = list(spec.receptor_chains) if spec.receptor_chains else (
+        list(cpx.default_receptor_chains)
+        if (not spec.receptor_chain or spec.receptor_chain == cpx.default_receptor_chain) and cpx.default_receptor_chains
+        else ([spec.receptor_chain] if spec.receptor_chain else ([cpx.default_receptor_chain] if cpx.default_receptor_chain else []))
+    )
+    par_chs = list(spec.partner_chains) if spec.partner_chains else (
+        list(cpx.default_partner_chains)
+        if (not spec.partner_chain or spec.partner_chain == cpx.default_partner_chain)
+        and (spec.partner_resname == cpx.default_partner_resname)
+        and cpx.default_partner_chains
+        else ([spec.partner_chain] if spec.partner_chain else ([cpx.default_partner_chain] if cpx.default_partner_chain else []))
+    )
+    rec_ch = rec_chs[0] if rec_chs else None
+    par_ch = par_chs[0] if par_chs else None
     par_res = spec.partner_resname if spec.partner_resname is not None else cpx.default_partner_resname
+    par_seq = spec.partner_auth_seq if spec.partner_auth_seq is not None else (
+        cpx.default_partner_auth_seq if par_res == cpx.default_partner_resname and par_ch == cpx.default_partner_chain else None
+    )
+    par_ic = spec.partner_icode or (
+        cpx.default_partner_icode if par_res == cpx.default_partner_resname and par_ch == cpx.default_partner_chain else ""
+    )
     is_ligand_mode = par_res is not None
 
     is_superpose_mode = superposition_info is not None and aligned_mobile_url is not None
@@ -129,56 +268,52 @@ def compile_mvs(
     )
     if cpx.partner_kind == "protein" and not spec.layers.partner_color and not chain_cols.get(par_ch or ""):
         par_col = pal["peptide_carbon"]
-    # CRITICAL P1-2: Never draw a red partner on a red-acidic/blue-basic formal-charge surface!
-    if spec.layers.receptor_repr == "surface_esp" and not spec.layers.partner_color and not chain_cols.get(par_ch or ""):
-        par_col = "#0F766E"  # High-contrast deep teal cleanly distinct from red(-)/blue(+) charge patches!
+    if spec.layers.receptor_repr in ("surface_esp", "surface_interface", "surface_bfactor") and not spec.layers.partner_color and not chain_cols.get(par_ch or ""):
+        par_col = "#0F766E"
 
     structure_children: list[dict[str, Any]] = []
+    rec_secondary_palette = ["#94A3B8", "#64748B", "#7C93B2"]
+    par_secondary_palette = ["#0284C7", "#6366F1", "#14B8A6"]
+    context_palette = ["#CBD5E1", "#CBD5E1", "#D6D3D1", "#BFDBFE", "#DDD6FE"]
 
-    # 1. Receptor representation
-    if rec_ch and rec_ch not in hidden_set:
-        rec_selector: dict[str, Any] = {"auth_asym_id": rec_ch}
-        # If ligand sits on same chain as receptor, keep receptor polymer separate
-        if is_ligand_mode and par_ch == rec_ch:
-            poly_sels = [
-                {"auth_asym_id": r.chain_auth, "auth_seq_id": r.auth_seq_id}
-                for r in cpx.residues
-                if r.chain_auth == rec_ch and r.is_polymer
-            ]
-            rec_comp_selector: Any = poly_sels if poly_sels else "protein"
-        else:
-            rec_comp_selector = rec_selector
-
-        rec_repr = spec.layers.receptor_repr
-        if overview_mode and rec_repr == "surface_esp":
-            rec_repr = "surface_esp"
+    # 1. Receptor representation (supports multi-chain receptors like PROTAC E3+Target or homodimers!)
+    active_rec_chs = [c for c in rec_chs if c not in hidden_set]
+    rec_repr = spec.layers.receptor_repr
+    for r_idx, rch in enumerate(active_rec_chs):
+        r_comp_sel = _polymer_chain_selector(cpx, rch, split_from_ligand=(is_ligand_mode and rch == par_ch))
+        r_col_i = chain_cols.get(rch) or (rec_cartoon_col if r_idx == 0 else rec_secondary_palette[r_idx % len(rec_secondary_palette)])
+        r_surf_i = chain_cols.get(rch) or (rec_surface_col if r_idx == 0 else "#E2E8F0")
 
         if rec_repr == "spacefill":
-            color_children = _plddt_color_nodes(cpx, [rec_ch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": rec_cartoon_col}}]
+            color_children = _plddt_color_nodes(cpx, [rch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": r_col_i}}]
             structure_children.append(
                 {
                     "kind": "component",
-                    "params": {"selector": rec_comp_selector},
+                    "params": {"selector": r_comp_sel},
                     "children": [{"kind": "representation", "params": {"type": "spacefill"}, "children": color_children}],
                 }
             )
-        elif rec_repr in ("surface_esp", "surface_hydrophobicity", "surface"):
+        elif rec_repr in ("surface_esp", "surface_hydrophobicity", "surface_interface", "surface_bfactor", "surface"):
             if spec.layers.color_by_plddt:
-                surf_colors = _plddt_color_nodes(cpx, [rec_ch])
+                surf_colors = _plddt_color_nodes(cpx, [rch])
             elif rec_repr in ("surface_esp", "surface_hydrophobicity"):
-                surf_colors = _physicochem_color_nodes(cpx, rec_ch, rec_repr)
+                surf_colors = _physicochem_color_nodes(cpx, [rch], rec_repr)
+            elif rec_repr == "surface_interface":
+                surf_colors = _interface_footprint_color_nodes(cpx, report, [rch])
+            elif rec_repr == "surface_bfactor":
+                surf_colors = _bfactor_color_nodes(cpx, [rch])
             else:
-                surf_colors = [{"kind": "color", "params": {"color": rec_surface_col}}]
+                surf_colors = [{"kind": "color", "params": {"color": r_surf_i}}]
             surf_children = surf_colors + [{"kind": "opacity", "params": {"opacity": max(0.08, spec.layers.receptor_surface_opacity)}}]
             structure_children.append(
                 {
                     "kind": "component",
-                    "params": {"selector": rec_comp_selector},
+                    "params": {"selector": r_comp_sel},
                     "children": [{"kind": "representation", "params": {"type": "surface", "surface_type": surf_type}, "children": surf_children}],
                 }
             )
         elif rec_repr in ("cartoon", "cartoon_surface"):
-            c_colors = _plddt_color_nodes(cpx, [rec_ch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": rec_cartoon_col}}]
+            c_colors = _plddt_color_nodes(cpx, [rch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": r_col_i}}]
             repr_nodes: list[dict[str, Any]] = [
                 {"kind": "representation", "params": {"type": "cartoon", "size_factor": 0.92}, "children": c_colors}
             ]
@@ -189,136 +324,138 @@ def compile_mvs(
                         "kind": "representation",
                         "params": {"type": "surface", "surface_type": surf_type},
                         "children": [
-                            {"kind": "color", "params": {"color": rec_surface_col}},
+                            {"kind": "color", "params": {"color": r_surf_i}},
                             {"kind": "opacity", "params": {"opacity": surf_opacity}},
                         ],
                     }
                 )
-            structure_children.append({"kind": "component", "params": {"selector": rec_comp_selector}, "children": repr_nodes})
+            structure_children.append({"kind": "component", "params": {"selector": r_comp_sel}, "children": repr_nodes})
 
-    # 2. Partner / Ligand / Cyclic Peptide representation
-    if par_ch and (par_ch not in hidden_set or is_ligand_mode):
-        if is_ligand_mode:
-            par_selector: Any = {"auth_asym_id": par_ch, "label_comp_id": par_res}
+    # 2. Partner / Ligand / Cyclic Peptide / Fab H+L / dsDNA representation
+    if is_ligand_mode and par_ch:
+        lig_sel: dict[str, Any] = {"auth_asym_id": par_ch, "label_comp_id": par_res}
+        if par_seq is not None:
+            lig_sel["auth_seq_id"] = int(par_seq)
+            if par_ic.strip():
+                lig_sel["pdbx_PDB_ins_code"] = par_ic.strip()
+        par_repr = spec.layers.partner_repr
+        if par_repr == "spacefill":
+            p_nodes: list[dict[str, Any]] = [{"kind": "representation", "params": {"type": "spacefill"}, "children": _cpk_color_children(par_col)}]
+        elif par_repr == "licorice":
+            p_nodes = [{"kind": "representation", "params": {"type": "ball_and_stick", "size_factor": 0.44, "ignore_hydrogens": True}, "children": _cpk_color_children(par_col)}]
         else:
-            par_poly_sels = [
-                {"auth_asym_id": r.chain_auth, "auth_seq_id": r.auth_seq_id}
-                for r in cpx.residues
-                if r.chain_auth == par_ch and r.is_polymer
-            ]
-            par_selector = par_poly_sels if par_poly_sels else {"auth_asym_id": par_ch}
-
+            p_nodes = [{"kind": "representation", "params": {"type": "ball_and_stick", "size_factor": 0.96, "ignore_hydrogens": True}, "children": _cpk_color_children(par_col)}]
+        structure_children.append({"kind": "component", "params": {"selector": lig_sel}, "children": p_nodes})
+    else:
+        active_par_chs = [c for c in par_chs if c not in hidden_set]
         par_repr = spec.layers.partner_repr
         is_superpose_ghost = superposition_info is not None and aligned_mobile_url is not None
-        par_repr_nodes: list[dict[str, Any]] = []
-
-        if is_superpose_ghost:
-            # Soft pale translucent ghost for the competed natural partner (clearly distinct from deep-blue target receptor!)
-            par_repr_nodes.append(
-                {
-                    "kind": "representation",
-                    "params": {"type": "cartoon", "size_factor": 0.85},
-                    "children": [
-                        {"kind": "color", "params": {"color": "#CBD5E1"}},
-                        {"kind": "opacity", "params": {"opacity": 0.30}},
-                    ],
-                }
-            )
-            par_repr_nodes.append(
-                {
-                    "kind": "representation",
-                    "params": {"type": "surface", "surface_type": "molecular"},
-                    "children": [
-                        {"kind": "color", "params": {"color": "#E2E8F0"}},
-                        {"kind": "opacity", "params": {"opacity": 0.12}},
-                    ],
-                }
-            )
-        elif par_repr == "spacefill":
-            cols = _plddt_color_nodes(cpx, [par_ch]) if spec.layers.color_by_plddt else _cpk_color_children(par_col)
-            par_repr_nodes.append({"kind": "representation", "params": {"type": "spacefill"}, "children": cols})
-        elif par_repr == "licorice":
-            stick_cols = _plddt_color_nodes(cpx, [par_ch]) if spec.layers.color_by_plddt else _cpk_color_children(par_col)
-            par_repr_nodes.append(
-                {
-                    "kind": "representation",
-                    "params": {"type": "ball_and_stick", "size_factor": 0.44, "ignore_hydrogens": True},
-                    "children": stick_cols,
-                }
-            )
-        elif is_ligand_mode or (cpx.partner_kind in ("cyclic_peptide", "peptide") and not overview_mode):
-            if not is_ligand_mode:
-                c_cols = _plddt_color_nodes(cpx, [par_ch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": par_col}}]
+        for p_idx, pch in enumerate(active_par_chs):
+            p_sel = _polymer_chain_selector(cpx, pch)
+            p_col_i = chain_cols.get(pch) or (par_col if p_idx == 0 else par_secondary_palette[(p_idx - 1) % len(par_secondary_palette)])
+            par_repr_nodes: list[dict[str, Any]] = []
+            if is_superpose_ghost:
                 par_repr_nodes.append(
                     {
                         "kind": "representation",
-                        "params": {"type": "cartoon", "size_factor": 0.55},
-                        "children": c_cols + [{"kind": "opacity", "params": {"opacity": 0.72}}],
+                        "params": {"type": "cartoon", "size_factor": 0.85},
+                        "children": [{"kind": "color", "params": {"color": "#CBD5E1"}}, {"kind": "opacity", "params": {"opacity": 0.30}}],
                     }
                 )
-            stick_cols = _plddt_color_nodes(cpx, [par_ch]) if spec.layers.color_by_plddt else _cpk_color_children(par_col)
-            par_repr_nodes.append(
+                par_repr_nodes.append(
+                    {
+                        "kind": "representation",
+                        "params": {"type": "surface", "surface_type": "molecular"},
+                        "children": [{"kind": "color", "params": {"color": "#E2E8F0"}}, {"kind": "opacity", "params": {"opacity": 0.12}}],
+                    }
+                )
+            elif par_repr == "spacefill":
+                cols = _plddt_color_nodes(cpx, [pch]) if spec.layers.color_by_plddt else _cpk_color_children(p_col_i)
+                par_repr_nodes.append({"kind": "representation", "params": {"type": "spacefill"}, "children": cols})
+            elif par_repr == "licorice":
+                stick_cols = _plddt_color_nodes(cpx, [pch]) if spec.layers.color_by_plddt else _cpk_color_children(p_col_i)
+                par_repr_nodes.append({"kind": "representation", "params": {"type": "ball_and_stick", "size_factor": 0.44, "ignore_hydrogens": True}, "children": stick_cols})
+            elif cpx.partner_kind in ("cyclic_peptide", "peptide") and not overview_mode:
+                c_cols = _plddt_color_nodes(cpx, [pch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": p_col_i}}]
+                par_repr_nodes.append({"kind": "representation", "params": {"type": "cartoon", "size_factor": 0.55}, "children": c_cols + [{"kind": "opacity", "params": {"opacity": 0.72}}]})
+                stick_cols = _plddt_color_nodes(cpx, [pch]) if spec.layers.color_by_plddt else _cpk_color_children(p_col_i)
+                par_repr_nodes.append({"kind": "representation", "params": {"type": "ball_and_stick", "size_factor": 0.58, "ignore_hydrogens": True}, "children": stick_cols})
+            else:
+                c_cols = _plddt_color_nodes(cpx, [pch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": p_col_i}}]
+                par_repr_nodes.append({"kind": "representation", "params": {"type": "cartoon", "size_factor": 0.98}, "children": c_cols})
+            structure_children.append({"kind": "component", "params": {"selector": p_sel}, "children": par_repr_nodes})
+
+        if not overview_mode and not is_superpose_ghost and cpx.partner_kind not in ("cyclic_peptide", "peptide") and report.interface_partner_residues:
+            p_iface_sels = [
+                _res_sel(str(r["chain"]), int(r["auth_seq_id"]), str(r.get("icode", "")))
+                for r in report.interface_partner_residues[:12]
+                if r.get("chain") not in hidden_set
+            ]
+            if p_iface_sels:
+                structure_children.append(
+                    {
+                        "kind": "component",
+                        "params": {"selector": p_iface_sels},
+                        "children": [
+                            {
+                                "kind": "representation",
+                                "params": {"type": "ball_and_stick", "size_factor": 0.85, "ignore_hydrogens": True},
+                                "children": _cpk_color_children(par_col),
+                            }
+                        ],
+                    }
+                )
+
+    # 2b. Context / spectator polymer chains (NEVER silently drop chains 3+ in antibodies, oligomers, TCR-pMHC, Cryo-EM!)
+    rendered_poly = set(rec_chs) | (set() if is_ligand_mode else set(par_chs))
+    if spec.layers.show_context_chains:
+        ctx_idx = 0
+        for ch_sum in cpx.chains:
+            cid = ch_sum.auth_asym_id
+            if ch_sum.polymer_length <= 0 or cid in rendered_poly or cid in hidden_set:
+                continue
+            ctx_col = chain_cols.get(cid) or context_palette[ctx_idx % len(context_palette)]
+            ctx_idx += 1
+            ctx_sel = _polymer_chain_selector(cpx, cid)
+            ctx_opacity = 0.85 if cid in chain_cols else 0.55
+            structure_children.append(
                 {
-                    "kind": "representation",
-                    "params": {"type": "ball_and_stick", "size_factor": 0.96 if is_ligand_mode else 0.58, "ignore_hydrogens": True},
-                    "children": stick_cols,
-                }
-            )
-        else:
-            # Protein partner (PPI/VHH) or overview mode
-            c_cols = _plddt_color_nodes(cpx, [par_ch]) if spec.layers.color_by_plddt else [{"kind": "color", "params": {"color": par_col}}]
-            par_repr_nodes.append(
-                {
-                    "kind": "representation",
-                    "params": {"type": "cartoon", "size_factor": 0.98},
-                    "children": c_cols,
-                }
-            )
-            if not overview_mode and report.interface_partner_residues:
-                # Show partner interface sidechains as crisp sticks
-                p_iface_sels = [
-                    {"auth_asym_id": r["chain"], "auth_seq_id": r["auth_seq_id"]}
-                    for r in report.interface_partner_residues[:12]
-                ]
-                if p_iface_sels:
-                    structure_children.append(
+                    "kind": "component",
+                    "params": {"selector": ctx_sel},
+                    "children": [
                         {
-                            "kind": "component",
-                            "params": {"selector": p_iface_sels},
+                            "kind": "representation",
+                            "params": {"type": "cartoon", "size_factor": 0.80},
                             "children": [
-                                {
-                                    "kind": "representation",
-                                    "params": {"type": "ball_and_stick", "size_factor": 0.85, "ignore_hydrogens": True},
-                                    "children": _cpk_color_children(par_col),
-                                }
+                                {"kind": "color", "params": {"color": ctx_col}},
+                                {"kind": "opacity", "params": {"opacity": ctx_opacity}},
                             ],
                         }
-                    )
-
-        structure_children.append({"kind": "component", "params": {"selector": par_selector}, "children": par_repr_nodes})
+                    ],
+                }
+            )
 
     # 3. Interface receptor sidechains (pocket detail only, clean top residues participating in contacts)
     if spec.layers.show_interface_sidechains and not overview_mode and not spec.postprocessing.goodsell_mode:
         visible_types = set(spec.interactions.show_types_3d)
-        contact_rec_keys: list[tuple[str, int]] = []
-        seen_rk: set[tuple[str, int]] = set()
+        contact_rec_keys: list[tuple[str, int, str]] = []
+        seen_rk: set[tuple[str, int, str]] = set()
         for c in report.contacts:
             if c.kind in visible_types and c.kind not in ("IMHB", "CovalentBridge"):
-                rk = (c.receptor_chain, c.receptor_auth_seq)
-                if rk not in seen_rk:
+                rk = (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip())
+                if rk not in seen_rk and c.receptor_chain not in hidden_set:
                     seen_rk.add(rk)
                     contact_rec_keys.append(rk)
-        # Fill up to 8 key residues by ΔSASA burial so pocket stays clean and unobscured
         for r in report.interface_receptor_residues:
             if len(contact_rec_keys) >= 8:
                 break
-            rk = (r["chain"], r["auth_seq_id"])
-            if rk not in seen_rk:
+            rk = (str(r["chain"]), int(r["auth_seq_id"]), str(r.get("icode", "")).strip())
+            if rk not in seen_rk and rk[0] not in hidden_set:
                 seen_rk.add(rk)
                 contact_rec_keys.append(rk)
 
         if contact_rec_keys:
-            rec_stick_sels = [{"auth_asym_id": ch, "auth_seq_id": seq} for ch, seq in contact_rec_keys[:10]]
+            rec_stick_sels = [_res_sel(ch, seq, ic) for ch, seq, ic in contact_rec_keys[:10]]
             structure_children.append(
                 {
                     "kind": "component",
@@ -333,16 +470,9 @@ def compile_mvs(
                 }
             )
 
-    # 4. Highlighted explicit residues (e.g. from NL prompt or residue inspector)
+    # 4. Highlighted explicit residues (supports icodes & ranges like H:100A or A:10-20!)
     if spec.layers.highlight_residues:
-        hl_sels = []
-        for token in spec.layers.highlight_residues:
-            # Accepts "B:26" or "A:198"
-            if ":" in token:
-                ch_part, seq_part = token.split(":", 1)
-                digits = "".join(c for c in seq_part if c.isdigit() or c == "-")
-                if digits:
-                    hl_sels.append({"auth_asym_id": ch_part.strip(), "auth_seq_id": int(digits)})
+        hl_sels = _parse_residue_tokens(spec.layers.highlight_residues)
         if hl_sels:
             structure_children.append(
                 {
@@ -362,13 +492,7 @@ def compile_mvs(
     for sel in spec.layers.custom_selections:
         if not sel.visible or not sel.residues:
             continue
-        sel_items = []
-        for token in sel.residues:
-            if ":" in token:
-                ch_part, seq_part = token.split(":", 1)
-                digits = "".join(c for c in seq_part if c.isdigit() or c == "-")
-                if digits:
-                    sel_items.append({"auth_asym_id": ch_part.strip(), "auth_seq_id": int(digits)})
+        sel_items = _parse_residue_tokens(sel.residues)
         if not sel_items:
             continue
         if sel.representation == "surface":
@@ -416,10 +540,12 @@ def compile_mvs(
                 }
             )
     if spec.layers.show_glycans and any(ch.glycans for ch in cpx.chains):
+        present_gly = sorted({g for g in GLYCANS if any(any(x.startswith(g) for x in ch.glycans) for ch in cpx.chains)})
+        gly_sels: list[dict[str, Any]] = [{"label_comp_id": g} for g in present_gly]
         structure_children.append(
             {
                 "kind": "component",
-                "params": {"selector": "branched"},
+                "params": {"selector": gly_sels if gly_sels else "branched"},
                 "children": [
                     {
                         "kind": "representation",
@@ -689,6 +815,17 @@ def generate_methods_snippet(
         parts.append(
             "The receptor molecular surface was colored by Kyte–Doolittle residue hydrophobicity (amber hydrophobic patches to sky-blue hydrophilic patches)."
         )
+    elif spec.layers.receptor_repr == "surface_interface":
+        parts.append(
+            "The receptor molecular surface was rendered in porcelain white with the binding footprint tinted by per-residue buried surface area "
+            "(Shrake–Rupley, 1.4 Å probe; ≥ 45 Å² core hot-spot, 20–45 Å² strong, 5–20 Å² peripheral, < 5 Å² rim contact)."
+        )
+    elif spec.layers.receptor_repr == "surface_bfactor":
+        parts.append(
+            "The receptor molecular surface was colored by per-residue mean atomic displacement parameter (B-factor) on a rigid-blue to flexible-red ramp."
+            if not cpx.plddt_detected
+            else "The receptor molecular surface was colored by the standard 4-band AlphaFold/Boltz pLDDT confidence scale."
+        )
 
     # Interaction criteria: STRICTLY driven by contact kinds actually rendered in 3D or 2D!
     displayed_kinds: set[str] = set()
@@ -710,7 +847,7 @@ def generate_methods_snippet(
         if "SaltBridge" in displayed_kinds:
             his_note = "His protonated" if r.protonate_his else "His neutral at pH 7.4"
             crit_clauses.append(
-                f"salt bridges (per-residue charged-group centroids ≤ {r.salt_bridge_cutoff:.1f} Å, {his_note}; charge-assisted H-bonds are classified under salt bridges)"
+                f"salt bridges (minimum charged heavy-atom pair distance ≤ {r.salt_bridge_cutoff:.1f} Å, deduplicated per residue pair, {his_note}; charged-pair H-bonds are classified under salt bridges while backbone H-bonds are preserved)"
             )
         if "Metal" in displayed_kinds:
             crit_clauses.append("metal coordination (1.70–2.75 Å to N/O/S donors, ≤6 ligands)")

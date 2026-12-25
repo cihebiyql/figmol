@@ -2,6 +2,7 @@ id: T3_surface_physicochem
 name: "Surface Charge & Hydrophobicity Mapping"
 name_zh: "T3 · 表面形式电荷 / 疏水斑块图"
 description: "受体按 pH 7.4 残基形式电荷（红酸/白中性/蓝碱）或 Kyte-Doolittle 疏水性着分子表面，多肽/配体高对比棒状悬浮其上（注：非 Poisson–Boltzmann 连续静电势）。"
+description_en: "Colours the receptor molecular surface by residue formal charge at pH 7.4 (red acidic / white neutral / blue basic) or Kyte-Doolittle hydrophobicity, with the peptide or ligand in high-contrast sticks above it (note: not a Poisson-Boltzmann continuum electrostatic potential)."
 journal_ref: "Nature Structural & Molecular Biology"
 category: surface
 palette: nature_clean

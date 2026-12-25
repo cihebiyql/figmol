@@ -1,4 +1,4 @@
-"""Standard MCP Server (stdio / streamable-http) with 10 high-semantic tools, session isolation, and WorkBuddy installer."""
+"""Standard MCP Server (stdio / streamable-http) with 13 high-semantic tools, session isolation, and WorkBuddy installer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ except ImportError:  # mcp 1.x fallback
     from mcp.server.fastmcp import FastMCP as MCPServer
 
 from figmol.adapters.headless_renderer import HeadlessRenderer
-from figmol.engine import StudioEngine, validate_safe_out_dir, validate_safe_stem
+from figmol.engine import StudioEngine, safe_child_path, validate_safe_out_dir, validate_safe_stem
 
 
 class _SessionPool:
@@ -42,7 +42,7 @@ class _SessionPool:
 
 
 def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
-    """Create the FigMOL MCPServer exposing 10 thread-safe, session-isolated, schema-validated tools."""
+    """Create the FigMOL MCPServer exposing 13 thread-safe, session-isolated, schema-validated tools."""
     pool = _SessionPool()
     if default_engine is not None:
         pool._engines["default"] = default_engine
@@ -66,6 +66,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
                     "name": r.name,
                     "name_zh": r.name_zh,
                     "description": r.description,
+                    "description_en": r.description_en or r.description,
                     "journal_ref": r.journal_ref,
                     "layout_mode": r.layout.mode,
                     "palette": r.palette,
@@ -188,6 +189,27 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             }
 
     @mcp.tool()
+    def export_contacts_table(
+        fmt: str = "markdown",
+        out_path: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Export all detected interface contacts of the active session as a Supplementary Table (csv / tsv / markdown)."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            text = eng.export_contacts_table(fmt=fmt)
+            written: str | None = None
+            if out_path:
+                target = Path(out_path)
+                safe_dir = validate_safe_out_dir(target.parent)
+                safe_name = validate_safe_stem(target.stem) + (target.suffix or ".txt")
+                safe_dir.mkdir(parents=True, exist_ok=True)
+                dest = safe_child_path(safe_dir, safe_name)
+                dest.write_text(text, encoding="utf-8")
+                written = str(dest)
+            return {"session_id": session_id, "format": fmt, "table": text, "written_path": written}
+
+    @mcp.tool()
     def natural_language_edit(instruction: str, session_id: str = "default") -> dict[str, Any]:
         """Apply a spoken Chinese or English visual edit with Schema validation and Undo support."""
         with pool._lock:
@@ -267,8 +289,8 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         if out_dir:
             safe_out = validate_safe_out_dir(out_dir)
             safe_out.mkdir(parents=True, exist_ok=True)
-            csv_p = safe_out / "triage_summary.csv"
-            svg_p = safe_out / "ifp_heatmap.svg"
+            csv_p = safe_child_path(safe_out, "triage_summary.csv")
+            svg_p = safe_child_path(safe_out, "ifp_heatmap.svg")
             csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
             svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
             out_files = {"csv": str(csv_p), "ifp_heatmap_svg": str(svg_p)}
@@ -294,8 +316,104 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         safe_stem = validate_safe_stem(stem)
         with pool._lock:
             eng = pool.engine(session_id)
-            html_path = export_standalone_interactive_html(eng, safe_dir / f"{safe_stem}.html")
+            html_path = export_standalone_interactive_html(eng, safe_child_path(safe_dir, f"{safe_stem}.html"))
         return {"html_path": str(html_path), "size_bytes": html_path.stat().st_size}
+
+    @mcp.tool()
+    def lint_structure(
+        path_or_id: str | None = None,
+        clash_overlap: float = 0.40,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Run zero-GPL StructLint structural checkup (clashes, Ramachandran, chirality, breaks, SARIF)."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            if path_or_id:
+                eng.open_structure(path_or_id)
+            res = eng.lint_active_structure(clash_overlap_threshold=clash_overlap)
+            return {
+                "source_name": res["source_name"],
+                "score": res["score"],
+                "grade": res["grade"],
+                "counts": res["counts"],
+                "stats": res["stats"],
+                "top_diagnostics": res["diagnostics"][:25],
+            }
+
+    @mcp.tool()
+    def compare_interactions(
+        reference_path_or_id: str,
+        variant_path_or_id: str,
+        svg_out_dir: str | None = None,
+        stem: str = "delta_interactions",
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Compute 3D/2D Δ-Difference interactions (gained/lost/strengthened/weakened + ΔΔSASA) between two complexes."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            eng.open_structure(reference_path_or_id)
+            res = eng.compare_with_variant(variant_path_or_id)
+        svg_path = None
+        if svg_out_dir:
+            safe_dir = validate_safe_out_dir(svg_out_dir)
+            safe_stem = validate_safe_stem(stem)
+            safe_dir.mkdir(parents=True, exist_ok=True)
+            dest = safe_child_path(safe_dir, f"{safe_stem}.svg")
+            dest.write_text(res["delta_svg"], encoding="utf-8", newline="\n")
+            svg_path = str(dest)
+        return {
+            "summary": res["summary"],
+            "top_diffs": res["diff_contacts"][:25],
+            "top_sasa_deltas": res["residue_sasa_deltas"][:10],
+            "svg_path": svg_path,
+        }
+
+    @mcp.tool()
+    def assess_developability(
+        path_or_id: str | None = None,
+        target_chain: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Run green-light developability check (PTM hotspots, SASA, TAP patches, 3D risk map; SAP US9922164B2 avoided)."""
+        with pool._lock:
+            eng = pool.engine(session_id)
+            if path_or_id:
+                eng.open_structure(path_or_id)
+            res = eng.assess_developability(target_chain=target_chain)
+            return {
+                "chain": res["chain"],
+                "overall_status": res["overall_status"],
+                "flags": res["flags"],
+                "compliance_guard": res["compliance_guard"],
+                "physicochem": res["physicochem"],
+                "tap_surface_patches": res["tap_surface_patches"],
+                "liability_summary": res["liability_summary"],
+                "top_liabilities": res["liabilities"][:15],
+                "high_risk_residues": res["surface_heatmap"]["high_risk_residues"],
+            }
+
+    @mcp.tool()
+    def compile_peptide_cofold(
+        sequence: str,
+        name: str = "cyclic_design",
+        modifications: list[dict[str, Any]] | None = None,
+        bridges: list[dict[str, Any]] | None = None,
+        receptors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Compile a modified/cyclic peptide into Boltz-2 YAML, Protenix-v1 JSON, AF3 JSON, HELM & CRO synthesis CSV."""
+        from figmol.science.peptide_cofold import PeptideDesignSpec
+        from figmol.science.peptide_cofold import compile_peptide_cofold as _compile
+
+        spec = PeptideDesignSpec.model_validate(
+            {
+                "name": name,
+                "sequence": sequence,
+                "modifications": modifications or [],
+                "bridges": bridges or [],
+                "receptors": receptors or [],
+            }
+        )
+        return _compile(spec)
 
     return mcp
 

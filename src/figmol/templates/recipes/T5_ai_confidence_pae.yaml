@@ -2,6 +2,7 @@ id: T5_ai_confidence_pae
 name: "AI Fold Quality (pLDDT + PAE)"
 name_zh: "T5 · AI 折叠置信度联图 (pLDDT + PAE)"
 description: "AlphaFold 3 / Boltz-2 / Protenix 专版：左屏按标准四色 pLDDT 着色（绝不画反），右屏并列矢量 PAE 矩阵与 ipTM / pTM / ipSAE 角标。"
+description_en: "Built for AlphaFold 3 / Boltz-2 / Protenix: standard four-colour pLDDT colouring on the left (never inverted), with a vector PAE matrix and ipTM / pTM / ipSAE badges on the right."
 journal_ref: "Nature / Science AI Design Supplementary"
 category: ai_design
 palette: nature_clean

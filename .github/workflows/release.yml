@@ -26,15 +26,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build static web UI & verify license notices
-        run: |
-          cd web && npm ci && npm run build && cd ..
-          python packaging/collect_third_party_notices.py --check
-
-      - name: Install package, lint, typecheck & test
+      - name: Install package & verify full-stack license gate
         run: |
           python -m pip install --upgrade pip build twine
           pip install -e ".[dev]"
+          cd web && npm ci && npm run build && cd ..
+          python packaging/collect_third_party_notices.py --check
           ruff check src tests packaging
           mypy src/figmol packaging
           pytest tests -v -m "not browser"

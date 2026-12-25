@@ -2,6 +2,7 @@ id: T2_pocket_2d_split
 name: "3D Pocket + 2D Vector Interaction"
 name_zh: "T2 · 3D 口袋 + 2D 矢量互作双拼"
 description: "J. Med. Chem. 药化与多肽金标准：左屏 3D 半透明口袋与彩色虚线，右屏同色板可拖拽避让纯矢量 SVG 2D 互作图（小分子/短环肽走化学结构展平，PPI/VHH 走热点连线）。"
+description_en: "The J. Med. Chem. medicinal-chemistry and peptide standard: a semi-transparent 3D pocket with coloured dashes on the left, and a pure-vector, drag-to-avoid 2D interaction map on the right (flattened chemistry for small molecules and short macrocycles, hotspot wiring for PPI/VHH)."
 journal_ref: "J. Med. Chem. / Nat. Chem. Biol."
 category: interaction
 palette: jmc_editorial
