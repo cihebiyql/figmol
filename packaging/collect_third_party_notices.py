@@ -3,10 +3,11 @@
 Enforces `packaging/license_ci_policy.json` across:
   1. Python dependencies declared in `pyproject.toml` (runtime + all optional-dependencies)
      and installed distributions in the active Python environment (`importlib.metadata`).
-  2. Frontend npm dependencies in `web/package-lock.json` and `web/node_modules/`.
-  3. Source & bundled data static IP/patent guards (blocked imports, CycPeptMPDB, Unimod,
-     Protenix-v2 proprietary weights, and SAP patent US9922164B2 guard before 2029-06-19).
-  4. Exact synchronization of `THIRD_PARTY_NOTICES.md` (verbatim frontend licenses + Python notices).
+  2. ALL frontend npm dependencies in `web/package-lock.json` and `web/node_modules/`
+     (including `dev: true` and `@types/*` — zero GPL/AGPL/NC/NO-LICENSE bypass).
+  3. Full source & web static IP/patent guards across `src/`, `web/src/`, and `packaging/`
+     with blocked imports derived dynamically from `license_ci_policy.json`.
+  4. Exact synchronization of `THIRD_PARTY_NOTICES.md` using deterministic specifiers for Python.
 
 Shared cleanly across FigMOL Studio and SeqClone.
 """
@@ -40,8 +41,23 @@ SHIPPED_DEV_NPM_PACKAGES = {
     "tailwindcss",
 }
 
-# Standard build/dev-only Python toolchains (still checked against blocked_packages_exact & version_floors,
-# but excluded from strict runtime yellow-list notice requirement).
+    # Exact build-time CSS compiler packages (MPL-2.0 devDependencies never bundled into runtime JS; NO prefix wildcard!)
+APPROVED_DEV_BUILD_YELLOW_NPM = {
+    "lightningcss",
+    "lightningcss-android-arm64",
+    "lightningcss-darwin-arm64",
+    "lightningcss-darwin-x64",
+    "lightningcss-freebsd-x64",
+    "lightningcss-linux-arm-gnueabihf",
+    "lightningcss-linux-arm64-gnu",
+    "lightningcss-linux-arm64-musl",
+    "lightningcss-linux-x64-gnu",
+    "lightningcss-linux-x64-musl",
+    "lightningcss-win32-arm64-msvc",
+    "lightningcss-win32-x64-msvc",
+}
+
+# Standard build/dev-only Python toolchains (still checked against blocked_packages_exact & version_floors)
 DEV_ONLY_PYTHON_TOOLS = {
     "pytest",
     "ruff",
@@ -89,6 +105,12 @@ EXTRA_GREEN_ALIASES = {
 
 # Infrastructure MPL-2.0 root CA cert bundle (unmodified external wheel from requests/twine)
 INFRA_YELLOW_ALLOWLIST = {"certifi"}
+
+# Explicit rule-scoped allowlist keyed by POSIX repo-relative path (never bare filename!)
+SCOPED_SOURCE_ALLOWLIST: set[tuple[str, str]] = {
+    ("src/figmol/science/batch_triage.py", "WEIGHTS-PROTENIX-V2"),
+    ("src/figmol/adapters/mod_catalog.py", "DATA-CYCPEPTMPDB-NC"),
+}
 
 LICENSE_FILENAMES = (
     "LICENSE",
@@ -182,11 +204,9 @@ def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
 
 
 def _canonicalize_single_token(token: str) -> str:
-    """Normalize a single license string or SPDX identifier token."""
     raw = token.strip().strip("()").strip()
     if not raw:
         return "UNKNOWN"
-    # Strip WITH exception clause (e.g. 'Apache-2.0 WITH LLVM-exception')
     base = re.split(r"\s+WITH\s+", raw, maxsplit=1, flags=re.IGNORECASE)[0].strip()
     up = base.upper()
     if up in ("UNKNOWN", "NONE", "NOASSERTION", "UNLICENSED", "ALL RIGHTS RESERVED", "PROPRIETARY"):
@@ -250,14 +270,12 @@ def _classify_atomic_license(
     yellow_set: set[str],
     denied_patterns: list[str],
 ) -> str:
-    """Classify a single normalized SPDX license token as 'green' | 'yellow' | 'denied' | 'unknown'."""
     norm = _canonicalize_single_token(token)
     norm_up = norm.upper()
     if norm_up in green_set or norm_up in {v.upper() for v in EXTRA_GREEN_ALIASES.values()}:
         return "green"
     if norm_up in yellow_set:
         return "yellow"
-    # Carefully avoid matching LGPL against generic 'GPL' denied substring!
     for pat in denied_patterns:
         pu = pat.upper()
         if pu == "GPL":
@@ -271,7 +289,6 @@ def _classify_atomic_license(
 
 
 def _tokenize_spdx(expr: str) -> list[str]:
-    """Tokenize an SPDX expression into parentheses, AND/OR operators, and license identifiers."""
     out: list[str] = []
     i = 0
     n = len(expr)
@@ -284,20 +301,16 @@ def _tokenize_spdx(expr: str) -> list[str]:
             out.append(ch)
             i += 1
             continue
-        # Read until next paren or AND/OR operator boundary
         j = i
         while j < n and expr[j] not in "()":
-            # Stop before standalone AND / OR operator
             m = re.match(r"\s+(AND|OR)\s+", expr[j:], flags=re.IGNORECASE)
             if m and j > i:
                 break
             j += 1
         chunk = expr[i:j].strip()
-        # Check if chunk itself starts with AND / OR
         m_op = re.match(r"^(AND|OR)\b", chunk, flags=re.IGNORECASE)
         if m_op and (len(chunk) == len(m_op.group(0)) or chunk[len(m_op.group(0))].isspace()):
-            op = m_op.group(1).upper()
-            out.append(op)
+            out.append(m_op.group(1).upper())
             i = i + len(m_op.group(0))
             continue
         if chunk:
@@ -307,13 +320,7 @@ def _tokenize_spdx(expr: str) -> list[str]:
 
 
 def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, str]:
-    """Evaluate a compound SPDX expression against policy.
-
-    Returns (tier, normalized_expr) where tier is 'green' | 'yellow' | 'denied' | 'unknown'.
-    Semantics:
-      - `A OR B`: chooses best (green > yellow > unknown > denied). E.g. `MIT OR GPL-2.0` -> `green`.
-      - `A AND B`: requires all branches allowed (denied > unknown > yellow > green). E.g. `MIT AND MPL-2.0` -> `yellow`.
-    """
+    """Evaluate a compound SPDX expression against policy (`OR` -> best branch, `AND` -> worst branch)."""
     cleaned = (expr or "").strip()
     if not cleaned:
         return "denied", "NO-LICENSE"
@@ -322,7 +329,6 @@ def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, st
     yellow_set = {x.upper() for x in policy.get("allowed_spdx_yellow_dynamic_only", [])}
     denied_patterns = list(policy.get("denied_spdx_patterns", []))
 
-    # Quick handle slash-separated lists sometimes found in legacy metadata
     if " OR " not in cleaned.upper() and " AND " not in cleaned.upper() and "(" not in cleaned and " / " in cleaned:
         cleaned = " OR ".join(p.strip() for p in cleaned.split(" / ") if p.strip())
 
@@ -330,8 +336,7 @@ def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, st
     if not tokens:
         return "denied", "NO-LICENSE"
 
-    rank_or = {"green": 3, "yellow": 2, "unknown": 1, "denied": 0}
-    rank_and = {"green": 3, "yellow": 2, "unknown": 1, "denied": 0}
+    rank = {"green": 3, "yellow": 2, "unknown": 1, "denied": 0}
     pos = 0
 
     def parse_or() -> str:
@@ -340,7 +345,7 @@ def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, st
         while pos < len(tokens) and tokens[pos] == "OR":
             pos += 1
             right = parse_and()
-            left = left if rank_or[left] >= rank_or[right] else right
+            left = left if rank[left] >= rank[right] else right
         return left
 
     def parse_and() -> str:
@@ -349,7 +354,7 @@ def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, st
         while pos < len(tokens) and tokens[pos] == "AND":
             pos += 1
             right = parse_atom()
-            left = left if rank_and[left] <= rank_and[right] else right
+            left = left if rank[left] <= rank[right] else right
         return left
 
     def parse_atom() -> str:
@@ -366,12 +371,11 @@ def evaluate_spdx_expression(expr: str, policy: dict[str, Any]) -> tuple[str, st
         pos += 1
         return _classify_atomic_license(tok, green_set, yellow_set, denied_patterns)
 
-    tier = parse_or()
-    return tier, cleaned
+    return parse_or(), cleaned
 
 
 def extract_python_dist_license(meta: Any) -> str:
-    """Extract normalized SPDX license string from a Python distribution's metadata."""
+    """Extract normalized SPDX license string from a Python distribution's metadata (worst-case on contradictory GPL classifier)."""
     lexpr = (meta.get("License-Expression") or "").strip()
     if lexpr:
         return lexpr
@@ -387,20 +391,21 @@ def extract_python_dist_license(meta: Any) -> str:
     raw_lic = (meta.get("License") or "").strip()
     first_line = raw_lic.splitlines()[0].strip() if raw_lic else ""
 
-    # Short clean License field (not a full multi-line copyright blob)
     if first_line and len(first_line) <= 64 and not first_line.lower().startswith("copyright"):
         cand = _canonicalize_single_token(first_line)
         if cand != "UNKNOWN":
-            # If classifiers contain an explicit GPL/AGPL warning not in first_line, honor worst-case unless dual-licensed
+            # Worst-case: if classifiers flag GPL/AGPL while License claims permissive, combine with AND (never OR!)
             if mapped_cls and any(x.startswith(("GPL", "AGPL")) for x in mapped_cls):
-                return " OR ".join(dict.fromkeys([cand, *mapped_cls]))
+                return " AND ".join(dict.fromkeys([cand, *mapped_cls]))
             return first_line
 
     if mapped_cls:
+        # If any classifier is GPL/AGPL alongside permissive ones, require AND unless explicitly dual-licensed in License-Expression
+        if any(x.startswith(("GPL", "AGPL")) for x in mapped_cls):
+            return " AND ".join(mapped_cls)
         return " OR ".join(mapped_cls)
 
     if raw_lic:
-        # Inspect full license header text for clear OSI license identification
         head = raw_lic[:600].upper()
         if "GNU AFFERO GENERAL PUBLIC LICENSE" in head:
             return "AGPL-3.0-only"
@@ -423,20 +428,49 @@ def extract_python_dist_license(meta: Any) -> str:
 
 
 def _check_specifier_floor(spec_str: str, floor_spec: str) -> bool:
-    """Return True if a pyproject requirement specifier enforces at least `floor_spec` (e.g. >=2.8.0)."""
+    """Mathematically exact check that `spec_str` CANNOT accept any version strictly below `floor_spec` (e.g. >=2.8.0)."""
     floor_m = re.match(r"^>=\s*([0-9][0-9A-Za-z._-]*)$", floor_spec.strip())
     if not floor_m:
         return True
     floor_ver = Version(floor_m.group(1))
     if not spec_str.strip():
         return False
+
     ss = SpecifierSet(spec_str)
-    # Must explicitly reject versions strictly below the floor (e.g. floor - patch)
-    probe_below = [
-        Version("0.1.0"),
-        Version(f"{floor_ver.major}.{max(0, floor_ver.minor - 1)}.99") if floor_ver.minor > 0 else Version(f"{max(0, floor_ver.major - 1)}.99.0"),
-    ]
-    return all(not (pv < floor_ver and ss.contains(pv)) for pv in probe_below)
+    has_valid_lower_bound = False
+
+    for sp in ss:
+        op = sp.operator
+        raw_v = sp.version.rstrip(".*")
+        try:
+            v = Version(raw_v)
+        except InvalidVersion:
+            return False
+
+        if op in ("==", "==="):
+            if v < floor_ver:
+                return False
+            has_valid_lower_bound = True
+        elif op == ">=":
+            if v >= floor_ver:
+                has_valid_lower_bound = True
+            else:
+                return False
+        elif op == ">":
+            if v >= floor_ver:
+                has_valid_lower_bound = True
+            else:
+                # e.g. `>2.7.995` still accepts versions < 2.8.0
+                return False
+        elif op == "~=":
+            if v >= floor_ver:
+                has_valid_lower_bound = True
+            else:
+                return False
+        elif op in ("<", "<=") and (v < floor_ver or (op == "<" and v == floor_ver)):
+            return False
+
+    return has_valid_lower_bound
 
 
 def _find_license_text(pkg_dir: Path) -> str | None:
@@ -481,10 +515,7 @@ def audit_python_dependencies(
     synthetic_dists: list[dict[str, str]] | None = None,
     synthetic_requirements: list[str] | None = None,
 ) -> list[tuple[str, str, str, str]]:
-    """Audit pyproject.toml + installed venv distributions against policy.
-
-    Returns a sorted list of `(name, version, license_expr, homepage_or_url)` for runtime packages.
-    """
+    """Audit pyproject.toml + installed venv distributions against policy."""
     blocked = {normalize_pkg_name(k): v for k, v in (policy.get("blocked_packages_exact") or {}).items()}
     yellow_policy = policy.get("yellow_dynamic_policy") or {}
     approved_yellow = {normalize_pkg_name(k) for k in (yellow_policy.get("approved_yellow_packages") or {})}
@@ -521,7 +552,6 @@ def audit_python_dependencies(
                     )
                 )
 
-    # Collect distributions to audit (live venv or synthetic adversarial fixture)
     dist_records: list[dict[str, Any]] = []
     if synthetic_dists is not None:
         for item in synthetic_dists:
@@ -554,7 +584,6 @@ def audit_python_dependencies(
                         url = candidate.strip()
                         if "github.com" in url.lower() or "http" in url.lower():
                             break
-            reqs_raw = dist.requires or []
             dist_records.append(
                 {
                     "name": raw_name,
@@ -562,13 +591,12 @@ def audit_python_dependencies(
                     "version": dist.version or "0.0.0",
                     "license": extract_python_dist_license(meta),
                     "url": url or f"https://pypi.org/project/{norm}/",
-                    "requires": reqs_raw,
+                    "requires": dist.requires or [],
                 }
             )
 
     by_norm = {d["norm"]: d for d in dist_records}
 
-    # Build runtime transitive closure (from runtime_reqs + non-dev optional deps)
     runtime_closure: set[str] = set()
     queue = [normalize_pkg_name(r.name) for r in runtime_reqs]
     for grp, reqs in opt_reqs.items():
@@ -599,14 +627,12 @@ def audit_python_dependencies(
             continue
         report.python_checked += 1
 
-        # 1. Exact blacklist applies to EVERY installed package (runtime or dev)
         if norm in blocked:
             report.violations.append(
                 Violation("PYTHON-ENV", "BLOCKED-PKG", f"{d['name']}=={d['version']}", blocked[norm])
             )
             continue
 
-        # 2. Version floor applies to EVERY installed package
         if norm in version_floors:
             floor = version_floors[norm]
             try:
@@ -624,7 +650,6 @@ def audit_python_dependencies(
                     Violation("PYTHON-ENV", "INVALID-VERSION", f"{d['name']}=={d['version']}", "Cannot verify version floor.")
                 )
 
-        # 3. License SPDX evaluation
         is_dev_only = (norm in DEV_ONLY_PYTHON_TOOLS) and (norm not in runtime_closure)
         tier, norm_lic = evaluate_spdx_expression(d["license"], policy)
         if tier == "denied":
@@ -659,18 +684,19 @@ def audit_python_dependencies(
                     )
                 )
 
-    # Assemble sorted Python runtime table for THIRD_PARTY_NOTICES.md
-    direct_runtime_norms = [normalize_pkg_name(r.name) for r in runtime_reqs]
+    # Deterministic runtime table using declared PEP 508 specifiers (NOT ephemeral local patch versions!)
+    req_by_norm = {normalize_pkg_name(r.name): str(r.specifier) or "any" for r in runtime_reqs}
     runtime_summary: list[tuple[str, str, str, str]] = []
-    for norm in sorted(set(direct_runtime_norms)):
+    for norm in sorted(req_by_norm.keys()):
+        spec_str = req_by_norm[norm]
         d = by_norm.get(norm)
         if d:
             lic = d["license"]
             if norm in approved_yellow:
                 lic = f"{lic} (unmodified external wheel dependency)"
-            runtime_summary.append((d["name"], d["version"], lic, d["url"]))
+            runtime_summary.append((norm, spec_str, lic, d["url"]))
         else:
-            runtime_summary.append((norm, "declared", "see PyPI", f"https://pypi.org/project/{norm}/"))
+            runtime_summary.append((norm, spec_str, "see PyPI", f"https://pypi.org/project/{norm}/"))
     return runtime_summary
 
 
@@ -681,7 +707,7 @@ def audit_npm_dependencies(
     node_modules: Path = NODE_MODULES,
     synthetic_lock: dict[str, Any] | None = None,
 ) -> list[tuple[str, str, str, Path | None]]:
-    """Audit npm lockfile + node_modules against policy and collect runtime/emitted-CSS packages."""
+    """Audit ALL npm dependencies (runtime, dev, and @types) against policy and collect shipped packages."""
     blocked = {normalize_pkg_name(k): v for k, v in (policy.get("blocked_packages_exact") or {}).items()}
     yellow_policy = policy.get("yellow_dynamic_policy") or {}
     approved_yellow = {normalize_pkg_name(k) for k in (yellow_policy.get("approved_yellow_packages") or {})}
@@ -691,7 +717,10 @@ def audit_npm_dependencies(
         check_disk = False
     else:
         if not lock_file.exists():
-            raise RuntimeError(f"Missing frontend lockfile: {lock_file}")
+            report.violations.append(
+                Violation("NPM-LOCK", "MISSING-LOCKFILE", str(lock_file), "Frontend package-lock.json is missing.")
+            )
+            return []
         if not node_modules.exists():
             raise RuntimeError(
                 f"Missing {node_modules}. Run `npm ci` inside web/ before generating THIRD_PARTY_NOTICES.md."
@@ -712,7 +741,7 @@ def audit_npm_dependencies(
         norm = normalize_pkg_name(inferred_name)
         report.npm_checked += 1
 
-        # Exact blacklist check applies to EVERY npm package (even devDependencies)
+        # 1. Exact blacklist check on EVERY npm package (runtime, dev, @types)
         if norm in blocked:
             report.violations.append(
                 Violation("NPM-LOCK", "BLOCKED-PKG", f"{inferred_name} ({rel_path})", blocked[norm])
@@ -721,21 +750,10 @@ def audit_npm_dependencies(
 
         is_dev = meta.get("dev") is True
         is_shipped_dev = inferred_name in SHIPPED_DEV_NPM_PACKAGES
-        if is_dev and not is_shipped_dev:
-            # Still reject AGPL/GPL/NonCommercial even in dev tools if explicitly present
-            dev_lic = str(meta.get("license") or "").strip()
-            if dev_lic:
-                dtier, _ = evaluate_spdx_expression(dev_lic, policy)
-                if dtier == "denied" and any(k in dev_lic.upper() for k in ("AGPL", "NONCOMMERCIAL", "CC-BY-NC")):
-                    report.violations.append(
-                        Violation("NPM-LOCK", "DENIED-DEV-LICENSE", inferred_name, f"Disallowed dev license `{dev_lic}`.")
-                    )
-            continue
-        if inferred_name.startswith("@types/"):
-            continue
+        is_types = inferred_name.startswith("@types/")
 
         pkg_dir: Path | None = None
-        if check_disk:
+        if check_disk and (not is_dev or is_shipped_dev) and not is_types:
             pkg_dir = node_modules.parent / rel_path
             if not pkg_dir.exists():
                 if meta.get("optional") is True and not is_shipped_dev:
@@ -756,15 +774,14 @@ def audit_npm_dependencies(
         else:
             name = str(meta.get("name") or inferred_name)
             ver = str(meta.get("version") or "")
-            lic = str(meta.get("license") or "").strip() or "NO-LICENSE"
+            raw_lic = meta.get("license") or ""
+            if isinstance(raw_lic, dict):
+                raw_lic = raw_lic.get("type") or ""
+            lic = str(raw_lic).strip() or "NO-LICENSE"
 
-        if is_shipped_dev:
-            found_shipped_dev.add(name)
-
-        # Evaluate SPDX license for every shipped frontend runtime / emitted CSS package
+        # 2. FULL SPDX evaluation on EVERY npm package (INCLUDING dev:true and @types/* — closes GPL dev bypass!)
         tier, norm_lic = evaluate_spdx_expression(lic, policy)
         if tier in ("denied", "unknown"):
-            # Fallback: inspect shipped LICENSE text if package.json says "SEE LICENSE IN ..."
             resolved_fallback = False
             if pkg_dir is not None and lic.upper().startswith("SEE LICENSE"):
                 ltxt = _find_license_text(pkg_dir) or ""
@@ -772,26 +789,33 @@ def audit_npm_dependencies(
                     tier, norm_lic = "green", "MIT"
                     resolved_fallback = True
             if not resolved_fallback:
+                gate_tag = "NPM-DEV" if (is_dev and not is_shipped_dev) else "NPM-RUNTIME"
                 report.violations.append(
                     Violation(
-                        "NPM-RUNTIME",
+                        gate_tag,
                         "DENIED-LICENSE" if tier == "denied" else "UNAPPROVED-LICENSE",
                         f"{name}@{ver}",
-                        f"Shipped frontend package has non-compliant license `{norm_lic}`.",
+                        f"Frontend package has non-compliant or missing license `{norm_lic}`.",
                     )
                 )
         elif tier == "yellow":
             report.yellow_packages_found.append((name, ver, norm_lic))
-            if normalize_pkg_name(name) not in approved_yellow:
+            is_approved_build_yellow = is_dev and (not is_shipped_dev) and (norm in APPROVED_DEV_BUILD_YELLOW_NPM)
+            if not is_approved_build_yellow and norm not in approved_yellow:
                 report.violations.append(
                     Violation(
-                        "NPM-RUNTIME",
+                        "NPM-RUNTIME" if (not is_dev or is_shipped_dev) else "NPM-DEV",
                         "UNAPPROVED-YELLOW",
                         f"{name}@{ver}",
-                        f"Shipped frontend weak-copyleft `{norm_lic}` package cannot be statically bundled into MIT wheel.",
+                        f"Weak-copyleft `{norm_lic}` npm package cannot be bundled or used without policy approval.",
                     )
                 )
 
+        if (is_dev and not is_shipped_dev) or is_types:
+            continue
+
+        if is_shipped_dev:
+            found_shipped_dev.add(name)
         if (name, ver) in seen:
             continue
         seen.add((name, ver))
@@ -814,75 +838,97 @@ def audit_npm_dependencies(
     return collected
 
 
-# Source-level IP, blocked-import, data-leakage, and patent guard patterns
-_SOURCE_IMPORT_DENY = (
-    "primer3",
-    "plip",
-    "openbabel",
-    "antpack",
-    "riot_na",
-    "abpred",
-    "py50",
-    "anabel",
-    "moltenprot",
-    "dsfworld",
-    "pyrosetta",
-    "foldx",
-    "camsol",
-    "molecularnodes",
-)
-_IMPORT_RE = re.compile(
-    r"^\s*(?:import|from)\s+(" + "|".join(_SOURCE_IMPORT_DENY) + r")\b",
-    flags=re.MULTILINE,
-)
+def _build_blocked_import_regex(policy: dict[str, Any]) -> re.Pattern[str]:
+    """Dynamically derive forbidden Python & JS/TS import names directly from policy['blocked_packages_exact']."""
+    tokens: set[str] = set()
+    for pkg in (policy.get("blocked_packages_exact") or {}):
+        raw = pkg.strip().lower()
+        tokens.add(raw)
+        tokens.add(raw.replace("-", "_"))
+        # Strip common wheel suffixes (e.g. primer3-py -> primer3, openbabel-wheel -> openbabel)
+        for suf in ("-py", "-wheel", "_py", "_wheel"):
+            if raw.endswith(suf):
+                stem = raw[: -len(suf)]
+                tokens.add(stem)
+                tokens.add(stem.replace("-", "_"))
+    escaped = "|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True) if t)
+    return re.compile(
+        rf"(?:^\s*(?:import|from)\s+({escaped})(?:[_\w]*)\b"
+        rf"|from\s+['\"]({escaped})(?:[-_/\w]*)['\"]"
+        rf"|require\(\s*['\"]({escaped})(?:[-_/\w]*)['\"]\s*\)"
+        rf"|(?:import_module|find_spec)\(\s*['\"]({escaped})(?:[._\w]*)['\"])",
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+
+
 _CYCPEPT_RE = re.compile(r"CycPeptMPDB_v1\.2|CycPeptMPDB_Peptide_All\.csv", flags=re.IGNORECASE)
 _UNIMOD_BUNDLE_RE = re.compile(r"CREATE\s+TABLE\s+.*unimod_crossref|unimod\.xml", flags=re.IGNORECASE)
 _PROTENIX_V2_RE = re.compile(r"protenix[-_]?v2", flags=re.IGNORECASE)
 _SAP_PATENT_RE = re.compile(r"def\s+(?:compute_sap|spatial_aggregation_propensity|sap_mutation_recommend)\b")
 
 
-def audit_source_tree(src_root: Path, report: AuditReport) -> None:
-    """Scan source files for forbidden imports, CycPeptMPDB/Unimod bundling, Protenix-v2, and SAP US9922164B2."""
-    if not src_root.exists():
-        return
-    exts = {".py", ".ts", ".tsx", ".js", ".json", ".yaml", ".yml", ".sql"}
-    for fpath in sorted(src_root.rglob("*")):
-        if not fpath.is_file() or fpath.suffix.lower() not in exts:
-            continue
-        if any(part in ("static_ui", "node_modules", "__pycache__", ".venv") for part in fpath.parts):
-            continue
-        report.source_files_checked += 1
-        text = fpath.read_text(encoding="utf-8", errors="replace")
-        # Strip explicit compliance-guard lines (lines tagged `# compliance-guard` that *reject* forbidden items)
-        filtered_lines = [ln for ln in text.splitlines() if "compliance-guard" not in ln]
-        filtered = "\n".join(filtered_lines)
-        rel = str(fpath.relative_to(src_root.parent)) if src_root.parent in fpath.parents else str(fpath)
+def _strip_scoped_allowed_lines(text: str, rel_posix: str, rule_id: str) -> str:
+    """Only strip lines carrying `# compliance-allow: <RULE_ID>` if `(rel_posix, rule_id)` is explicitly allowlisted."""
+    if (rel_posix, rule_id) not in SCOPED_SOURCE_ALLOWLIST:
+        return text
+    marker = f"compliance-allow: {rule_id}"
+    return "\n".join(ln for ln in text.splitlines() if marker not in ln)
 
-        for m in _IMPORT_RE.finditer(filtered):
-            report.violations.append(
-                Violation("SOURCE-IP", "BLOCKED-IMPORT", rel, f"Forbidden import of blocked package `{m.group(1)}`.")
-            )
-        if _CYCPEPT_RE.search(filtered):
-            report.violations.append(
-                Violation("SOURCE-IP", "DATA-CYCPEPTMPDB-NC", rel, "References non-commercial CycPeptMPDB dataset.")
-            )
-        if _UNIMOD_BUNDLE_RE.search(filtered):
-            report.violations.append(
-                Violation("SOURCE-IP", "DATA-UNIMOD-COPYLEFT", rel, "Bundles copyleft Unimod table/XML into MIT core.")
-            )
-        if _PROTENIX_V2_RE.search(filtered):
-            report.violations.append(
-                Violation("SOURCE-IP", "WEIGHTS-PROTENIX-V2", rel, "References proprietary Protenix-v2 weights.")
-            )
-        if _SAP_PATENT_RE.search(filtered):
-            report.violations.append(
-                Violation(
-                    "SOURCE-IP",
-                    "PATENT-SAP-US9922164B2",
-                    rel,
-                    "Implements MIT/Novartis SAP formula (US9922164B2 active until 2029-06-19).",
+
+def audit_source_tree(
+    scan_dirs: Path | list[Path],
+    report: AuditReport,
+    policy: dict[str, Any] | None = None,
+) -> None:
+    """Scan Python, JS/TS, YAML/JSON/SQL source files for forbidden imports, CycPeptMPDB/Unimod, Protenix-v2 & SAP US9922164B2."""
+    pol = policy or load_policy()
+    import_re = _build_blocked_import_regex(pol)
+    dirs = [scan_dirs] if isinstance(scan_dirs, Path) else list(scan_dirs)
+    exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".yaml", ".yml", ".sql"}
+
+    for root_dir in dirs:
+        if not root_dir.exists():
+            continue
+        for fpath in sorted(root_dir.rglob("*")):
+            if not fpath.is_file() or fpath.suffix.lower() not in exts:
+                continue
+            if any(part in ("static_ui", "node_modules", "__pycache__", ".venv", "dist", "build") for part in fpath.parts):
+                continue
+            if fpath.name in ("collect_third_party_notices.py", "license_ci_policy.json", "package-lock.json"):
+                continue
+            report.source_files_checked += 1
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+            rel = str(fpath.relative_to(root_dir.parent)) if root_dir.parent in fpath.parents else str(fpath)
+            rel_posix = Path(rel).as_posix()
+
+            # 1. Blocked package imports (NO allowlist escape ever!)
+            for m in import_re.finditer(text):
+                pkg_hit = next((g for g in m.groups() if g), "unknown")
+                report.violations.append(
+                    Violation("SOURCE-IP", "BLOCKED-IMPORT", rel, f"Forbidden import of blocked package `{pkg_hit}`.")
                 )
-            )
+            # 2. Scoped rule checks (keyed by exact repo-relative POSIX path!)
+            if _CYCPEPT_RE.search(_strip_scoped_allowed_lines(text, rel_posix, "DATA-CYCPEPTMPDB-NC")):
+                report.violations.append(
+                    Violation("SOURCE-IP", "DATA-CYCPEPTMPDB-NC", rel, "References non-commercial CycPeptMPDB dataset.")
+                )
+            if _UNIMOD_BUNDLE_RE.search(text):
+                report.violations.append(
+                    Violation("SOURCE-IP", "DATA-UNIMOD-COPYLEFT", rel, "Bundles copyleft Unimod table/XML into MIT core.")
+                )
+            if _PROTENIX_V2_RE.search(_strip_scoped_allowed_lines(text, rel_posix, "WEIGHTS-PROTENIX-V2")):
+                report.violations.append(
+                    Violation("SOURCE-IP", "WEIGHTS-PROTENIX-V2", rel, "References proprietary Protenix-v2 weights.")
+                )
+            if _SAP_PATENT_RE.search(text):
+                report.violations.append(
+                    Violation(
+                        "SOURCE-IP",
+                        "PATENT-SAP-US9922164B2",
+                        rel,
+                        "Implements MIT/Novartis SAP formula (US9922164B2 active until 2029-06-19).",
+                    )
+                )
 
 
 def run_full_compliance_audit(
@@ -909,7 +955,7 @@ def run_full_compliance_audit(
     npm_pkgs: list[tuple[str, str, str, Path | None]] = []
     if not skip_npm:
         lock_file = root / "web" / "package-lock.json"
-        if synthetic_lock is not None or lock_file.exists():
+        if synthetic_lock is not None or (root / "web").exists():
             npm_pkgs = audit_npm_dependencies(
                 policy=policy,
                 report=report,
@@ -919,7 +965,7 @@ def run_full_compliance_audit(
             )
 
     if not skip_source:
-        audit_source_tree(root / "src", report)
+        audit_source_tree([root / "src", root / "web" / "src", root / "packaging"], report, policy=policy)
 
     return report, npm_pkgs, py_pkgs
 
@@ -941,7 +987,7 @@ def build_notices_text(root: Path = ROOT, policy_path: Path | None = None) -> tu
         "This file is auto-generated and CI-enforced via `packaging/collect_third_party_notices.py --check` against `packaging/license_ci_policy.json` (schema "
         f"`{policy.get('schema_version', '1.0.0')}`, audit date `{policy.get('audit_date', '2026-12-25')}`).",
         "",
-        "> Zero GPL / AGPL / Academic-NonCommercial / Proprietary runtime dependencies are permitted. Any violation fails CI immediately.",
+        "> Zero GPL / AGPL / Academic-NonCommercial / Proprietary dependencies are permitted anywhere in Python runtime or npm lockfiles. Any violation fails CI immediately.",
         "",
         "---",
         "",
@@ -982,12 +1028,12 @@ def build_notices_text(root: Path = ROOT, policy_path: Path | None = None) -> tu
             "",
             "## 2. Python Runtime Dependencies (Installed Separately via PyPI)",
             "",
-            "| Package | Version | License | Project URL |",
+            "| Package | Specifier | License | Project URL |",
             "| :--- | :--- | :--- | :--- |",
         ]
     )
-    for name, ver, lic, url in py_pkgs:
-        lines.append(f"| `{name}` | `{ver}` | {lic} | {url} |")
+    for name, spec_str, lic, url in py_pkgs:
+        lines.append(f"| `{name}` | `{spec_str}` | {lic} | {url} |")
 
     lines.extend(
         [
@@ -1008,40 +1054,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Full-stack CI license/IP compliance gate & THIRD_PARTY_NOTICES.md generator."
     )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Run full Python + npm + source compliance gate and verify THIRD_PARTY_NOTICES.md is up to date.",
-    )
-    parser.add_argument(
-        "--policy-only",
-        action="store_true",
-        help="Run Python + npm + source compliance gate without checking THIRD_PARTY_NOTICES.md drift.",
-    )
-    parser.add_argument(
-        "--skip-npm",
-        action="store_true",
-        help="Skip frontend npm audit (useful in Python-only CI jobs before npm ci).",
-    )
-    parser.add_argument(
-        "--policy",
-        type=Path,
-        default=POLICY_FILE,
-        help="Path to license_ci_policy.json.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON audit report.",
-    )
+    parser.add_argument("--check", action="store_true", help="Run full gate and verify THIRD_PARTY_NOTICES.md is up to date.")
+    parser.add_argument("--policy-only", action="store_true", help="Run full gate without checking THIRD_PARTY_NOTICES.md drift.")
+    parser.add_argument("--skip-npm", action="store_true", help="Skip frontend npm audit (Python-only CI job).")
+    parser.add_argument("--policy", type=Path, default=POLICY_FILE, help="Path to license_ci_policy.json.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON audit report.")
     args = parser.parse_args()
 
     if args.policy_only:
-        report, npm_pkgs, py_pkgs = run_full_compliance_audit(
-            root=ROOT,
-            policy_path=args.policy,
-            skip_npm=args.skip_npm,
-        )
+        report, _, _ = run_full_compliance_audit(root=ROOT, policy_path=args.policy, skip_npm=args.skip_npm)
         if args.json:
             print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
         elif not report.ok:

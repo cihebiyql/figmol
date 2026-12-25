@@ -167,7 +167,12 @@ export const studioApi = {
     note?: string;
     starred?: boolean;
   }) => apiJson<{ ok: boolean; entry: any }>('/api/triage/ledger', { method: 'POST', body: JSON.stringify(body) }),
-  exportShortlistFasta: async (body: { folder?: string | null; only_accepted_or_starred?: boolean; top_n?: number }): Promise<string> => {
+  exportShortlistFasta: async (body: {
+    folder?: string | null;
+    anchor_residues?: string[];
+    only_accepted_or_starred?: boolean;
+    top_n?: number;
+  }): Promise<string> => {
     const resp = await fetch('/api/batch/triage-fasta', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -178,6 +183,23 @@ export const studioApi = {
   },
   diffInteractions: (variant_path_or_id: string) =>
     apiJson<any>('/api/interactions/diff', { method: 'POST', body: JSON.stringify({ variant_path_or_id }) }),
+  overlayDiff3d: (variant_path_or_id: string) =>
+    apiJson<StudioStatePayload>('/api/diff/overlay-3d', {
+      method: 'POST',
+      body: JSON.stringify({ variant_path_or_id }),
+    }),
+  clearDiff3d: () => apiJson<StudioStatePayload>('/api/diff/clear-3d', { method: 'POST' }),
+  switchAssembly: (mode: 'asu' | 'bioassembly') =>
+    apiJson<StudioStatePayload>('/api/assembly', { method: 'POST', body: JSON.stringify({ mode }) }),
+  exportPptx: async (figure_png_base64: string, stem = 'figmol_slides'): Promise<Blob> => {
+    const resp = await fetch('/api/export-pptx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ figure_png_base64, stem }),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.blob();
+  },
   updateLayout2dOverride: (node_id: string, x: number, y: number) =>
     apiJson<StudioStatePayload>('/api/layout2d-override', { method: 'POST', body: JSON.stringify({ node_id, x, y }) }),
   importLayout2dOverrides: (overrides: Record<string, { x: number; y: number }>) =>

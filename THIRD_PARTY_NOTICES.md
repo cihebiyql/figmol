@@ -3,7 +3,7 @@
 FigMOL Studio is licensed under the MIT License (see [LICENSE](./LICENSE)).
 This file is auto-generated and CI-enforced via `packaging/collect_third_party_notices.py --check` against `packaging/license_ci_policy.json` (schema `1.0.0`, audit date `2026-12-25`).
 
-> Zero GPL / AGPL / Academic-NonCommercial / Proprietary runtime dependencies are permitted. Any violation fails CI immediately.
+> Zero GPL / AGPL / Academic-NonCommercial / Proprietary dependencies are permitted anywhere in Python runtime or npm lockfiles. Any violation fails CI immediately.
 
 ---
 
@@ -5809,22 +5809,22 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## 2. Python Runtime Dependencies (Installed Separately via PyPI)
 
-| Package | Version | License | Project URL |
+| Package | Specifier | License | Project URL |
 | :--- | :--- | :--- | :--- |
-| `fastapi` | `0.168.4` | MIT | https://github.com/fastapi/fastapi |
-| `gemmi` | `0.7.5` | MPL-2.0 (unmodified external wheel dependency) | https://github.com/project-gemmi/gemmi |
-| `httpx` | `0.29.0` | BSD-3-Clause | https://github.com/encode/httpx/blob/master/CHANGELOG.md |
-| `mcp` | `2.4.1` | MIT | https://modelcontextprotocol.io |
-| `numpy` | `2.5.5` | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://numpy.org |
-| `pillow` | `13.0.0` | MIT-CMU | https://pillow.readthedocs.io/en/stable/releasenotes/index.html |
-| `playwright` | `1.66.1` | Apache-2.0 | https://github.com/Microsoft/playwright-python |
-| `pydantic` | `2.14.4` | MIT | https://github.com/pydantic/pydantic |
-| `PyYAML` | `6.0.5` | MIT | https://pyyaml.org/ |
-| `rdkit` | `2026.9.3` | BSD-3-Clause | https://github.com/kuelumbus/rdkit-pypi |
-| `rich` | `15.0.0` | MIT | https://rich.readthedocs.io/en/latest/ |
-| `scipy` | `1.18.1` | BSD-3-Clause | https://scipy.org/ |
-| `typer` | `0.29.5` | MIT | https://github.com/fastapi/typer |
-| `uvicorn` | `0.58.0` | BSD-3-Clause | https://github.com/Kludex/uvicorn/releases |
+| `fastapi` | `>=0.115.0` | MIT | https://github.com/fastapi/fastapi |
+| `gemmi` | `>=0.7.0` | MPL-2.0 (unmodified external wheel dependency) | https://github.com/project-gemmi/gemmi |
+| `httpx` | `>=0.27.0` | BSD-3-Clause | https://github.com/encode/httpx/blob/master/CHANGELOG.md |
+| `mcp` | `>=1.26.0` | MIT | https://modelcontextprotocol.io |
+| `numpy` | `>=1.26.0` | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://numpy.org |
+| `pillow` | `>=10.3.0` | MIT-CMU | https://pillow.readthedocs.io/en/stable/releasenotes/index.html |
+| `playwright` | `>=1.45.0` | Apache-2.0 | https://github.com/Microsoft/playwright-python |
+| `pydantic` | `>=2.7.0` | MIT | https://github.com/pydantic/pydantic |
+| `pyyaml` | `>=6.0.1` | MIT | https://pyyaml.org/ |
+| `rdkit` | `>=2024.9.1` | BSD-3-Clause | https://github.com/kuelumbus/rdkit-pypi |
+| `rich` | `>=13.7.0` | MIT | https://rich.readthedocs.io/en/latest/ |
+| `scipy` | `>=1.12.0` | BSD-3-Clause | https://scipy.org/ |
+| `typer` | `>=0.12.0` | MIT | https://github.com/fastapi/typer |
+| `uvicorn` | `>=0.30.0` | BSD-3-Clause | https://github.com/Kludex/uvicorn/releases |
 
 > **License & IP Compatibility Note**: All bundled frontend assets and Python dependencies use permissive OSI-approved licenses (MIT, BSD, Apache-2.0, ISC, 0BSD, MIT-CMU, PSF-2.0, CC0-1.0, CC-BY-4.0) or policy-approved unmodified weak-copyleft wheels (`gemmi` MPL-2.0; optional `mdanalysis>=2.8.0` LGPL-3.0+, `propka` LGPL-2.1, `mdtraj` LGPL-2.1+, `openmm` MIT/LGPL). No GPL/AGPL/non-commercial dependencies are required or permitted.
 

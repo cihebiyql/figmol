@@ -929,3 +929,144 @@ def test_gate8_duplicate_ligand_selection_cache_eviction_and_safe_html_table(tmp
     assert "safe_child_path" in Path(mcp_mod.__file__).read_text(encoding="utf-8")
     with pytest.raises(ValueError):
         validate_safe_stem("../escape")
+
+
+def test_gate9_v04_diff3d_bioassembly_and_pptx(tmp_path: Path):
+    """v0.4.0: 3D Δ-Diff overlay + ΔΔSASA surface, ASU vs BioAssembly 1 toggle, zero-dep editable .pptx & 18 MCP tools."""
+    import base64
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    import gemmi
+    from PIL import Image
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache")
+    eng.open_structure(str(BENCH / "1M17.cif"), template_id="T2_pocket_2d_split")
+
+    # 1. Create a slightly shifted variant of 1M17 so Δ-Diff has real gained/lost/shifted contacts & ΔΔSASA
+    st_var = gemmi.read_structure(str(BENCH / "1M17.cif"))
+    for ch in st_var[0]:
+        for res in ch:
+            if res.name == "AQ4":
+                for atom in res:
+                    atom.pos = gemmi.Position(atom.pos.x + 1.15, atom.pos.y - 0.65, atom.pos.z + 0.4)
+    var_path = tmp_path / "1M17_variant.cif"
+    st_var.make_mmcif_document().write_file(str(var_path))
+
+    diff_payload = eng.apply_diff_3d_overlay(str(var_path))
+    assert diff_payload["active_diff"] is not None
+    diff_contacts = diff_payload["active_diff"]["diff_contacts"]
+    assert len(diff_contacts) > 0
+    assert all(len(d.get("partner_coord", [])) == 3 and len(d.get("receptor_coord", [])) == 3 for d in diff_contacts)
+    mvs_txt = json.dumps(diff_payload["mvs_primary"])
+    assert "#059669" in mvs_txt or "#DC2626" in mvs_txt, "3D Δ-Diff tubes or ΔΔSASA surface colors missing from MVS"
+    assert "Δ-difference contact overlay" in diff_payload["methods_snippet"]
+    svg_diff, _ = eng.compose_svg_from_projections(projected_primary={})
+    assert "+Gained" in svg_diff and "−Lost" in svg_diff
+
+    # 2. Zero-dependency native editable .pptx (3 slides when active_diff is on, 2 slides when cleared)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (960, 540), (248, 250, 252)).save(img_buf, format="PNG")
+    png_bytes = img_buf.getvalue()
+
+    pptx_3 = eng.export_pptx_slide(png_bytes, out_path=tmp_path / "deck_with_diff.pptx")
+    with zipfile.ZipFile(io.BytesIO(pptx_3)) as zf:
+        names = set(zf.namelist())
+        assert {
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide3.xml",
+            "ppt/notesSlides/notesSlide1.xml",
+            "ppt/notesMasters/notesMaster1.xml",
+            "ppt/media/image1.png",
+        } <= names
+        for nm in names:
+            if nm.endswith(".xml") or nm.endswith(".rels"):
+                ET.fromstring(zf.read(nm))
+        # Strictly verify ECMA-376 <a:fmtScheme> minOccurs=3 rule (prevents MS PowerPoint repair dialog!)
+        theme_root = ET.fromstring(zf.read("ppt/theme/theme1.xml"))
+        ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+        for tag in ("fillStyleLst", "lnStyleLst", "effectStyleLst", "bgFillStyleLst"):
+            lst = theme_root.find(f".//a:{tag}", ns)
+            assert lst is not None and len(list(lst)) >= 3, f"ECMA-376 requires >=3 children in {tag}"
+        assert b"notesMaster" in zf.read("ppt/presentation.xml")
+        assert b"<a:tbl>" in zf.read("ppt/slides/slide2.xml")
+        assert b"DiffTable" in zf.read("ppt/slides/slide3.xml")
+
+    # Reject AlphaFold ID path traversal payloads before cache/HTTP access
+    with pytest.raises(ValueError, match="Invalid AlphaFold"):
+        eng.store.resolve_source("AF-../../evil")
+
+    cleared = eng.clear_diff_3d_overlay()
+    assert cleared["active_diff"] is None
+    pptx_2 = eng.export_pptx_slide(png_bytes)
+    with zipfile.ZipFile(io.BytesIO(pptx_2)) as zf:
+        names2 = set(zf.namelist())
+        assert "ppt/slides/slide2.xml" in names2 and "ppt/slides/slide3.xml" not in names2
+
+    # 3. Biological Assembly (ASU vs BioAssembly 1) expansion on a synthetic crystallographic homodimer
+    st_dim = gemmi.read_structure(str(BENCH / "1M17.cif"))
+    st_dim.assemblies.clear()
+    asm = gemmi.Assembly("1")
+    gen = gemmi.Assembly.Gen()
+    gen.chains = ["A"]
+    op1 = gemmi.Assembly.Operator()
+    op1.name = "1"
+    op1.transform = gemmi.Transform()
+    op2 = gemmi.Assembly.Operator()
+    op2.name = "2"
+    op2.transform = gemmi.Transform(gemmi.Mat33([[-1, 0, 0], [0, 1, 0], [0, 0, -1]]), gemmi.Vec3(80.0, 0.0, 0.0))
+    gen.operators.append(op1)
+    gen.operators.append(op2)
+    asm.generators.append(gen)
+    st_dim.assemblies.append(asm)
+    dim_cif = tmp_path / "synthetic_homodimer.cif"
+    st_dim.make_mmcif_document().write_file(str(dim_cif))
+
+    asu_view = eng.open_structure(str(dim_cif), template_id="T1_overview_inset")
+    assert asu_view["inspect"]["has_bioassembly"] is True
+    assert asu_view["inspect"]["bioassembly_chain_count"] == 2
+    assert asu_view["inspect"]["active_assembly_mode"] == "asu"
+    assert len([c for c in asu_view["inspect"]["chains"] if c["polymer_length"] > 0]) == 1
+
+    bio_view = eng.switch_assembly_mode("bioassembly")
+    assert bio_view["inspect"]["active_assembly_mode"] == "bioassembly"
+    assert len([c for c in bio_view["inspect"]["chains"] if c["polymer_length"] > 0]) == 2
+    assert "asm=bioassembly" in json.dumps(bio_view["mvs_primary"])
+    assert "BioAssembly 1" in bio_view["methods_snippet"]
+
+    back_asu = eng.switch_assembly_mode("asu")
+    assert back_asu["inspect"]["active_assembly_mode"] == "asu"
+    assert len([c for c in back_asu["inspect"]["chains"] if c["polymer_length"] > 0]) == 1
+
+    # 4. Token-protected FastAPI endpoints for v0.4.0 features
+    app = create_app(engine=eng, session_token="v04-tok")
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": "v04-tok"}
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+
+    assert client.post("/api/assembly", json={"mode": "bioassembly"}).status_code == 403
+    assert client.post("/api/diff/overlay-3d", json={"variant_path_or_id": str(var_path)}).status_code == 403
+    assert client.post("/api/export-pptx", json={"figure_png_base64": b64_png}).status_code == 403
+
+    r_asm = client.post("/api/assembly", json={"mode": "bioassembly"}, headers=hdr)
+    assert r_asm.status_code == 200 and r_asm.json()["inspect"]["active_assembly_mode"] == "bioassembly"
+    r_pptx = client.post("/api/export-pptx", json={"figure_png_base64": b64_png, "stem": "group_meeting"}, headers=hdr)
+    assert r_pptx.status_code == 200 and r_pptx.content[:4] == b"PK\x03\x04"
+
+    # 5. Verify 18 MCP tools registered (including new export_pptx_slide)
+    from figmol.mcp_server.server import build_mcp_server
+
+    mcp = build_mcp_server(default_engine=eng)
+    tool_names = set(mcp._tool_manager._tools.keys())
+    assert len(tool_names) >= 18
+    assert {"export_pptx_slide", "lint_structure", "compare_interactions", "assess_developability", "compile_peptide_cofold"} <= tool_names
+
+    # 6. Chirality regression guard: canonical L-protein (1M17) has 0 chirality inversions, and real D-Ala (1CWA:C:DAL1) is 'D'!
+    cpx_1m17 = eng.store.load(str(BENCH / "1M17.cif"))
+    assert len(cpx_1m17.chirality_warnings) == 0, f"False chirality warnings on canonical L-protein: {cpx_1m17.chirality_warnings[:3]}"
+    cpx_1cwa = eng.store.load(str(BENCH / "1CWA.cif"))
+    dal1 = cpx_1cwa.lookup_residue("C", 1)
+    assert dal1 is not None and dal1.resname == "DAL" and dal1.chirality == "D"
+    assert len(cpx_1cwa.chirality_warnings) == 0

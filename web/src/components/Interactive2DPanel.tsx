@@ -972,9 +972,26 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
                     <g
                       key={n.id}
                       className="cursor-pointer"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setDragNode({
+                          id: n.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: n.x,
+                          origY: n.y,
+                          curX: n.x,
+                          curY: n.y,
+                          moved: false,
+                          mode: 'ppi',
+                        });
+                      }}
                       onMouseEnter={() => onHoverResidue?.({ chain: n.chain, authSeq: n.auth_seq, icode: ic })}
                       onMouseLeave={() => onHoverResidue?.(null)}
-                      onClick={() => onFocusResidue(n.chain, n.auth_seq, coordLookup.get(`${n.chain}:${n.auth_seq}:${ic}`) ?? coordLookup.get(`${n.chain}:${n.auth_seq}`), ic)}
+                      onClick={() => {
+                        if (dragNode?.moved) return;
+                        onFocusResidue(n.chain, n.auth_seq, coordLookup.get(`${n.chain}:${n.auth_seq}:${ic}`) ?? coordLookup.get(`${n.chain}:${n.auth_seq}`), ic);
+                      }}
                     >
                       <rect
                         x={nx - 38}
@@ -1002,9 +1019,26 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
                     <g
                       key={n.id}
                       className="cursor-pointer"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setDragNode({
+                          id: n.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: n.x,
+                          origY: n.y,
+                          curX: n.x,
+                          curY: n.y,
+                          moved: false,
+                          mode: 'ppi',
+                        });
+                      }}
                       onMouseEnter={() => onHoverResidue?.({ chain: n.chain, authSeq: n.auth_seq, icode: ic })}
                       onMouseLeave={() => onHoverResidue?.(null)}
-                      onClick={() => onFocusResidue(n.chain, n.auth_seq, coordLookup.get(`${n.chain}:${n.auth_seq}:${ic}`) ?? coordLookup.get(`${n.chain}:${n.auth_seq}`), ic)}
+                      onClick={() => {
+                        if (dragNode?.moved) return;
+                        onFocusResidue(n.chain, n.auth_seq, coordLookup.get(`${n.chain}:${n.auth_seq}:${ic}`) ?? coordLookup.get(`${n.chain}:${n.auth_seq}`), ic);
+                      }}
                     >
                       <title>{`${n.label} · ΔSASA ${n.buried_sasa_a2 ?? 0} Å²`}</title>
                       <rect

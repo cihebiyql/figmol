@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+HEX_COLOR_RE = r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
 
 JOURNAL_PALETTES: dict[str, dict[str, str]] = {
     "nature_clean": {
@@ -145,10 +147,10 @@ class PostprocessingSpec(BaseModel):
     ssao_intensity: float = Field(default=0.75, ge=0.0, le=2.0)
     outline_enabled: bool = True
     outline_scale: float = Field(default=1.0, ge=0.0, le=4.0)
-    outline_color: str = "#1E293B"
+    outline_color: str = Field(default="#1E293B", pattern=HEX_COLOR_RE)
     shadow_enabled: bool = True
     goodsell_mode: bool = False
-    background: str = "#FFFFFF"
+    background: str = Field(default="#FFFFFF", pattern=HEX_COLOR_RE)
     transparent_3d: bool = True
     camera_mode: Literal["perspective", "orthographic"] = "perspective"
     clip_near: float = Field(default=0.0, ge=0.0, le=85.0)
@@ -162,7 +164,7 @@ class CustomSelectionSpec(BaseModel):
     name: str
     residues: list[str] = Field(default_factory=list)  # e.g. ["A:766", "A:769"]
     representation: Literal["ball_and_stick", "licorice", "surface", "cartoon", "spacefill"] = "ball_and_stick"
-    color: str = "#F59E0B"
+    color: str = Field(default="#F59E0B", pattern=HEX_COLOR_RE)
     opacity: float = Field(default=1.0, ge=0.05, le=1.0)
     visible: bool = True
 
@@ -176,7 +178,7 @@ class CustomMeasurementSpec(BaseModel):
     label2: str
     coord2: list[float] = Field(min_length=3, max_length=3)
     distance: float
-    color: str = "#E11D48"
+    color: str = Field(default="#E11D48", pattern=HEX_COLOR_RE)
 
 
 class LayerStyleSpec(BaseModel):
@@ -203,10 +205,21 @@ class LayerStyleSpec(BaseModel):
     show_glycans: bool = True
     show_context_chains: bool = True
     color_by_plddt: bool = False
-    receptor_color: str | None = None
-    partner_color: str | None = None
+    receptor_color: str | None = Field(default=None, pattern=HEX_COLOR_RE)
+    partner_color: str | None = Field(default=None, pattern=HEX_COLOR_RE)
     hidden_chains: list[str] = Field(default_factory=list)
     chain_colors: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("chain_colors")
+    @classmethod
+    def _validate_chain_colors(cls, v: dict[str, str]) -> dict[str, str]:
+        import re
+
+        pat = re.compile(HEX_COLOR_RE)
+        for ch, col in v.items():
+            if not pat.match(col):
+                raise ValueError(f"Invalid hex color '{col}' for chain '{ch}'.")
+        return v
     highlight_residues: list[str] = Field(default_factory=list)
     custom_selections: list[CustomSelectionSpec] = Field(default_factory=list)
     custom_measurements: list[CustomMeasurementSpec] = Field(default_factory=list)

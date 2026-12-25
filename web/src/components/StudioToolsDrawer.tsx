@@ -25,6 +25,8 @@ interface Props {
   benchmarks: Array<{ name: string; path: string }>;
   onFocusResidue: (chain: string, authSeq: number, coord?: [number, number, number]) => void;
   onHighlightResidues: (residues: string[], label: string) => void;
+  onStateChange?: (next: StudioStatePayload) => void;
+  onFlash?: (msg: string) => void;
   onClose: () => void;
 }
 
@@ -36,6 +38,8 @@ export function StudioToolsDrawer({
   benchmarks,
   onFocusResidue,
   onHighlightResidues,
+  onStateChange,
+  onFlash,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<StudioToolTab>(initialTab);
@@ -105,11 +109,12 @@ export function StudioToolsDrawer({
 
   const downloadFile = (filename: string, text: string, mime = 'text/plain;charset=utf-8') => {
     const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(a.href);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const runLint = async () => {
@@ -133,6 +138,40 @@ export function StudioToolsDrawer({
       setDiffRes(await studioApi.diffInteractions(t));
     } catch (e: any) {
       setErr(e?.message || 'Diff failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyDiff3D = async (targetOverride?: string) => {
+    const t = (targetOverride ?? diffTarget).trim();
+    if (!t) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const next = await studioApi.overlayDiff3d(t);
+      onStateChange?.(next);
+      onFlash?.(
+        lang === 'zh'
+          ? '已在 3D 画布叠加红减绿增差分管柱与 ΔΔSASA 热图表面'
+          : 'Overlaid 3D red-lost / green-gained diff tubes + ΔΔSASA surface heatmap',
+      );
+    } catch (e: any) {
+      setErr(e?.message || '3D Diff overlay failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearDiff3D = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      const next = await studioApi.clearDiff3d();
+      onStateChange?.(next);
+      onFlash?.(lang === 'zh' ? '已清除 3D 差分视图，恢复常规显示' : 'Cleared 3D Δ-Diff overlay');
+    } catch (e: any) {
+      setErr(e?.message || 'Failed to clear 3D diff');
     } finally {
       setBusy(false);
     }
@@ -376,16 +415,67 @@ export function StudioToolsDrawer({
                     </div>
                   </div>
                 </div>
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    data-testid="btn-diff-overlay-3d"
+                    disabled={busy || !diffTarget.trim()}
+                    onClick={() => void applyDiff3D()}
+                    className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40 cursor-pointer transition"
+                  >
+                    {lang === 'zh' ? '在 3D 画布叠加红减绿增 + ΔΔSASA 热图' : 'Overlay Red/Green Δ-Diff + ΔΔSASA in 3D'}
+                  </button>
+                  {state.active_diff && (
+                    <button
+                      data-testid="btn-diff-clear-3d"
+                      disabled={busy}
+                      onClick={() => void clearDiff3D()}
+                      className="px-2.5 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold cursor-pointer transition"
+                    >
+                      {lang === 'zh' ? '清除 3D' : 'Clear 3D'}
+                    </button>
+                  )}
                   <button
                     onClick={() => downloadFile('delta_interactions.svg', diffRes.delta_svg, 'image/svg+xml')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-200 text-[11px] font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white border border-slate-200 hover:border-sky-400 text-[11px] font-semibold cursor-pointer"
                   >
-                    <Download className="w-3 h-3" /> {lang === 'zh' ? '导出 Δ-互作矢量 SVG' : 'Export Δ-SVG'}
+                    <Download className="w-3 h-3" /> SVG
                   </button>
                 </div>
+                {diffRes.diff_contacts && diffRes.diff_contacts.length > 0 && (
+                  <div className="space-y-1 max-h-40 overflow-y-auto">
+                    {diffRes.diff_contacts.slice(0, 12).map((dc: any, idx: number) => (
+                      <button
+                        key={idx}
+                        onClick={() => onFocusResidue(dc.receptor_chain, dc.receptor_auth_seq, dc.receptor_coord)}
+                        className="w-full text-left px-2 py-1.5 rounded-lg border border-slate-200 hover:border-sky-400 bg-white flex items-center justify-between text-[10.5px] cursor-pointer"
+                      >
+                        <span className="font-medium text-slate-800 truncate">
+                          <span
+                            className={`inline-block px-1 py-0.2 rounded font-bold mr-1 text-[9.5px] ${
+                              dc.status === 'gained'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : dc.status === 'lost'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : dc.status === 'mutated'
+                                    ? 'bg-violet-100 text-violet-800'
+                                    : dc.status === 'strengthened'
+                                      ? 'bg-sky-100 text-sky-800'
+                                      : dc.status === 'weakened'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {dc.status}
+                          </span>
+                          {dc.partner_label}.{dc.partner_atom} ↔ {dc.receptor_label}.{dc.receptor_atom}
+                        </span>
+                        <span className="text-slate-500 shrink-0 ml-1">{dc.kind}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div
-                  className="border border-slate-200 rounded-xl p-1.5 bg-white overflow-x-auto"
+                  className="border border-slate-200 rounded-xl p-1.5 bg-white overflow-x-auto [&_svg]:w-full [&_svg]:h-auto"
                   dangerouslySetInnerHTML={{ __html: diffRes.delta_svg }}
                 />
               </div>
@@ -608,7 +698,7 @@ export function StudioToolsDrawer({
                   <input
                     value={ketcherSmiles}
                     onChange={(e) => setKetcherSmiles(e.target.value)}
-                    placeholder={lang === 'zh' ? '或粘贴 Ketcher (Apache-2.0) 自定义单体 SMILES' : 'Or paste custom Ketcher SMILES'}
+                    placeholder={lang === 'zh' ? '粘贴自定义单体 SMILES（可从 Ketcher / PubChem 复制）' : 'Paste monomer SMILES (copy from Ketcher / PubChem)'}
                     className="flex-1 px-2 py-1 rounded border border-slate-200 text-[10.5px] font-mono"
                   />
                   <button

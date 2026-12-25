@@ -210,6 +210,10 @@ class CanonicalComplex:
     default_partner_auth_seq: int | None = None
     default_partner_icode: str = ""
     model_count: int = 1
+    has_bioassembly: bool = False
+    bioassembly_id: str | None = None
+    bioassembly_chain_count: int = 0
+    active_assembly_mode: str = "asu"  # asu | bioassembly
     confidence_metrics: dict[str, Any] = field(default_factory=dict)
     pae_matrix: list[list[float]] | None = None
     pae_validation: dict[str, Any] = field(default_factory=dict)
@@ -243,6 +247,10 @@ class CanonicalComplex:
             "default_partner_auth_seq": self.default_partner_auth_seq,
             "partner_kind": self.partner_kind,
             "model_count": self.model_count,
+            "has_bioassembly": self.has_bioassembly,
+            "bioassembly_id": self.bioassembly_id,
+            "bioassembly_chain_count": self.bioassembly_chain_count,
+            "active_assembly_mode": self.active_assembly_mode,
             "plddt_detected": self.plddt_detected,
             "confidence_metrics": self.confidence_metrics,
             "has_pae": self.pae_matrix is not None,
@@ -353,9 +361,10 @@ def _check_chirality(res: gemmi.Residue) -> str:
     v2 = np.array([c_atom.pos.x, c_atom.pos.y, c_atom.pos.z]) - ca
     v3 = np.array([cb_atom.pos.x, cb_atom.pos.y, cb_atom.pos.z]) - ca
     vol = float(np.dot(np.cross(v1, v2), v3))
-    if vol < -0.5:
-        return "L"
+    # Right-handed CORN rule: det([N-CA, C-CA, CB-CA]) > 0 (~+2.4 A^3) for L-amino acids, < 0 (~-2.4 A^3) for D-amino acids.
     if vol > 0.5:
+        return "L"
+    if vol < -0.5:
         return "D"
     return "unknown"
 
@@ -607,12 +616,20 @@ class StructureStore:
             resp.raise_for_status()
             cached.write_bytes(resp.content)
             return cached.resolve()
-        # AlphaFold DB prefix AF-<UniProt> (query official EBI prediction API dynamically so v6+ never breaks!)
+        # AlphaFold DB prefix AF-<UniProt> (strict regex + official EBI host verification prevents path traversal / SSRF!)
         if raw.upper().startswith("AF-"):
-            uid = raw.upper().split("-")[1]
-            cached = self.cache_dir / f"AF-{uid}.cif"
+            import re
+            from urllib.parse import urlparse
+
+            parts = raw.upper().split("-")
+            uid = parts[1] if len(parts) >= 2 else ""
+            if not re.fullmatch(r"[A-Z0-9]{4,16}", uid):
+                raise ValueError(f"Invalid AlphaFold UniProt ID format: '{raw}'. Expected AF-<UniProtAccession>.")
+            cached = (self.cache_dir / f"AF-{uid}.cif").resolve()
+            if cached.parent != self.cache_dir.resolve():
+                raise ValueError(f"Refused cache path escape for AlphaFold ID '{raw}'.")
             if cached.exists():
-                return cached.resolve()
+                return cached
             if self.offline:
                 raise RuntimeError(
                     f"Offline mode is enabled (FIGMOL_OFFLINE=1); refused network download for AlphaFold ID '{raw}'."
@@ -622,19 +639,25 @@ class StructureStore:
             entries = api_resp.json()
             if not isinstance(entries, list) or not entries or "cifUrl" not in entries[0]:
                 raise FileNotFoundError(f"AlphaFold DB API returned no cifUrl for UniProt ID '{uid}'.")
-            cif_resp = httpx.get(entries[0]["cifUrl"], timeout=30.0, follow_redirects=True)
+            cif_url = str(entries[0]["cifUrl"])
+            parsed_url = urlparse(cif_url)
+            if parsed_url.scheme != "https" or parsed_url.hostname not in {"alphafold.ebi.ac.uk", "www.alphafold.ebi.ac.uk"}:
+                raise ValueError(f"Refused untrusted AlphaFold download host: {cif_url}")
+            cif_resp = httpx.get(cif_url, timeout=30.0, follow_redirects=False)
             cif_resp.raise_for_status()
             cached.write_bytes(cif_resp.content)
-            return cached.resolve()
+            return cached
         raise FileNotFoundError(f"Structure not found locally and not a recognized PDB/AF ID: {path_or_id}")
 
-    def load(self, path_or_id: str) -> CanonicalComplex:
+    def load(self, path_or_id: str, assembly_mode: str = "asu") -> CanonicalComplex:
+        mode_norm = "bioassembly" if str(assembly_mode).strip().lower() in ("bioassembly", "bio", "assembly", "1") else "asu"
         path = self.resolve_source(path_or_id)
         data = path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
-        if sha in self._mem:
-            self._mem.move_to_end(sha)
-            return self._mem[sha]
+        cache_key = f"{sha}:{mode_norm}"
+        if cache_key in self._mem:
+            self._mem.move_to_end(cache_key)
+            return self._mem[cache_key]
 
         st = gemmi.read_structure(str(path))
         if len(st) == 0:
@@ -644,6 +667,61 @@ class StructureStore:
         while len(st) > 1:
             del st[1]
         st.setup_entities()
+
+        # Inspect crystallographic Biological Assembly 1 metadata before optional expansion
+        has_bioassembly = False
+        bioassembly_id: str | None = None
+        bioassembly_chain_count = 0
+        chosen_asm: gemmi.Assembly | None = None
+        asu_poly_chains = [ch for ch in st[0] if len(ch.get_polymer()) > 0]
+        if st.assemblies:
+            chosen_asm = next((a for a in st.assemblies if a.name == "1"), st.assemblies[0])
+            bioassembly_id = str(chosen_asm.name or "1")
+            poly_subchains = {
+                ch.name: {r.subchain for r in ch.get_polymer() if r.subchain}
+                for ch in asu_poly_chains
+            }
+            max_ops = 1
+            est_chains = 0
+            for g in chosen_asm.generators:
+                n_ops = max(1, len(g.operators))
+                max_ops = max(max_ops, n_ops)
+                if g.chains:
+                    matched = [c for c in asu_poly_chains if c.name in g.chains]
+                elif g.subchains:
+                    g_sub = set(g.subchains)
+                    matched = [c for c in asu_poly_chains if (poly_subchains.get(c.name) or set()) & g_sub]
+                else:
+                    matched = asu_poly_chains
+                est_chains += len(matched) * n_ops
+            bioassembly_chain_count = est_chains
+            asu_heavy = sum(
+                1 for ch in st[0] for r in ch if not r.is_water() for a in r if not a.element.is_hydrogen
+            )
+            # Only offer BioAssembly toggle when it genuinely differs from ASU and stays within interactive atom budget
+            if (max_ops > 1 or (est_chains > 0 and est_chains != len(asu_poly_chains))) and (asu_heavy * max_ops <= 60_000):
+                has_bioassembly = True
+
+        active_assembly_mode = "asu"
+        if mode_norm == "bioassembly":
+            if chosen_asm is None or not has_bioassembly:
+                active_assembly_mode = "asu"
+            else:
+                expanded_model = gemmi.make_assembly(chosen_asm, st[0], gemmi.HowToNameCopiedChain.AddNumber)
+                exp_heavy = sum(
+                    1 for ch in expanded_model for r in ch if not r.is_water() for a in r if not a.element.is_hydrogen
+                )
+                if exp_heavy > 60_000:
+                    raise ValueError(
+                        f"BioAssembly {bioassembly_id} exceeds interactive 60,000-atom cap ({exp_heavy:,} heavy atoms)."
+                    )
+                st[0] = expanded_model
+                st.connections.clear()
+                st.assign_label_seq_id()
+                st.setup_entities()
+                st.assign_subchains()
+                active_assembly_mode = "bioassembly"
+
         model = st[0]
 
         title = st.info["_struct.title"] if "_struct.title" in st.info else path.stem  # noqa: SIM401
@@ -773,13 +851,14 @@ class StructureStore:
         all_covalent = covalent_bonds + repaired_cyclic + repaired_warheads
 
         # Write normalized/repaired mmCIF strictly to internal cache (original user file is NEVER modified)
-        served_cif = self.cache_dir / f"{sha[:16]}_served.cif"
+        cif_tag = "_bioasm_served.cif" if active_assembly_mode == "bioassembly" else "_served.cif"
+        served_cif = self.cache_dir / f"{sha[:16]}{cif_tag}"
         repaired_all = repaired_cyclic + repaired_warheads
         if repaired_all:
             repaired_st = _inject_repaired_connections(st, repaired_all)
             repaired_st.make_mmcif_document().write_file(str(served_cif))
             st_for_use = repaired_st
-        elif path.suffix.lower() not in {".cif", ".mmcif"} or model_count > 1:
+        elif active_assembly_mode == "bioassembly" or path.suffix.lower() not in {".cif", ".mmcif"} or model_count > 1:
             st.make_mmcif_document().write_file(str(served_cif))
             st_for_use = st
         else:
@@ -1138,6 +1217,10 @@ class StructureStore:
             default_partner_auth_seq=default_partner_auth_seq,
             default_partner_icode=default_partner_icode,
             model_count=model_count,
+            has_bioassembly=has_bioassembly,
+            bioassembly_id=bioassembly_id,
+            bioassembly_chain_count=bioassembly_chain_count,
+            active_assembly_mode=active_assembly_mode,
             partner_kind=partner_kind,
             plddt_detected=plddt_detected,
             plddt_scale_100=plddt_scale_100,
@@ -1155,7 +1238,7 @@ class StructureStore:
                 cpx.confidence_metrics["ipsae_computed"] = computed["ipsae"]
                 cpx.confidence_metrics["lis"] = computed["lis"]
                 cpx.confidence_metrics["pdockq2"] = computed["pdockq2"]
-        self._mem[sha] = cpx
+        self._mem[cache_key] = cpx
         while len(self._mem) > self._max_mem:
             self._mem.popitem(last=False)
         return cpx

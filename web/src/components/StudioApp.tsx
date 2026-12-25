@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   Upload,
@@ -8,37 +8,25 @@ import {
   Undo2,
   Redo2,
   RotateCcw,
-  Check,
   Copy,
   X,
+  Bookmark,
   BookmarkPlus,
-  Terminal,
   AlertTriangle,
   ShieldCheck,
   FolderSearch,
   Globe,
-  FileCode2,
   Loader2,
   SlidersHorizontal,
   GitCompareArrows,
   Camera,
-  Crosshair,
-  Maximize2,
-  Bookmark,
-  Box,
   Trash2,
   Table2,
-  Ruler,
   Lock,
   Unlock,
   Keyboard,
   History,
-  Images,
-  Tag,
-  Atom,
-  Pencil,
-  RefreshCw,
-  Pin,
+  Layers,
 } from 'lucide-react';
 import { studioApi } from '../api/client';
 import { MolstarCore } from '../viewport/MolstarCore';
@@ -54,338 +42,32 @@ import {
 import { InteractiveLabelOverlay } from './VectorOverlayStage';
 import { Interactive2DPanel } from './Interactive2DPanel';
 import { SequenceStrip } from './SequenceStrip';
-import { BatchTriageDrawer } from './BatchTriageDrawer';
 import { AppearanceDrawer } from './AppearanceDrawer';
-import { StudioToolsDrawer, StudioToolTab } from './StudioToolsDrawer';
+import type { StudioToolTab } from './StudioToolsDrawer';
+import {
+  DEFAULT_MOD_GOAL,
+  IS_MAC,
+  Lang,
+  QUICK_PROMPTS,
+  SHORTCUT_KEY,
+  STRINGS,
+  TemplateThumb,
+  isDarkHex,
+  templateThumbKind,
+} from './i18n';
+import { ExportDrawer } from './ExportDrawer';
+import { OverviewPipCard } from './OverviewPipCard';
+import { ResidueActionBar } from './ResidueActionBar';
+import { ViewportHud } from './ViewportHud';
+
+const BatchTriageDrawer = lazy(() =>
+  import('./BatchTriageDrawer').then((m) => ({ default: m.BatchTriageDrawer })),
+);
+const StudioToolsDrawer = lazy(() =>
+  import('./StudioToolsDrawer').then((m) => ({ default: m.StudioToolsDrawer })),
+);
 
 type ActiveDrawer = null | 'import' | 'style' | 'templates' | 'science' | 'triage' | 'studio' | 'export';
-
-
-const IS_MAC =
-  typeof navigator !== 'undefined' &&
-  /Mac|iPhone|iPad/i.test((navigator as any).userAgentData?.platform || navigator.userAgent);
-const SHORTCUT_KEY = IS_MAC ? '⌘K' : 'Ctrl+K';
-
-const QUICK_PROMPTS: Array<{ zh: string; en: string }> = [
-  { zh: '切换为 T2 3D+2D 双拼', en: 'Switch to T2 3D+2D split' },
-  { zh: '结合表位表面', en: 'Epitope footprint surface' },
-  { zh: '疏水表面 不透明度 0.9', en: 'Hydrophobic surface, opacity 0.9' },
-  { zh: '隐藏水分子', en: 'Hide waters' },
-  { zh: '色盲友好配色', en: 'Colorblind-safe palette' },
-  { zh: '600 DPI 顶刊印刷', en: '600 DPI print' },
-];
-
-type Lang = 'zh' | 'en';
-
-/** Default modification-advisor goal per UI language (swapped on language switch while untouched). */
-const DEFAULT_MOD_GOAL: Record<Lang, string> = { zh: '半衰期延长', en: 'Extend half-life' };
-
-/** Every user-visible StudioApp string, so switching to EN leaves zero Chinese behind. */
-const STRINGS = {
-  zh: {
-    open: '打开',
-    openedAs: (f: string, t: string) => `已载入 ${f} · ${t}`,
-    openFailed: (m: string) => `打开失败: ${m}`,
-    dropLoaded: (f: string) => `已拖入加载 ${f}`,
-    importFailed: (m: string) => `导入失败: ${m}`,
-    nlFailed: (m: string) => `指令执行失败: ${m}`,
-    nlApplied: '已应用口语化指令',
-    initHint: (m: string) => `初始化提示: ${m}`,
-    renderHint: (m: string) => `渲染提示: ${m}`,
-    measureStartHint: (l: string) => `测距起点: ${l}，请点击第二个原子`,
-    measureFailed: (m: string) => `测距失败: ${m}`,
-    measureDone: (a: string, b: string, d: string) => `测距: ${a} ↔ ${b} = ${d} Å`,
-    copyFailed: (m: string) => `复制失败: ${m}`,
-    htmlFailed: (m: string) => `HTML 导出失败: ${m}`,
-    scriptFailed: (m: string) => `脚本导出失败: ${m}`,
-    exportFailed: (m: string) => `导出失败: ${m}`,
-    tplApplied: (n: string) => `已应用 ${n}`,
-    tplSaved: (p: string) => `已保存模板至 ${p}`,
-    alignOk: (r: string) => `已叠合对齐 · RMSD ${r} Å`,
-    alignFailed: (m: string) => `叠合失败: ${m}`,
-    clipboardBlocked: '剪贴板写入受限',
-    // Drawer titles
-    titleImport: '导入蛋白 / 多肽结构',
-    titleTemplates: '顶刊论文出图母版 (T1–T8)',
-    titleScience: '互作、透膜雷达与修饰顾问',
-    titleExport: '出版级导出 · 离线 HTML · MCP',
-    // Import drawer
-    pdbOrPath: 'PDB / AlphaFold ID 或本地路径',
-    pdbPlaceholder: '例如 1M17 / 5O45 / 本地 complex.cif 路径',
-    dropZone: '点击上传或直接拖拽 .cif / .pdb 到画布',
-    benchmarksTitle: '内置金标准算例（零等待实测）',
-    openArrow: '打开 →',
-    // Templates drawer
-    paletteTitle: '学术配色色板',
-    saveTplTitle: '把当前画风存为课题组 YAML 模板',
-    saveTplPlaceholder: '例如 lab_jmc_cyclic',
-    save: '保存',
-    // Science drawer
-    numbering: '残基编号体系',
-    numberingAuth: 'auth (论文)',
-    numberingLabel: 'label (AF3)',
-    modAdvisorTitle: '本地已验证多肽修饰库顾问',
-    modReadonly: (n: number) => `只读 · ${n} 条`,
-    modGoalPlaceholder: '优化目标：半衰期 / 口服 / 环化…',
-    modRisk: (r: string) => `风险: ${r}`,
-    boltzBtn: '一键生成 Boltz-2 修饰共折叠 YAML',
-    modEmpty: '点击 3D / 2D / 1D 中的任意残基，即可弹出界面体检与修饰推荐。',
-    // Export drawer
-    exportResTitle: '出版级分辨率 (透明 3D PNG + 同坐标 SVG)',
-    dpiCommon: '(常用)',
-    dpiPrint: '(顶刊印刷)',
-    methodsTitle: '论文 Methods 判据段落（自动对齐阈值）',
-    copy: '复制',
-    cliTitle: '等价无头 CLI 命令',
-    mcpTitle: '一键接入 WorkBuddy / Claude / Cursor MCP',
-    mcpComment: '# 自动安全写入 ~/.workbuddy/mcp.json',
-    // Scenes popover
-    scenes: '机位',
-    scenesTitle: '视觉机位书签',
-    sceneUpdate: '更新为当前视角',
-    sceneRename: '重命名',
-    sceneDelete: '删除机位',
-    sceneJump: '跳转到此机位',
-    sceneEmpty: '手动转到满意的角度后保存，即可像 PyMOL scene F1/F2 一样 1 键来回切换。',
-    sceneUpdated: (n: string) => `机位「${n}」已更新为当前视角`,
-    // Residue micro action bar
-    focus: '聚焦',
-    sticks: '棒状',
-    label: '标签',
-    modAdvisor: '修饰顾问',
-    measure: '测距',
-    close: '关闭',
-    sticksAdded: (r: string) => `已为 ${r} 创建棒状选区`,
-    labelShown: (r: string) => `已显示 ${r} 的 3D 标签`,
-    labelHidden: (r: string) => `已隐藏 ${r} 的 3D 标签`,
-    // Shortcuts & history
-    shortcutsTitle: '鼠标与键盘速查',
-    mouseTitle: '鼠标',
-    keyboardTitle: '键盘',
-    historyTitle: '操作记录',
-    historyEmpty: '暂无操作记录',
-    historyJump: '回到这一步',
-    undoTip: (r: string | null) => (r ? `撤销「${r}」(Ctrl+Z)` : '撤销 (Ctrl+Z)'),
-    redoTip: (r: string | null) => (r ? `重做「${r}」(Ctrl+Y)` : '重做 (Ctrl+Y)'),
-    duplicateLigandHint: '同链存在同名配体多个拷贝，已按残基编号区分',
-  },
-  en: {
-    open: 'Open',
-    openedAs: (f: string, t: string) => `Loaded ${f} · ${t}`,
-    openFailed: (m: string) => `Open failed: ${m}`,
-    dropLoaded: (f: string) => `Loaded ${f} by drag & drop`,
-    importFailed: (m: string) => `Import failed: ${m}`,
-    nlFailed: (m: string) => `Command failed: ${m}`,
-    nlApplied: 'Natural-language edit applied',
-    initHint: (m: string) => `Startup notice: ${m}`,
-    renderHint: (m: string) => `Render notice: ${m}`,
-    measureStartHint: (l: string) => `Measure start: ${l} — click a second atom`,
-    measureFailed: (m: string) => `Measurement failed: ${m}`,
-    measureDone: (a: string, b: string, d: string) => `Distance: ${a} ↔ ${b} = ${d} Å`,
-    copyFailed: (m: string) => `Copy failed: ${m}`,
-    htmlFailed: (m: string) => `HTML export failed: ${m}`,
-    scriptFailed: (m: string) => `Script export failed: ${m}`,
-    exportFailed: (m: string) => `Export failed: ${m}`,
-    tplApplied: (n: string) => `Applied ${n}`,
-    tplSaved: (p: string) => `Template saved to ${p}`,
-    alignOk: (r: string) => `Superposed · RMSD ${r} Å`,
-    alignFailed: (m: string) => `Superposition failed: ${m}`,
-    clipboardBlocked: 'Clipboard write blocked',
-    titleImport: 'Open Structure',
-    titleTemplates: 'Publication Templates (T1–T8)',
-    titleScience: 'Interactions, Radar & Mod Advisor',
-    titleExport: 'Export · Offline HTML · MCP',
-    pdbOrPath: 'PDB / AlphaFold ID or local path',
-    pdbPlaceholder: 'e.g. 1M17 / 5O45 / local complex.cif path',
-    dropZone: 'Click to upload, or drop a .cif / .pdb onto the canvas',
-    benchmarksTitle: 'Bundled gold-standard benchmarks (instant, offline)',
-    openArrow: 'Open →',
-    paletteTitle: 'Journal palettes',
-    saveTplTitle: 'Save current style as a lab YAML template',
-    saveTplPlaceholder: 'e.g. lab_jmc_cyclic',
-    save: 'Save',
-    numbering: 'Residue numbering',
-    numberingAuth: 'auth (paper)',
-    numberingLabel: 'label (AF3)',
-    modAdvisorTitle: 'Local verified peptide-modification advisor',
-    modReadonly: (n: number) => `read-only · ${n} entries`,
-    modGoalPlaceholder: 'Goal: half-life / oral / cyclization…',
-    modRisk: (r: string) => `risk: ${r}`,
-    boltzBtn: 'Generate Boltz-2 modified co-folding YAML',
-    modEmpty: 'Click any residue in 3D / 2D / 1D to get an interface risk check and modification advice.',
-    exportResTitle: 'Publication resolution (transparent 3D PNG + co-registered SVG)',
-    dpiCommon: '(standard)',
-    dpiPrint: '(print)',
-    methodsTitle: 'Methods paragraph (thresholds auto-synced)',
-    copy: 'Copy',
-    cliTitle: 'Equivalent headless CLI',
-    mcpTitle: 'Connect WorkBuddy / Claude / Cursor MCP',
-    mcpComment: '# Safely writes ~/.workbuddy/mcp.json',
-    scenes: 'Scenes',
-    scenesTitle: 'Visual scene bookmarks',
-    sceneUpdate: 'Update to current view',
-    sceneRename: 'Rename',
-    sceneDelete: 'Delete scene',
-    sceneJump: 'Jump to this scene',
-    sceneEmpty: 'Orbit to a view you like and save it — flip back any time, just like PyMOL scenes.',
-    sceneUpdated: (n: string) => `Scene "${n}" updated to the current view`,
-    focus: 'Focus',
-    sticks: 'Sticks',
-    label: 'Label',
-    modAdvisor: 'Mod Advisor',
-    measure: 'Measure',
-    close: 'Close',
-    sticksAdded: (r: string) => `Created a stick selection for ${r}`,
-    labelShown: (r: string) => `3D label for ${r} shown`,
-    labelHidden: (r: string) => `3D label for ${r} hidden`,
-    shortcutsTitle: 'Mouse & keyboard controls',
-    mouseTitle: 'Mouse',
-    keyboardTitle: 'Keyboard',
-    historyTitle: 'Action history',
-    historyEmpty: 'No actions recorded yet',
-    historyJump: 'Jump back to this step',
-    undoTip: (r: string | null) => (r ? `Undo "${r}" (Ctrl+Z)` : 'Undo (Ctrl+Z)'),
-    redoTip: (r: string | null) => (r ? `Redo "${r}" (Ctrl+Y)` : 'Redo (Ctrl+Y)'),
-    duplicateLigandHint: 'Multiple copies of the same ligand on one chain — distinguished by residue number',
-  },
-} as const;
-
-/** Map any template (built-in T1–T8 or custom YAML) onto a schematic archetype. */
-function templateThumbKind(id: string, layoutMode: string): string {
-  const m = /^T([1-8])\b/i.exec(id.trim());
-  const byId: Record<string, string> = {
-    '1': 'inset',
-    '2': 'split2d',
-    '3': 'esp',
-    '4': 'superpose',
-    '5': 'pae',
-    '6': 'cyclic',
-    '7': 'goodsell',
-    '8': 'single',
-  };
-  if (m && byId[m[1]]) return byId[m[1]];
-  const byMode: Record<string, string> = {
-    overview_inset: 'inset',
-    split_3d_2d: 'split2d',
-    split_3d_pae: 'pae',
-    superposition_compare: 'superpose',
-    cyclic_detail: 'cyclic',
-    single_3d: 'single',
-  };
-  return byMode[layoutMode] ?? 'single';
-}
-
-/** Crisp minimal inline schematics so every template card shows its panel layout at a glance. */
-function TemplateThumb({ kind, active }: { kind: string; active: boolean }) {
-  const frame = active ? '#0284C7' : '#CBD5E1';
-  const fill = active ? '#E0F2FE' : '#F1F5F9';
-  const ink = active ? '#0369A1' : '#94A3B8';
-  const box = (x: number, y: number, w: number, h: number, f = fill) => (
-    <rect x={x} y={y} width={w} height={h} rx={2.5} fill={f} stroke={frame} strokeWidth={1} />
-  );
-  return (
-    <svg viewBox="0 0 64 40" className="w-full h-[40px]" aria-hidden="true">
-      {kind === 'inset' && (
-        <>
-          {box(2, 2, 26, 36)}
-          {box(31, 2, 31, 36)}
-          <rect x={9} y={13} width={12} height={12} rx={1.5} fill="none" stroke={ink} strokeWidth={1.2} strokeDasharray="2,1.6" />
-          <circle cx={46} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
-        </>
-      )}
-      {kind === 'split2d' && (
-        <>
-          {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
-          <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
-          <circle cx={44} cy={14} r={3} fill="none" stroke={ink} strokeWidth={1.1} />
-          <circle cx={54} cy={25} r={3} fill="none" stroke={ink} strokeWidth={1.1} />
-          <line x1={46.5} y1={16.5} x2={51.5} y2={22.5} stroke={ink} strokeWidth={1} strokeDasharray="2,1.4" />
-        </>
-      )}
-      {kind === 'esp' && (
-        <>
-          {box(2, 2, 60, 36)}
-          <defs>
-            <linearGradient id="figmol-esp-thumb" x1="0" y1="0" x2="1" y2="0">
-              <stop offset="0%" stopColor="#DC2626" stopOpacity={active ? 0.85 : 0.45} />
-              <stop offset="50%" stopColor="#F8FAFC" />
-              <stop offset="100%" stopColor="#2563EB" stopOpacity={active ? 0.85 : 0.45} />
-            </linearGradient>
-          </defs>
-          <circle cx={32} cy={20} r={12} fill="url(#figmol-esp-thumb)" stroke={frame} strokeWidth={1} />
-        </>
-      )}
-      {kind === 'superpose' && (
-        <>
-          {box(2, 2, 60, 36)}
-          <circle cx={27} cy={20} r={11} fill="none" stroke={ink} strokeWidth={1.4} />
-          <circle cx={38} cy={20} r={11} fill="none" stroke={ink} strokeWidth={1.4} strokeDasharray="3,2" />
-        </>
-      )}
-      {kind === 'pae' && (
-        <>
-          {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
-          <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
-          {[0, 1, 2, 3].map((r) =>
-            [0, 1, 2, 3].map((c) => (
-              <rect
-                key={`${r}-${c}`}
-                x={37 + c * 6}
-                y={8 + r * 6}
-                width={5}
-                height={5}
-                fill={ink}
-                opacity={r === c ? 0.8 : 0.18 + 0.14 * Math.abs(r - c)}
-              />
-            )),
-          )}
-        </>
-      )}
-      {kind === 'cyclic' && (
-        <>
-          {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
-          <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
-          <circle cx={48} cy={20} r={8} fill="none" stroke={ink} strokeWidth={1.4} strokeDasharray="3.2,2.2" />
-        </>
-      )}
-      {kind === 'goodsell' && (
-        <>
-          {box(2, 2, 60, 36)}
-          {[
-            [24, 16, 6],
-            [33, 13, 5],
-            [40, 20, 6.5],
-            [28, 25, 5.5],
-            [36, 28, 4.5],
-          ].map(([cx, cy, r], i) => (
-            <circle key={i} cx={cx} cy={cy} r={r} fill={ink} opacity={0.22 + i * 0.09} stroke={frame} strokeWidth={0.9} />
-          ))}
-        </>
-      )}
-      {kind === 'single' && (
-        <>
-          {box(19, 2, 26, 36)}
-          <circle cx={32} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.5} />
-          <circle cx={32} cy={20} r={3.2} fill={ink} opacity={0.35} />
-        </>
-      )}
-    </svg>
-  );
-}
-
-/** Perceptual luminance test so overlays stay crisp on both porcelain and #0F172A canvases. */
-function isDarkHex(hex?: string | null): boolean {
-  if (!hex) return false;
-  const c = hex.replace('#', '').trim();
-  if (!/^[0-9a-fA-F]{6}$/.test(c)) return false;
-  const r = parseInt(c.slice(0, 2), 16) / 255;
-  const g = parseInt(c.slice(2, 4), 16) / 255;
-  const b = parseInt(c.slice(4, 6), 16) / 255;
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.45;
-}
 
 function mvsGeometryKey(mvs: Record<string, any> | undefined): string {
   if (!mvs) return '';
@@ -408,6 +90,7 @@ export function StudioApp() {
   const [pdbInput, setPdbInput] = useState('');
   const [saveName, setSaveName] = useState('');
   const [exportDpi, setExportDpi] = useState<number>(300);
+  const [recordingPct, setRecordingPct] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [modResult, setModResult] = useState<any | null>(null);
   const [modGoal, setModGoal] = useState(DEFAULT_MOD_GOAL.zh);
@@ -1068,98 +751,100 @@ export function StudioApp() {
     }
   };
 
+  const captureCompositeFigure = async (dpiTarget: number): Promise<{ dataUrl: string; svg: string }> => {
+    if (!state?.loaded || !primaryCoreRef.current) {
+      throw new Error('No loaded structure');
+    }
+    const scale = dpiTarget / (state.spec.layout.dpi || 300);
+    const totalW = Math.round((state.layout_pixels?.width ?? 1400) * scale);
+    const totalH = Math.round((state.layout_pixels?.height ?? 800) * scale);
+    const pBox = state.layout_pixels?.panels?.primary;
+    const oBox = state.layout_pixels?.panels?.overview;
+    const pW = pBox ? Math.round(pBox[2] * scale) : totalW;
+    const pH = pBox ? Math.round(pBox[3] * scale) : totalH;
+    const pX = pBox ? Math.round(pBox[0] * scale) : 0;
+    const pY = pBox ? Math.round(pBox[1] * scale) : 0;
+
+    const b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
+    const proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
+
+    let b64Ov: string | null = null;
+    let projOv: Record<string, number[]> | undefined;
+    let insetBoxPx: number[] | undefined;
+    if (oBox && state.mvs_overview && state.mvs_primary) {
+      const oW = Math.round(oBox[2] * scale);
+      const oH = Math.round(oBox[3] * scale);
+      const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
+      try {
+        mvsLoadingRef.current = true;
+        await primaryCoreRef.current.loadMVS(state.mvs_overview, state.spec.postprocessing, true, null);
+        b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
+        projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
+        const corners = Object.entries(projOv)
+          .filter(([k]) => k.startsWith('pocket_corner_'))
+          .map(([, v]) => v);
+        if (corners.length >= 2) {
+          const xs = corners.map((c) => c[0]);
+          const ys = corners.map((c) => c[1]);
+          const x0 = Math.max(8, Math.min(...xs) - 10);
+          const y0 = Math.max(8, Math.min(...ys) - 10);
+          const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
+          const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
+          insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
+        }
+      } finally {
+        await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
+        mvsLoadingRef.current = false;
+      }
+    }
+
+    const { svg } = await studioApi.computeOverlaySvg({
+      projected_primary: proj,
+      projected_overview: projOv,
+      inset_box_px: insetBoxPx,
+      dpi_override: dpiTarget,
+    });
+
+    const off = document.createElement('canvas');
+    off.width = totalW;
+    off.height = totalH;
+    const ctx = off.getContext('2d');
+    if (!ctx) throw new Error('2D canvas unavailable');
+    ctx.fillStyle = state.spec.postprocessing.background || '#FFFFFF';
+    ctx.fillRect(0, 0, totalW, totalH);
+    const loadImg = (src: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+    if (b64Ov && oBox) {
+      const imgOv = await loadImg(`data:image/png;base64,${b64Ov}`);
+      ctx.drawImage(imgOv, Math.round(oBox[0] * scale), Math.round(oBox[1] * scale), Math.round(oBox[2] * scale), Math.round(oBox[3] * scale));
+    }
+    const img3d = await loadImg(`data:image/png;base64,${b64}`);
+    ctx.drawImage(img3d, pX, pY, pW, pH);
+    const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const svgUrl = URL.createObjectURL(svgBlob);
+    try {
+      const imgSvg = await loadImg(svgUrl);
+      ctx.drawImage(imgSvg, 0, 0, totalW, totalH);
+    } finally {
+      URL.revokeObjectURL(svgUrl);
+    }
+    return { dataUrl: off.toDataURL('image/png'), svg };
+  };
+
   const handleDownload3DAndSvg = async () => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      // FIXED: state.layout_pixels is already computed at state.spec.layout.dpi (avoid 2x double-scaling at 600 DPI!)
-      const scale = exportDpi / (state.spec.layout.dpi || 300);
-      const totalW = Math.round((state.layout_pixels?.width ?? 1400) * scale);
-      const totalH = Math.round((state.layout_pixels?.height ?? 800) * scale);
-      const pBox = state.layout_pixels?.panels?.primary;
-      const oBox = state.layout_pixels?.panels?.overview;
-      const pW = pBox ? Math.round(pBox[2] * scale) : totalW;
-      const pH = pBox ? Math.round(pBox[3] * scale) : totalH;
-      const pX = pBox ? Math.round(pBox[0] * scale) : 0;
-      const pY = pBox ? Math.round(pBox[1] * scale) : 0;
-
-      // Project anchors through export-aspect-matched Camera so PNG and SVG align pixel-for-pixel!
-      const b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
-      const proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
-
-      // In T1_overview_inset, also render mvs_overview into Panel (a) so Panel (a) is NEVER blank white!
-      let b64Ov: string | null = null;
-      let projOv: Record<string, number[]> | undefined;
-      let insetBoxPx: number[] | undefined;
-      if (oBox && state.mvs_overview && state.mvs_primary) {
-        const oW = Math.round(oBox[2] * scale);
-        const oH = Math.round(oBox[3] * scale);
-        const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
-        try {
-          mvsLoadingRef.current = true;
-          await primaryCoreRef.current.loadMVS(state.mvs_overview, state.spec.postprocessing, true, null);
-          b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
-          projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
-          const corners = Object.entries(projOv)
-            .filter(([k]) => k.startsWith('pocket_corner_'))
-            .map(([, v]) => v);
-          if (corners.length >= 2) {
-            const xs = corners.map((c) => c[0]);
-            const ys = corners.map((c) => c[1]);
-            const x0 = Math.max(8, Math.min(...xs) - 10);
-            const y0 = Math.max(8, Math.min(...ys) - 10);
-            const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
-            const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
-            insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
-          }
-        } finally {
-          // Always restore researcher's primary MVS & live camera pose even if overview capture threw!
-          await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
-          mvsLoadingRef.current = false;
-        }
-      }
-
-      const { svg } = await studioApi.computeOverlaySvg({
-        projected_primary: proj,
-        projected_overview: projOv,
-        inset_box_px: insetBoxPx,
-        dpi_override: exportDpi,
-      });
-
-      // Composite complete a+b publication PNG right in the browser!
-      const off = document.createElement('canvas');
-      off.width = totalW;
-      off.height = totalH;
-      const ctx = off.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = state.spec.postprocessing.background || '#FFFFFF';
-        ctx.fillRect(0, 0, totalW, totalH);
-        const loadImg = (src: string) =>
-          new Promise<HTMLImageElement>((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => resolve(img);
-            img.onerror = reject;
-            img.src = src;
-          });
-        if (b64Ov && oBox) {
-          const imgOv = await loadImg(`data:image/png;base64,${b64Ov}`);
-          ctx.drawImage(imgOv, Math.round(oBox[0] * scale), Math.round(oBox[1] * scale), Math.round(oBox[2] * scale), Math.round(oBox[3] * scale));
-        }
-        const img3d = await loadImg(`data:image/png;base64,${b64}`);
-        ctx.drawImage(img3d, pX, pY, pW, pH);
-        const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
-        const svgUrl = URL.createObjectURL(svgBlob);
-        try {
-          const imgSvg = await loadImg(svgUrl);
-          ctx.drawImage(imgSvg, 0, 0, totalW, totalH);
-        } finally {
-          URL.revokeObjectURL(svgUrl);
-        }
-        const compA = document.createElement('a');
-        compA.href = off.toDataURL('image/png');
-        compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi.png`;
-        compA.click();
-      }
+      const { dataUrl, svg } = await captureCompositeFigure(exportDpi);
+      const compA = document.createElement('a');
+      compA.href = dataUrl;
+      compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi.png`;
+      compA.click();
 
       const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -1175,6 +860,82 @@ export function StudioApp() {
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadPptx = async () => {
+    if (!state?.loaded || !primaryCoreRef.current) return;
+    setBusy(true);
+    try {
+      const { dataUrl } = await captureCompositeFigure(220);
+      const stem = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_slides`;
+      const pptxBlob = await studioApi.exportPptx(dataUrl, stem);
+      const url = URL.createObjectURL(pptxBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${stem}.pptx`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      flash(
+        lang === 'zh'
+          ? `已导出可编辑 PowerPoint (${stem}.pptx)，含矢量附表 S1 与 Methods 演讲者备注`
+          : `Exported editable PowerPoint (${stem}.pptx) with Table S1 & Methods notes`,
+      );
+    } catch (e: any) {
+      flash(t.exportFailed(e.message));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecordTurntable = async (durationSec: number) => {
+    if (!state?.loaded || !primaryCoreRef.current) return;
+    setRecordingPct(1);
+    try {
+      const blob = await primaryCoreRef.current.recordTurntableVideo({
+        durationSec,
+        fps: 30,
+        onProgress: (pct) => setRecordingPct(pct),
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_360_turntable.webm`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      flash(
+        lang === 'zh'
+          ? `已导出 ${durationSec} 秒 360° 丝滑旋转视频 (.webm)`
+          : `Exported ${durationSec}s 360° turntable video (.webm)`,
+      );
+    } catch (e: any) {
+      flash(t.exportFailed(e.message));
+    } finally {
+      window.setTimeout(() => setRecordingPct(null), 500);
+    }
+  };
+
+  const handleSwitchAssembly = async (mode: 'asu' | 'bioassembly') => {
+    if (!state?.loaded || busy) return;
+    setBusy(true);
+    reframeRef.current = true;
+    liveCameraRef.current = null;
+    try {
+      const next = await studioApi.switchAssembly(mode);
+      setState(next);
+      flash(
+        mode === 'bioassembly'
+          ? lang === 'zh'
+            ? `已展开生物组装 BioAssembly ${next.inspect?.bioassembly_id ?? '1'} (${next.inspect?.bioassembly_chain_count ?? ''} 链)`
+            : `Expanded BioAssembly ${next.inspect?.bioassembly_id ?? '1'} (${next.inspect?.bioassembly_chain_count ?? ''} chains)`
+          : lang === 'zh'
+            ? '已切换回晶体不对称单元 (ASU)'
+            : 'Switched back to Asymmetric Unit (ASU)',
+      );
+    } catch (e: any) {
+      flash(t.openFailed(e.message));
     } finally {
       setBusy(false);
     }
@@ -1482,9 +1243,9 @@ export function StudioApp() {
       onDrop={handleDrop}
     >
       {/* Clean docked Pro-App top bar (zero overlap with 3D/2D canvas, crisp alignment at 1280px–1920px!) */}
-      <header className="h-12 shrink-0 bg-white border-b border-slate-200 px-3.5 flex items-center justify-between gap-2 z-30 select-none">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <div className="flex items-center gap-2 pr-2.5 mr-1 border-r border-slate-200 shrink-0">
+      <header className="h-12 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-30 select-none">
+        <div className="flex items-center gap-1 min-w-0">
+          <div className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-slate-200 shrink-0">
             <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-600 to-teal-500 flex items-center justify-center text-white text-xs font-extrabold shadow-xs">
               F
             </div>
@@ -1494,7 +1255,7 @@ export function StudioApp() {
           <button
             data-testid="btn-import"
             onClick={() => setDrawer(drawer === 'import' ? null : 'import')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'import' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1505,26 +1266,26 @@ export function StudioApp() {
           <button
             data-testid="btn-style"
             onClick={() => setDrawer(drawer === 'style' ? null : 'style')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'style' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '表面与外观' : 'Style'}
+            {lang === 'zh' ? '外观' : 'Style'}
           </button>
 
           <button
             data-testid="btn-templates"
             onClick={() => setDrawer(drawer === 'templates' ? null : 'templates')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'templates' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
             <LayoutGrid className="w-3.5 h-3.5" />
-            <span>{lang === 'zh' ? '论文母版' : 'Templates'}</span>
+            <span>{lang === 'zh' ? '母版' : 'Templates'}</span>
             {state?.loaded && (
               <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                className={`px-1 py-0.5 rounded text-[10px] font-bold ${
                   drawer === 'templates' ? 'bg-white/20 text-white' : 'bg-sky-50 text-sky-700 border border-sky-200/80'
                 }`}
               >
@@ -1536,7 +1297,7 @@ export function StudioApp() {
           <button
             data-testid="btn-science"
             onClick={() => setDrawer(drawer === 'science' ? null : 'science')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'science' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1547,7 +1308,7 @@ export function StudioApp() {
           <button
             data-testid="btn-triage"
             onClick={() => setDrawer(drawer === 'triage' ? null : 'triage')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'triage' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -1558,25 +1319,25 @@ export function StudioApp() {
           <button
             data-testid="btn-studio-tools"
             onClick={() => setDrawer(drawer === 'studio' ? null : 'studio')}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
               drawer === 'studio' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '体检·成药·环肽' : 'Studio'}
+            {lang === 'zh' ? '体检·工具' : 'Studio'}
           </button>
         </div>
 
         {/* Right status chips, controls & primary Export CTA */}
-        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+        <div className="flex items-center gap-1 min-w-0 shrink-0">
           {busy && <Loader2 className="w-3.5 h-3.5 text-sky-600 animate-spin" />}
           {state?.loaded && state.inspect && (
-            <div className="hidden lg:flex items-center gap-1.5 pr-2 mr-1 border-r border-slate-200 text-xs">
-              <span className="font-semibold text-slate-800 max-w-[140px] truncate">
+            <div className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-slate-200 text-xs">
+              <span className="hidden xl:inline font-semibold text-slate-800 max-w-[96px] truncate">
                 {state.inspect.source_path.split(/[\\/]/).pop()}
               </span>
               <span
-                className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                className={`hidden 2xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
                   state.inspect.source_kind === 'predicted'
                     ? 'bg-amber-50 text-amber-700 border border-amber-200'
                     : 'bg-slate-100 text-slate-600'
@@ -1585,14 +1346,40 @@ export function StudioApp() {
                 {state.inspect.source_kind === 'predicted' ? (lang === 'zh' ? 'AI 预测' : 'AI') : lang === 'zh' ? '实验结构' : 'Exp'}
               </span>
               {typeof state.interactions?.buried_area_a2 === 'number' && state.interactions.buried_area_a2 > 0 && (
-                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80">
+                <span className="hidden 2xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80">
                   ΔSASA {state.interactions.buried_area_a2.toFixed(0)} Å²
                 </span>
               )}
               {(state.interactions?.steric_clashes?.length ?? 0) > 0 && (
-                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                <span className="hidden xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
                   ⚠ {state.interactions!.steric_clashes!.length}
                 </span>
+              )}
+              {state.inspect.has_bioassembly && (
+                <button
+                  data-testid="btn-assembly-toggle"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleSwitchAssembly(
+                      state.inspect?.active_assembly_mode === 'bioassembly' ? 'asu' : 'bioassembly',
+                    )
+                  }
+                  title={
+                    lang === 'zh'
+                      ? '切换晶体不对称单元 (ASU) 与生物组装 (BioAssembly 1)'
+                      : 'Toggle Asymmetric Unit (ASU) vs Biological Assembly 1'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer transition shrink-0 ${
+                    state.inspect.active_assembly_mode === 'bioassembly'
+                      ? 'bg-violet-600 text-white border-violet-600'
+                      : 'bg-violet-50 text-violet-800 border-violet-200 hover:border-violet-400'
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  {state.inspect.active_assembly_mode === 'bioassembly'
+                    ? `BioAsm (${state.inspect.bioassembly_chain_count})`
+                    : `ASU→Bio (${state.inspect.bioassembly_chain_count})`}
+                </button>
               )}
             </div>
           )}
@@ -1852,186 +1639,89 @@ export function StudioApp() {
               </div>
             )}
 
+            {/* Live 3D Δ-Diff Red-Lost / Green-Gained Active Status Pill */}
+            {state?.loaded && state.active_diff && (
+              <div
+                data-testid="active-diff-3d-badge"
+                className={`absolute top-3 left-3 z-20 flex items-center gap-2 px-2.5 py-1 rounded-xl border text-[11px] font-semibold shadow-sm backdrop-blur-md figmol-fade-in ${
+                  hoveredAtom ? 'translate-y-8' : ''
+                } ${
+                  isDarkCanvas
+                    ? 'bg-slate-900/85 border-emerald-500/40 text-slate-100'
+                    : 'bg-white/95 border-emerald-300 text-slate-800'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1 text-emerald-600 font-bold">
+                  +{state.active_diff.summary?.status_counts?.gained ?? 0}
+                </span>
+                <span className="inline-flex items-center gap-1 text-rose-600 font-bold">
+                  −{state.active_diff.summary?.status_counts?.lost ?? 0}
+                </span>
+                <span className="text-slate-500 font-normal">
+                  ΔΔSASA {Number(state.active_diff.summary?.delta_buried_area_a2 ?? 0) >= 0 ? '+' : ''}
+                  {state.active_diff.summary?.delta_buried_area_a2 ?? 0} Å²
+                </span>
+                <button
+                  data-testid="btn-clear-diff-badge"
+                  onClick={() => {
+                    studioApi
+                      .clearDiff3d()
+                      .then((next) => {
+                        setState(next);
+                        flash(lang === 'zh' ? '已清除 3D 差分视图' : 'Cleared 3D Δ-Diff overlay');
+                      })
+                      .catch(() => {});
+                  }}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10px] cursor-pointer"
+                >
+                  × {lang === 'zh' ? '清除' : 'Clear'}
+                </button>
+              </div>
+            )}
+
+            {/* Live Collapsible T1 Overview (a) Picture-in-Picture Preview */}
+            {state?.loaded && state.spec.layout.mode === 'overview_inset' && state.mvs_overview && (
+              <OverviewPipCard
+                state={state}
+                lang={lang}
+                darkCanvas={isDarkCanvas}
+                onFocusPocket={handlePocketFocus}
+              />
+            )}
+
             {/* Floating Quick-Viewpoint HUD (PyMOL-level control, near-zero visual footprint) */}
             {state?.loaded && (
-              <div className="absolute bottom-3 left-3 z-20 flex flex-col items-start gap-1.5 max-w-[calc(100%-24px)] figmol-fade-in">
-                {savedScenes.length > 0 && (
-                  <div className="relative">
-                    <button
-                      data-testid="btn-scenes"
-                      onClick={() => setScenesOpen((v) => !v)}
-                      className={`inline-flex items-center gap-1.5 pl-2 pr-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md cursor-pointer transition ${
-                        scenesOpen
-                          ? 'bg-sky-600 text-white border-sky-600'
-                          : isDarkCanvas
-                            ? 'bg-slate-900/75 border-white/15 text-slate-100 hover:border-sky-400/70'
-                            : 'bg-white/88 border-slate-200 text-slate-700 hover:border-sky-400'
-                      }`}
-                      title={t.scenesTitle}
-                    >
-                      <Images className="w-3.5 h-3.5" />
-                      {t.scenes} ({savedScenes.length})
-                    </button>
-                    {scenesOpen && (
-                      <>
-                        <div className="fixed inset-0 z-30" onClick={() => setScenesOpen(false)} />
-                        <div
-                          data-testid="scenes-popover"
-                          className="absolute bottom-[calc(100%+8px)] left-0 z-40 w-[268px] max-h-[56vh] overflow-y-auto rounded-xl bg-white/97 backdrop-blur-md border border-slate-200 shadow-xl p-2 space-y-1.5 figmol-fade-in"
-                        >
-                          <div className="flex items-center justify-between px-0.5">
-                            <span className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-slate-400">
-                              {t.scenesTitle}
-                            </span>
-                            <button
-                              onClick={() => setScenesOpen(false)}
-                              className="p-0.5 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                          {savedScenes.map((sc, i) => (
-                            <div
-                              key={sc.id}
-                              className="group rounded-lg border border-slate-200 bg-white hover:border-sky-300 transition overflow-hidden"
-                            >
-                              <div className="flex items-stretch gap-2">
-                                <button
-                                  onClick={() => handleApplyScene(sc)}
-                                  title={t.sceneJump}
-                                  className="shrink-0 cursor-pointer"
-                                >
-                                  {sc.thumbnail ? (
-                                    <img src={sc.thumbnail} alt="" className="w-[74px] h-[46px] object-cover" />
-                                  ) : (
-                                    <div className="w-[74px] h-[46px] bg-slate-100 flex items-center justify-center text-[10px] font-bold text-slate-400">
-                                      {i + 1}
-                                    </div>
-                                  )}
-                                </button>
-                                <div className="flex-1 min-w-0 py-1.5 pr-1.5 flex flex-col justify-between">
-                                  {sceneRenameId === sc.id ? (
-                                    <input
-                                      autoFocus
-                                      value={sceneRenameDraft}
-                                      onChange={(e) => setSceneRenameDraft(e.target.value)}
-                                      onBlur={() => handleRenameScene(sc.id, sceneRenameDraft)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') handleRenameScene(sc.id, sceneRenameDraft);
-                                        if (e.key === 'Escape') setSceneRenameId(null);
-                                      }}
-                                      className="w-full px-1.5 py-0.5 rounded border border-sky-400 text-[11.5px] font-semibold text-slate-800 focus:outline-none"
-                                    />
-                                  ) : (
-                                    <button
-                                      onClick={() => handleApplyScene(sc)}
-                                      title={t.sceneJump}
-                                      className="text-left text-[11.5px] font-semibold text-slate-800 truncate cursor-pointer hover:text-sky-700"
-                                    >
-                                      {sc.name}
-                                    </button>
-                                  )}
-                                  <div className="flex items-center gap-0.5">
-                                    <button
-                                      onClick={() => void handleUpdateScene(sc)}
-                                      title={t.sceneUpdate}
-                                      className="p-1 rounded text-slate-400 hover:text-sky-700 hover:bg-sky-50 cursor-pointer"
-                                    >
-                                      <RefreshCw className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      onClick={() => {
-                                        setSceneRenameId(sc.id);
-                                        setSceneRenameDraft(sc.name);
-                                      }}
-                                      title={t.sceneRename}
-                                      className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 cursor-pointer"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      onClick={() => handleApplyScene(sc)}
-                                      title={t.sceneJump}
-                                      className="p-1 rounded text-slate-400 hover:text-sky-700 hover:bg-sky-50 cursor-pointer"
-                                    >
-                                      <Pin className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      onClick={() => handleDeleteScene(sc.id)}
-                                      title={t.sceneDelete}
-                                      className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer ml-auto"
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                <div
-                  data-testid="viewport-hud"
-                  className={`flex items-center gap-0.5 p-1 rounded-xl border shadow-sm backdrop-blur-md transition ${
-                    isDarkCanvas ? 'bg-slate-900/65 border-white/12' : 'bg-white/85 border-slate-200/90'
-                  }`}
-                >
-                  {[
-                    { key: 'focus', icon: Crosshair, label: lang === 'zh' ? '口袋聚焦' : 'Pocket', hint: 'F', fn: handlePocketFocus, active: false },
-                    { key: 'overview', icon: Maximize2, label: lang === 'zh' ? '全景' : 'Overview', hint: 'R', fn: handleResetView, active: false },
-                    {
-                      key: 'ortho',
-                      icon: Box,
-                      label: lang === 'zh' ? '正交' : 'Ortho',
-                      hint: '',
-                      fn: handleToggleOrtho,
-                      active: (state.spec.postprocessing.camera_mode ?? 'perspective') === 'orthographic',
-                    },
-                    {
-                      key: 'measure',
-                      icon: Ruler,
-                      label: lang === 'zh' ? '测距' : 'Measure',
-                      hint: 'M',
-                      fn: () => setMeasureMode((v) => !v),
-                      active: measureMode,
-                    },
-                    { key: 'copy', icon: Camera, label: lang === 'zh' ? '复制高清图' : 'Copy PNG', hint: '⇧C', fn: handleCopyHdPng, active: false },
-                    {
-                      key: 'scene',
-                      icon: Bookmark,
-                      label: lang === 'zh' ? '保存机位' : 'Save Scene',
-                      hint: '',
-                      fn: () => {
-                        void handleSaveScene().then(() => setScenesOpen(true));
-                      },
-                      active: scenesOpen,
-                    },
-                  ].map(({ key, icon: Icon, label, hint, fn, active }) => (
-                    <button
-                      key={key}
-                      data-testid={`hud-${key}`}
-                      onClick={fn}
-                      title={hint ? `${label} · ${hint}` : label}
-                      className={`group/hud relative px-2 py-1.5 rounded-lg flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer transition-colors ${
-                        active
-                          ? key === 'measure'
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-sky-600 text-white'
-                          : isDarkCanvas
-                            ? 'text-slate-200 hover:bg-white/12'
-                            : 'text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-900'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span className="hidden 2xl:inline">{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <ViewportHud
+                lang={lang}
+                t={t}
+                darkCanvas={isDarkCanvas}
+                isOrtho={(state.spec.postprocessing.camera_mode ?? 'perspective') === 'orthographic'}
+                measureMode={measureMode}
+                savedScenes={savedScenes}
+                scenesOpen={scenesOpen}
+                sceneRenameId={sceneRenameId}
+                sceneRenameDraft={sceneRenameDraft}
+                onToggleScenesOpen={() => setScenesOpen((v) => !v)}
+                onCloseScenes={() => setScenesOpen(false)}
+                onStartRename={(id, name) => {
+                  setSceneRenameId(id);
+                  setSceneRenameDraft(name);
+                }}
+                onChangeRenameDraft={setSceneRenameDraft}
+                onCommitRename={(id, val) => void handleRenameScene(id, val)}
+                onCancelRename={() => setSceneRenameId(null)}
+                onApplyScene={handleApplyScene}
+                onUpdateScene={(sc) => void handleUpdateScene(sc)}
+                onDeleteScene={handleDeleteScene}
+                onPocketFocus={handlePocketFocus}
+                onResetView={handleResetView}
+                onToggleOrtho={handleToggleOrtho}
+                onToggleMeasure={() => setMeasureMode((v) => !v)}
+                onCopyHdPng={handleCopyHdPng}
+                onSaveScene={() => {
+                  void handleSaveScene().then(() => setScenesOpen(true));
+                }}
+              />
             )}
 
             {/* Measure-mode affordance: unmistakable, yet weightless */}
@@ -2052,102 +1742,53 @@ export function StudioApp() {
 
             {/* Weightless residue micro-action pill (3D / 2D / 1D click -> act in 1 click, zero drawer hijack) */}
             {state?.loaded && activeResidue && (
-              <div
-                data-testid="residue-action-bar"
-                className={`absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 p-1 pl-2.5 rounded-full border shadow-lg backdrop-blur-md figmol-fade-in w-max max-w-[calc(100%-24px)] overflow-x-auto ${
-                  isDarkCanvas ? 'bg-slate-900/88 border-white/15' : 'bg-white/95 border-slate-200'
-                }`}
-              >
-                <span
-                  className={`text-[11.5px] font-bold font-mono mr-1 shrink-0 ${
-                    isDarkCanvas ? 'text-slate-100' : 'text-slate-900'
-                  }`}
-                >
-                  {residueDisplay(activeResidue.chain, activeResidue.authSeq, activeResidue.icode, activeResidue.resname)}
-                </span>
-                {[
-                  {
-                    key: 'focus',
-                    icon: Crosshair,
-                    label: t.focus,
-                    fn: () =>
-                      primaryCoreRef.current?.focusResidue(
-                        activeResidue.chain,
-                        activeResidue.authSeq,
-                        activeResidue.icode,
-                        activeResidue.coord,
-                      ),
-                  },
-                  {
-                    key: 'sticks',
-                    icon: Atom,
-                    label: t.sticks,
-                    fn: () =>
-                      void handleResidueSticks(
-                        activeResidue.chain,
-                        activeResidue.authSeq,
-                        activeResidue.icode,
-                        activeResidue.resname,
-                      ),
-                  },
-                  {
-                    key: 'label',
-                    icon: Tag,
-                    label: t.label,
-                    fn: () =>
-                      void handleResidueLabel(
-                        activeResidue.chain,
-                        activeResidue.authSeq,
-                        activeResidue.icode,
-                        activeResidue.resname,
-                      ),
-                  },
-                  {
-                    key: 'mod',
-                    icon: FlaskConical,
-                    label: t.modAdvisor,
-                    fn: () => {
-                      setDrawer('science');
-                      void runModAdvisor(activeResidue.chain, activeResidue.authSeq);
-                    },
-                  },
-                  {
-                    key: 'measure',
-                    icon: Ruler,
-                    label: t.measure,
-                    fn: () => {
-                      setMeasureMode(true);
-                      if (activeResidue.coord) primaryCoreRef.current?.focusPoint(activeResidue.coord, 9.0);
-                    },
-                  },
-                ].map(({ key, icon: Icon, label, fn }) => (
-                  <button
-                    key={key}
-                    data-testid={`residue-action-${key}`}
-                    onClick={fn}
-                    title={label}
-                    className={`px-2 py-1 rounded-full flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      isDarkCanvas ? 'text-slate-200 hover:bg-white/12' : 'text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-900'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="hidden lg:inline whitespace-nowrap">{label}</span>
-                  </button>
-                ))}
-                <button
-                  data-testid="residue-action-close"
-                  onClick={() => {
-                    setActiveResidue(null);
-                    primaryCoreRef.current?.highlightResidue(null);
-                  }}
-                  title={t.close}
-                  className={`p-1.5 rounded-full cursor-pointer transition-colors ${
-                    isDarkCanvas ? 'text-slate-400 hover:text-white hover:bg-white/12' : 'text-slate-400 hover:text-slate-900 hover:bg-slate-100'
-                  }`}
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <ResidueActionBar
+                activeResidue={activeResidue}
+                displayLabel={residueDisplay(
+                  activeResidue.chain,
+                  activeResidue.authSeq,
+                  activeResidue.icode,
+                  activeResidue.resname,
+                )}
+                darkCanvas={isDarkCanvas}
+                t={t}
+                onFocus={() =>
+                  primaryCoreRef.current?.focusResidue(
+                    activeResidue.chain,
+                    activeResidue.authSeq,
+                    activeResidue.icode,
+                    activeResidue.coord,
+                  )
+                }
+                onSticks={() =>
+                  void handleResidueSticks(
+                    activeResidue.chain,
+                    activeResidue.authSeq,
+                    activeResidue.icode,
+                    activeResidue.resname,
+                  )
+                }
+                onLabel={() =>
+                  void handleResidueLabel(
+                    activeResidue.chain,
+                    activeResidue.authSeq,
+                    activeResidue.icode,
+                    activeResidue.resname,
+                  )
+                }
+                onModAdvisor={() => {
+                  setDrawer('science');
+                  void runModAdvisor(activeResidue.chain, activeResidue.authSeq);
+                }}
+                onMeasure={() => {
+                  setMeasureMode(true);
+                  if (activeResidue.coord) primaryCoreRef.current?.focusPoint(activeResidue.coord, 9.0);
+                }}
+                onClose={() => {
+                  setActiveResidue(null);
+                  primaryCoreRef.current?.highlightResidue(null);
+                }}
+              />
             )}
 
             {/* Clean Welcome Overlay when no structure loaded yet */}
@@ -2266,61 +1907,67 @@ export function StudioApp() {
           <aside className="w-[356px] max-w-[34vw] shrink-0 h-full border-l border-slate-200 bg-white z-20 flex flex-col overflow-hidden">
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {drawer === 'triage' ? (
-            <BatchTriageDrawer
-              lang={lang}
-              triageData={triageData}
-              activeCandidatePath={activeCandPath}
-              starredPaths={starredPaths}
-              onToggleStar={(path) =>
-                setStarredPaths((prev) => {
-                  const next = new Set(prev);
-                  if (next.has(path)) next.delete(path);
-                  else next.add(path);
-                  return next;
-                })
-              }
-              onResult={(res) => setTriageData(res)}
-              onSelectCandidate={handleSelectTriageCandidate}
-              onSuperposeCandidate={handleSuperposeCandidate}
-              onDiffCandidate={(cand) => {
-                setStudioDiffTarget(cand.path);
-                setStudioTab('diff');
-                setDrawer('studio');
-              }}
-              onClose={() => setDrawer(null)}
-            />
-          ) : drawer === 'studio' && state ? (
-            <StudioToolsDrawer
-              state={state}
-              lang={lang}
-              initialTab={studioTab}
-              initialDiffTarget={studioDiffTarget}
-              benchmarks={benchmarks}
-              onFocusResidue={(ch, seq, coord) => handleFocusResidue(ch, seq, coord)}
-              onHighlightResidues={(residues, label) => {
-                const existing = state.spec.layers.custom_selections ?? [];
-                const nextSel = [
-                  ...existing.filter((s: any) => s.id !== 'dev_risk_heatmap'),
-                  {
-                    id: 'dev_risk_heatmap',
-                    name: label,
-                    residues,
-                    representation: 'spacefill',
-                    color: '#DC2626',
-                    opacity: 0.78,
-                    visible: true,
-                  },
-                ];
-                studioApi
-                  .applyPatch('Map developability risk hotspots to 3D', { layers: { custom_selections: nextSel } })
-                  .then((next) => {
-                    setState(next);
-                    flash(lang === 'zh' ? `已将 ${residues.length} 个成药性风险位点高亮到 3D` : `Mapped ${residues.length} risk residues to 3D`);
+            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Batch Triage…</div>}>
+              <BatchTriageDrawer
+                lang={lang}
+                triageData={triageData}
+                activeCandidatePath={activeCandPath}
+                starredPaths={starredPaths}
+                onToggleStar={(path) =>
+                  setStarredPaths((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(path)) next.delete(path);
+                    else next.add(path);
+                    return next;
                   })
-                  .catch((e) => flash(e.message));
-              }}
-              onClose={() => setDrawer(null)}
-            />
+                }
+                onResult={(res) => setTriageData(res)}
+                onSelectCandidate={handleSelectTriageCandidate}
+                onSuperposeCandidate={handleSuperposeCandidate}
+                onDiffCandidate={(cand) => {
+                  setStudioDiffTarget(cand.path);
+                  setStudioTab('diff');
+                  setDrawer('studio');
+                }}
+                onClose={() => setDrawer(null)}
+              />
+            </Suspense>
+          ) : drawer === 'studio' && state ? (
+            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Studio Tools…</div>}>
+              <StudioToolsDrawer
+                state={state}
+                lang={lang}
+                initialTab={studioTab}
+                initialDiffTarget={studioDiffTarget}
+                benchmarks={benchmarks}
+                onFocusResidue={(ch, seq, coord) => handleFocusResidue(ch, seq, coord)}
+                onStateChange={setState}
+                onFlash={flash}
+                onHighlightResidues={(residues, label) => {
+                  const existing = state.spec.layers.custom_selections ?? [];
+                  const nextSel = [
+                    ...existing.filter((s: any) => s.id !== 'dev_risk_heatmap'),
+                    {
+                      id: 'dev_risk_heatmap',
+                      name: label,
+                      residues,
+                      representation: 'spacefill',
+                      color: '#DC2626',
+                      opacity: 0.78,
+                      visible: true,
+                    },
+                  ];
+                  studioApi
+                    .applyPatch('Map developability risk hotspots to 3D', { layers: { custom_selections: nextSel } })
+                    .then((next) => {
+                      setState(next);
+                      flash(lang === 'zh' ? `已将 ${residues.length} 个成药性风险位点高亮到 3D` : `Mapped ${residues.length} risk residues to 3D`);
+                    })
+                    .catch((e) => flash(e.message));
+                }}
+                onClose={() => setDrawer(null)}
+              />
+            </Suspense>
           ) : drawer === 'style' && state ? (
             <AppearanceDrawer
               state={state}
@@ -3002,129 +2649,28 @@ export function StudioApp() {
 
             {/* EXPORT & MCP DRAWER */}
             {drawer === 'export' && state && (
-              <>
-                <div className="space-y-2">
-                  <div className="font-semibold text-slate-700">{t.exportResTitle}</div>
-                  <div className="flex gap-2">
-                    {[300, 600].map((d) => (
-                      <button
-                        key={d}
-                        onClick={() => {
-                          setExportDpi(d);
-                          if (state.loaded) {
-                            studioApi.applyPatch(`DPI ${d}`, { layout: { dpi: d } }).then(setState).catch(() => {});
-                          }
-                        }}
-                        className={`flex-1 py-2 rounded-xl border font-semibold cursor-pointer ${
-                          exportDpi === d ? 'bg-slate-900 text-white border-slate-900' : 'bg-white border-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {d} DPI {d === 600 ? t.dpiPrint : t.dpiCommon}
-                      </button>
-                    ))}
-                  </div>
-                  <button
-                    disabled={!state.loaded || busy}
-                    onClick={handleDownload3DAndSvg}
-                    className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold disabled:opacity-40 cursor-pointer"
-                  >
-                    {lang === 'zh' ? '下载完整 a+b 合成论文图 PNG + 可编辑 SVG' : 'Download Composite a+b PNG + Editable SVG'}
-                  </button>
-                  <button
-                    disabled={!state.loaded || busy}
-                    onClick={handleDownloadStandaloneHtml}
-                    className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-40 cursor-pointer flex items-center justify-center gap-1.5"
-                  >
-                    <FileCode2 className="w-3.5 h-3.5" />
-                    {lang === 'zh' ? '导出单文件离线交互式 HTML（发导师/审稿人）' : 'Export Single-File Offline Interactive HTML'}
-                  </button>
-                  <div className="flex gap-2">
-                    <button
-                      disabled={!state.loaded || busy}
-                      onClick={() => handleContactsTable('csv')}
-                      className="flex-1 py-2 rounded-xl border border-slate-200 bg-white hover:border-sky-400 hover:text-sky-700 text-slate-700 font-semibold disabled:opacity-40 cursor-pointer flex items-center justify-center gap-1.5 transition"
-                    >
-                      <Table2 className="w-3.5 h-3.5" />
-                      {lang === 'zh' ? '附表 S1 · CSV' : 'Table S1 · CSV'}
-                    </button>
-                    <button
-                      disabled={!state.loaded || busy}
-                      onClick={() => handleContactsTable('markdown')}
-                      className="flex-1 py-2 rounded-xl border border-slate-200 bg-white hover:border-sky-400 hover:text-sky-700 text-slate-700 font-semibold disabled:opacity-40 cursor-pointer flex items-center justify-center gap-1.5 transition"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      {lang === 'zh' ? '附表 S1 · Markdown' : 'Table S1 · Markdown'}
-                    </button>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      disabled={!state.loaded || busy}
-                      onClick={() => handleDownloadEscapeHatch('pml')}
-                      className="flex-1 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:border-sky-400 hover:bg-white text-slate-700 font-semibold disabled:opacity-40 cursor-pointer text-[11px] transition"
-                    >
-                      {lang === 'zh' ? '导出 PyMOL (.pml)' : 'PyMOL (.pml)'}
-                    </button>
-                    <button
-                      disabled={!state.loaded || busy}
-                      onClick={() => handleDownloadEscapeHatch('cxc')}
-                      className="flex-1 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:border-sky-400 hover:bg-white text-slate-700 font-semibold disabled:opacity-40 cursor-pointer text-[11px] transition"
-                    >
-                      {lang === 'zh' ? '导出 ChimeraX (.cxc)' : 'ChimeraX (.cxc)'}
-                    </button>
-                  </div>
-                  <p className="text-[10.5px] text-slate-400 leading-relaxed">
-                    {lang === 'zh'
-                      ? '附表含：类型 / 伙伴 / 受体 / 距离 Å / 供体·受体角度 / 证据等级 / 埋藏 ΔSASA / pLDDT / 桥联水。'
-                      : 'Columns: type, partner, receptor, distance Å, donor & acceptor angles, evidence level, buried ΔSASA, pLDDT, bridging water.'}
-                  </p>
-                </div>
-
-                {state.methods_snippet && (
-                  <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-700">{t.methodsTitle}</span>
-                      <button
-                        onClick={() => copyText('methods', state.methods_snippet!)}
-                        className="text-sky-600 flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedKey === 'methods' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        {t.copy}
-                      </button>
-                    </div>
-                    <p className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-relaxed">
-                      {state.methods_snippet}
-                    </p>
-                  </div>
-                )}
-
-                {state.equivalent_cli && (
-                  <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-700 flex items-center gap-1">
-                        <Terminal className="w-3.5 h-3.5" /> {t.cliTitle}
-                      </span>
-                      <button
-                        onClick={() => copyText('cli', state.equivalent_cli!)}
-                        className="text-sky-600 flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedKey === 'cli' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        {t.copy}
-                      </button>
-                    </div>
-                    <pre className="p-2.5 rounded-xl bg-slate-900 text-sky-200 text-[10px] whitespace-pre-wrap break-all leading-relaxed">
-                      {state.equivalent_cli}
-                    </pre>
-                  </div>
-                )}
-
-                <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
-                  <div className="font-semibold text-slate-700">{t.mcpTitle}</div>
-                  <pre className="p-2.5 rounded-xl bg-slate-900 text-emerald-300 text-[10px] overflow-x-auto">
-{`${t.mcpComment}
-figmol mcp install workbuddy`}
-                  </pre>
-                </div>
-              </>
+              <ExportDrawer
+                state={state}
+                lang={lang}
+                t={t}
+                busy={busy}
+                exportDpi={exportDpi}
+                copiedKey={copiedKey}
+                recordingPct={recordingPct}
+                onChangeDpi={(d) => {
+                  setExportDpi(d);
+                  if (state.loaded) {
+                    studioApi.applyPatch(`DPI ${d}`, { layout: { dpi: d } }).then(setState).catch(() => {});
+                  }
+                }}
+                onDownload3DAndSvg={handleDownload3DAndSvg}
+                onDownloadPptx={handleDownloadPptx}
+                onRecordTurntable={handleRecordTurntable}
+                onDownloadStandaloneHtml={handleDownloadStandaloneHtml}
+                onContactsTable={handleContactsTable}
+                onDownloadEscapeHatch={handleDownloadEscapeHatch}
+                onCopyText={copyText}
+              />
             )}
               </div>
             </>
@@ -3217,9 +2763,13 @@ figmol mcp install workbuddy`}
         )}
       </footer>
 
-      {/* Crisp Status Toast (top-right below header so it NEVER overlaps 1D sequence strip, top labels, or bottom-left HUD!) */}
+      {/* Crisp Status Toast (centered over the active canvas so it NEVER overlaps Overview PiP, Δ-Diff badge, or right drawer!) */}
       {toast && (
-        <div className="fixed top-14 right-4 z-40 px-3.5 py-2 rounded-xl bg-slate-900/92 text-white text-xs font-medium shadow-lg pointer-events-none figmol-fade-in">
+        <div
+          className={`fixed top-14 -translate-x-1/2 z-40 px-3.5 py-2 rounded-xl bg-slate-900/92 text-white text-xs font-medium shadow-lg pointer-events-none figmol-fade-in whitespace-nowrap ${
+            drawer ? 'left-[calc(50%-178px)]' : 'left-1/2'
+          }`}
+        >
           {toast}
         </div>
       )}

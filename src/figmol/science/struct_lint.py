@@ -1,7 +1,8 @@
 """StructLint & StructFixer: zero-GPL macromolecular hygiene linter (SARIF v2.1.0 + JSON) and deterministic fixer.
 
-Combines native Gemmi (MPL-2.0) + RDKit (BSD-3) + SciPy (BSD-3) checks with optional detection/adapters for
-green-light tools: PoseBusters (MIT), PDBFixer (MIT), PDB2PQR (>=3.0.0 BSD-3), Reduce/Probe (Apache-2.0), Hydride (BSD-3).
+Executes built-in Gemmi (MPL-2.0) + RDKit (BSD-3) + SciPy (BSD-3) checks; also probes availability of optional
+green-light packages (PoseBusters MIT, PDBFixer MIT, PDB2PQR >=3.0.0 BSD-3, Reduce/Probe Apache-2.0, Hydride BSD-3)
+as detection-only metadata in this release.
 """
 
 from __future__ import annotations
@@ -78,8 +79,8 @@ class LintDiagnostic:
         }
 
 
-def detect_available_lint_backends() -> dict[str, bool]:
-    """Probe installed green-light/yellow structural hygiene tools (never invoking GPL packages)."""
+def detect_available_lint_backends() -> dict[str, Any]:
+    """Probe installed green-light structural hygiene tools (optional tools are detection-only in current release)."""
     return {
         "gemmi": True,
         "rdkit": True,
@@ -89,6 +90,8 @@ def detect_available_lint_backends() -> dict[str, bool]:
         "hydride": importlib.util.find_spec("hydride") is not None,
         "reduce_cli": shutil.which("reduce") is not None,
         "probe_cli": shutil.which("probe") is not None,
+        "active_engines": ["gemmi", "rdkit", "scipy"],
+        "optional_invoked": False,
     }
 
 
@@ -183,7 +186,7 @@ def lint_structure(
     # Collect heavy atoms for clash detection & walk polymer chains for backbone/dihedral/missing-atom audits
     atom_coords: list[list[float]] = []
     atom_radii: list[float] = []
-    atom_meta: list[tuple[str, int, str, str, int]] = []  # (chain, seq, resname, atom_name, poly_index)
+    atom_meta: list[tuple[str, int, str, str, str, int]] = []  # (chain, seq, icode, resname, atom_name, poly_index)
 
     for ch in model:
         poly = list(ch.get_polymer())
@@ -345,12 +348,13 @@ def lint_structure(
             if r.is_water():
                 continue
             prim = select_primary_atoms(r)
-            pidx = poly_index_map.get((r.seqid.num, r.seqid.icode.strip(), r.name), -100)
+            ic_r = r.seqid.icode.strip()
+            pidx = poly_index_map.get((r.seqid.num, ic_r, r.name), -100)
             for a in prim:
                 el = a.element.name.upper()
                 atom_coords.append([a.pos.x, a.pos.y, a.pos.z])
                 atom_radii.append(VDW_RADII.get(el, 1.70))
-                atom_meta.append((ch.name, int(r.seqid.num), r.name, a.name, pidx))
+                atom_meta.append((ch.name, int(r.seqid.num), ic_r, r.name, a.name, pidx))
 
             # PoseBusters-style ligand sanitization & valence check
             if pidx == -100 and r.name not in SOLVENT_AND_BUFFERS and len(prim) >= 5:
@@ -420,9 +424,10 @@ def lint_structure(
         clash_list: list[tuple[float, int, int, float]] = []
         for i_idx, j_idx in pairs:
             i, j = int(i_idx), int(j_idx)
-            ci, si, ri, ai, pi = atom_meta[i]
-            cj, sj, rj, aj, pj = atom_meta[j]
-            if ci == cj and si == sj:
+            ci, si, ici, ri, ai, pi = atom_meta[i]
+            cj, sj, icj, rj, aj, pj = atom_meta[j]
+            # Include insertion code (ici == icj) so antibody CDR-H3 H100 vs H100A clashes are NEVER silently dropped!
+            if ci == cj and si == sj and ici == icj:
                 continue
             if ci == cj and pi >= 0 and pj >= 0 and abs(pi - pj) <= 1:
                 continue
@@ -438,22 +443,25 @@ def lint_structure(
 
         clash_list.sort(key=lambda t: -t[0])
         stats["steric_clashes"] = len(clash_list)
-        stats["clashscore"] = round((len(clash_list) / max(1, len(atom_coords))) * 1000.0, 2)
+        stats["heavy_atom_clash_per_1k"] = round((len(clash_list) / max(1, len(atom_coords))) * 1000.0, 2)
+        stats["clashscore"] = stats["heavy_atom_clash_per_1k"]  # Heavy-atom clash/1k (note: without Reduce explicit H)
+        stats["clashscore_note"] = "Heavy-atom Bondi vdW clashes per 1,000 heavy atoms (not full all-atom MolProbity Reduce clashscore)"
+        stats["ramachandran_note"] = "Coarse Richardson-inspired rectangular zone classifier"
         for ov, i, j, d in clash_list[:35]:
-            ci, si, ri, ai, _ = atom_meta[i]
-            cj, sj, rj, aj, _ = atom_meta[j]
+            ci, si, ici, ri, ai, _ = atom_meta[i]
+            cj, sj, icj, rj, aj, _ = atom_meta[j]
             mid = [round(float(0.5 * (pts[i][k] + pts[j][k])), 3) for k in range(3)]
             diags.append(
                 LintDiagnostic(
                     rule_id="SL009",
                     level="error" if ov >= 0.75 else "warning",
                     category="clash",
-                    message=f"Steric clash {ci}:{ri}{si}.{ai} ↔ {cj}:{rj}{sj}.{aj} ({d:.2f} Å, overlap {ov:.2f} Å).",
+                    message=f"Steric clash {ci}:{ri}{si}{ici}.{ai} ↔ {cj}:{rj}{sj}{icj}.{aj} ({d:.2f} Å, overlap {ov:.2f} Å).",
                     chain=ci,
                     auth_seq=si,
                     resname=ri,
                     coord=mid,
-                    extra={"distance_a": round(d, 2), "overlap_a": round(ov, 2), "partner": f"{cj}:{rj}{sj}.{aj}"},
+                    extra={"distance_a": round(d, 2), "overlap_a": round(ov, 2), "partner": f"{cj}:{rj}{sj}{icj}.{aj}"},
                 )
             )
 

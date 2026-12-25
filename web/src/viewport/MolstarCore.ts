@@ -642,6 +642,114 @@ export class MolstarCore {
     }
   }
 
+  /**
+   * Record a smooth 360-degree local turntable video (.webm) directly from the live WebGL2 canvas
+   * via canvas.captureStream + MediaRecorder, rotating around the orthogonalized camera up axis
+   * and restoring the exact starting camera pose on completion.
+   */
+  async recordTurntableVideo(options?: {
+    durationSec?: number;
+    fps?: number;
+    onProgress?: (pct: number) => void;
+  }): Promise<Blob> {
+    if (!this.plugin?.canvas3d || !this.container) {
+      throw new Error('MolstarCore not mounted');
+    }
+    const canvas =
+      this.container.querySelector('canvas') ??
+      ((this.plugin.canvas3dContext as any)?.canvas as HTMLCanvasElement | undefined);
+    if (!canvas || typeof (canvas as any).captureStream !== 'function') {
+      throw new Error('Browser canvas.captureStream() is unavailable.');
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      throw new Error('Browser MediaRecorder API is unavailable.');
+    }
+    const origPose = this.getCameraState();
+    if (!origPose) {
+      throw new Error('Active 3D camera pose is unavailable.');
+    }
+
+    const durationSec = Math.max(3, Math.min(20, options?.durationSec ?? 6));
+    const fps = Math.max(15, Math.min(60, options?.fps ?? 30));
+    const durationMs = durationSec * 1000;
+
+    const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+
+    const stream = canvas.captureStream(fps);
+    const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 6_000_000 });
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    const tgt = Vec3.create(origPose.target[0], origPose.target[1], origPose.target[2]);
+    const pos0 = Vec3.create(origPose.position[0], origPose.position[1], origPose.position[2]);
+    const offset = Vec3.sub(Vec3(), pos0, tgt);
+    const rawUp = Vec3.create(origPose.up[0], origPose.up[1], origPose.up[2]);
+    const axis = Vec3.orthogonalize(Vec3(), offset, rawUp);
+    if (Vec3.magnitude(axis) < 1e-4) Vec3.set(axis, 0, 1, 0);
+    Vec3.normalize(axis, axis);
+
+    const stopPromise = new Promise<Blob>((resolve, reject) => {
+      recorder.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        resolve(new Blob(chunks, { type: mimeType }));
+      };
+      recorder.onerror = (e: any) => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        reject(new Error(e?.error?.message || 'MediaRecorder error'));
+      };
+    });
+
+    recorder.start(100);
+    options?.onProgress?.(1);
+
+    try {
+      const startTime = performance.now();
+      await new Promise<void>((resolve) => {
+        const step = (now: number) => {
+          const elapsed = now - startTime;
+          const frac = Math.min(1, elapsed / durationMs);
+          const theta = frac * Math.PI * 2;
+          const cosT = Math.cos(theta);
+          const sinT = Math.sin(theta);
+          // Rodrigues' rotation formula: v_rot = v*cos(t) + (k x v)*sin(t) + k*(k.v)*(1-cos(t))
+          const kCrossV = Vec3.cross(Vec3(), axis, offset);
+          const kDotV = Vec3.dot(axis, offset);
+          const rx = offset[0] * cosT + kCrossV[0] * sinT + axis[0] * kDotV * (1 - cosT);
+          const ry = offset[1] * cosT + kCrossV[1] * sinT + axis[1] * kDotV * (1 - cosT);
+          const rz = offset[2] * cosT + kCrossV[2] * sinT + axis[2] * kDotV * (1 - cosT);
+          this.setCameraPose(
+            {
+              ...origPose,
+              position: [tgt[0] + rx, tgt[1] + ry, tgt[2] + rz],
+              up: [axis[0], axis[1], axis[2]],
+            },
+            0,
+          );
+          options?.onProgress?.(Math.min(99, Math.max(1, Math.round(frac * 100))));
+          if (frac < 1) {
+            requestAnimationFrame(step);
+          } else {
+            resolve();
+          }
+        };
+        requestAnimationFrame(step);
+      });
+    } finally {
+      this.setCameraPose(origPose, 0);
+      await nextFrames(2);
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    }
+
+    const blob = await stopPromise;
+    options?.onProgress?.(100);
+    return blob;
+  }
+
   focusPoint(coord: [number, number, number], radius = 8.5): void {
     const cam = this.plugin?.canvas3d?.camera;
     if (!cam) return;

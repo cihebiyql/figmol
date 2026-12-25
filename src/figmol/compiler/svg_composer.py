@@ -382,13 +382,14 @@ def render_3d_overlay_svg_group(
         bh = small_fs * 1.48
         bx, by = mx - bw / 2, my - bh / 2
         if panel_x + 4 <= bx and bx + bw <= panel_x + panel_w - 4 and panel_y + 4 <= by and by + bh <= panel_y + panel_h - 4:
+            m_col = _esc(m.color)
             elems.append(
                 f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                f'rx="{3.5*scale_factor:.1f}" fill="#FFF1F2" stroke="{m.color}" stroke-width="{1.1*scale_factor:.2f}" />'
+                f'rx="{3.5*scale_factor:.1f}" fill="#FFF1F2" stroke="{m_col}" stroke-width="{1.1*scale_factor:.2f}" />'
             )
             elems.append(
                 f'<text x="{mx:.1f}" y="{my + small_fs*0.34:.1f}" text-anchor="middle" '
-                f'font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{m.color}">{_esc(txt)}</text>'
+                f'font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{m_col}">{_esc(txt)}</text>'
             )
 
     if any_low_conf_contact or any(p.get("low_conf") for p in placed):
@@ -415,6 +416,72 @@ def render_3d_overlay_svg_group(
         )
 
     return "\n".join(elems), placed_meta
+
+
+def _apply_layout2d_overrides(
+    raw_layout: dict[str, Any], overrides: dict[str, Any]
+) -> dict[str, Any]:
+    """Return a copy of layout_2d with user-dragged coordinates applied and connected edges re-attached."""
+    if not overrides:
+        return raw_layout
+    ov_map = {
+        k: (float(v.x), float(v.y)) if hasattr(v, "x") else (float(v["x"]), float(v["y"]))
+        for k, v in overrides.items()
+    }
+    out = dict(raw_layout)
+    if raw_layout.get("mode") == "ligand_2d":
+        old_to_new: dict[tuple[str, str], tuple[float, float]] = {}
+        next_pills = []
+        for p in raw_layout.get("residue_pills", []):
+            pid = p.get("id")
+            if pid in ov_map:
+                nx, ny = ov_map[pid]
+                old_to_new[(f"{float(p['x']):.3f}", f"{float(p['y']):.3f}")] = (nx, ny)
+                next_pills.append({**p, "x": nx, "y": ny})
+            else:
+                next_pills.append(p)
+        next_edges = []
+        for e in raw_layout.get("edges", []):
+            hit = old_to_new.get((f"{float(e['x2']):.3f}", f"{float(e['y2']):.3f}"))
+            next_edges.append({**e, "x2": hit[0], "y2": hit[1]} if hit else e)
+        out["residue_pills"] = next_pills
+        out["edges"] = next_edges
+        return out
+
+    left_map: dict[tuple[str, str], tuple[float, float]] = {}
+    right_map: dict[tuple[str, str], tuple[float, float]] = {}
+    next_left = []
+    for n in raw_layout.get("left_nodes", []):
+        nid = n.get("id")
+        if nid in ov_map:
+            nx, ny = ov_map[nid]
+            left_map[(f"{float(n['x']):.3f}", f"{float(n['y']):.3f}")] = (nx, ny)
+            next_left.append({**n, "x": nx, "y": ny})
+        else:
+            next_left.append(n)
+    next_right = []
+    for n in raw_layout.get("right_nodes", []):
+        nid = n.get("id")
+        if nid in ov_map:
+            nx, ny = ov_map[nid]
+            right_map[(f"{float(n['x']):.3f}", f"{float(n['y']):.3f}")] = (nx, ny)
+            next_right.append({**n, "x": nx, "y": ny})
+        else:
+            next_right.append(n)
+    next_edges = []
+    for e in raw_layout.get("edges", []):
+        h1 = left_map.get((f"{float(e['x1']):.3f}", f"{float(e['y1']):.3f}"))
+        h2 = right_map.get((f"{float(e['x2']):.3f}", f"{float(e['y2']):.3f}"))
+        ne = dict(e)
+        if h1:
+            ne["x1"], ne["y1"] = h1
+        if h2:
+            ne["x2"], ne["y2"] = h2
+        next_edges.append(ne)
+    out["left_nodes"] = next_left
+    out["right_nodes"] = next_right
+    out["edges"] = next_edges
+    return out
 
 
 def render_2d_interaction_svg_group(
@@ -461,7 +528,7 @@ def render_2d_interaction_svg_group(
         f'<rect x="{panel_x:.1f}" y="{panel_y:.1f}" width="{panel_w:.1f}" height="{panel_h:.1f}" '
         f'rx="{8*scale_factor:.1f}" fill="#FAFBFD" stroke="#E2E8F0" stroke-width="{1.2*scale_factor:.2f}" />'
     ]
-    layout = report.layout_2d
+    layout = _apply_layout2d_overrides(report.layout_2d, spec.annotations.layout_2d_overrides)
     inner_x = panel_x + 16.0 * scale_factor
     inner_y = panel_y + 34.0 * scale_factor
     inner_w = panel_w - 32.0 * scale_factor
@@ -1040,6 +1107,7 @@ def compose_full_annotation_svg(
     projected_overview: dict[str, list[float]] | None = None,
     inset_box_px: list[float] | None = None,
     superposition_info: dict[str, Any] | None = None,
+    active_diff: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Compose the complete co-registered pure editable vector SVG overlay for the whole figure."""
     pal = spec.resolved_palette()
@@ -1169,7 +1237,25 @@ def compose_full_annotation_svg(
             else:
                 base_legend = [("#1D4ED8", "Rigid (low B)", False), ("#E2E8F0", "Medium", False), ("#DC2626", "Flexible (high B)", False)]
 
-        if spec.interactions.enabled and not (superposition_info and spec.layout.mode == "superposition_compare"):
+        if active_diff and active_diff.get("summary"):
+            ds = active_diff["summary"]
+            sc = ds.get("status_counts", {})
+            base_legend = [
+                ("#059669", "+ΔΔSASA", False),
+                ("#F1F5F9", "0", False),
+                ("#DC2626", "−ΔΔSASA", False),
+            ]
+            contact_legend = [
+                ("#059669", f"+Gained ({sc.get('gained', 0)})", True),
+                ("#DC2626", f"−Lost ({sc.get('lost', 0)})", True),
+            ]
+            if sc.get("mutated", 0) > 0:
+                contact_legend.append(("#7C3AED", f"ΔMut ({sc['mutated']})", True))
+            if sc.get("strengthened", 0) > 0:
+                contact_legend.append(("#0284C7", f"↑Stronger ({sc['strengthened']})", True))
+            if sc.get("weakened", 0) > 0:
+                contact_legend.append(("#D97706", f"↓Weaker ({sc['weakened']})", True))
+        elif spec.interactions.enabled and not (superposition_info and spec.layout.mode == "superposition_compare"):
             visible = set(spec.interactions.show_types_3d)
             mapping = [
                 ("HBond", pal["hbond"], "H-bond"),

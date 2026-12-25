@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -30,6 +30,7 @@ class OpenRequest(BaseModel):
     partner_chain: str | None = None
     partner_resname: str | None = None
     mobile_path_or_id: str | None = None
+    assembly_mode: str = "asu"
 
 
 class TemplateApplyRequest(BaseModel):
@@ -109,12 +110,25 @@ class TriageLedgerUpdateRequest(BaseModel):
 
 class TriageFastaRequest(BaseModel):
     folder: str | None = None
+    anchor_residues: list[str] = []
+    max_files: int = 200
+    recursive: bool = True
     only_accepted_or_starred: bool = False
+    canonical_only: bool = True
     top_n: int = 96
 
 
 class DiffInteractionsRequest(BaseModel):
     variant_path_or_id: str
+
+
+class AssemblySwitchRequest(BaseModel):
+    mode: str = "asu"  # asu | bioassembly
+
+
+class ExportPptxRequest(BaseModel):
+    figure_png_base64: str
+    stem: str = "figmol_slides"
 
 
 class Layout2DOverrideRequest(BaseModel):
@@ -248,18 +262,29 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
     @app.get("/api/structure/{sha_prefix}.cif")
     async def serve_structure(
         sha_prefix: str,
+        asm: str = Query(default="asu"),
         token_q: str | None = Query(default=None, alias="token"),
         x_figmol_token: str | None = Header(default=None),
     ) -> FileResponse:
         _verify_token(x_figmol_token, token_q)
         if not SHA_PREFIX_RE.match(sha_prefix):
             raise HTTPException(status_code=400, detail="Invalid structure identifier format.")
+        is_bio = asm.strip().lower() in ("bioassembly", "bio", "assembly", "1")
         cpx = eng.active_complex
-        if cpx is not None and cpx.sha256.startswith(sha_prefix) and cpx.served_cif_path.exists():
+        if (
+            cpx is not None
+            and cpx.sha256.startswith(sha_prefix)
+            and ((is_bio and cpx.active_assembly_mode == "bioassembly") or (not is_bio and cpx.active_assembly_mode == "asu"))
+            and cpx.served_cif_path.exists()
+        ):
             return FileResponse(cpx.served_cif_path, media_type="chemical/x-cif")
-        cand = eng.store.cache_dir / f"{sha_prefix}_served.cif"
+        suffix = "_bioasm_served.cif" if is_bio else "_served.cif"
+        cand = eng.store.cache_dir / f"{sha_prefix}{suffix}"
         if cand.exists():
             return FileResponse(cand, media_type="chemical/x-cif")
+        fallback = eng.store.cache_dir / f"{sha_prefix}_served.cif"
+        if fallback.exists():
+            return FileResponse(fallback, media_type="chemical/x-cif")
         raise HTTPException(status_code=404, detail="Structure CIF not found in local cache.")
 
     @app.get("/api/aligned/{filename}")
@@ -286,6 +311,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 partner_chain=req.partner_chain,
                 partner_resname=req.partner_resname,
                 mobile_path_or_id=req.mobile_path_or_id,
+                assembly_mode=req.assembly_mode,
             )
             payload = _view_payload()
         except Exception as exc:
@@ -527,16 +553,33 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
     async def batch_triage_fasta(req: TriageFastaRequest, x_figmol_token: str | None = Header(default=None)) -> PlainTextResponse:
         """Export shortlisted candidate sequences as FASTA ready for SeqClone 96/384 batch cloning."""
         _verify_token(x_figmol_token)
-        from figmol.science.batch_triage import export_shortlist_fasta, triage_folder
+        from figmol.science.batch_triage import export_shortlist_fasta_with_report, triage_folder
 
         target_dir = req.folder or str(Path(__file__).resolve().parents[3] / "benchmarks")
         try:
             safe_folder = validate_safe_out_dir(target_dir)
-            res = triage_folder(safe_folder, store=eng.store, interaction_engine=eng.interactions)
-            fasta = export_shortlist_fasta(
-                res, only_accepted_or_starred=req.only_accepted_or_starred, top_n=req.top_n
+            res = triage_folder(
+                safe_folder,
+                store=eng.store,
+                interaction_engine=eng.interactions,
+                anchor_residues=req.anchor_residues,
+                max_files=req.max_files,
+                recursive=req.recursive,
             )
-            return PlainTextResponse(fasta, media_type="text/plain; charset=utf-8")
+            fasta, excluded = export_shortlist_fasta_with_report(
+                res,
+                only_accepted_or_starred=req.only_accepted_or_starred,
+                top_n=req.top_n,
+                canonical_only=req.canonical_only,
+            )
+            return PlainTextResponse(
+                fasta,
+                media_type="text/plain; charset=utf-8",
+                headers={
+                    "X-FigMOL-Excluded-Count": str(len(excluded)),
+                    "X-FigMOL-Excluded-Names": ",".join(e["name"] for e in excluded[:10]),
+                },
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -548,6 +591,70 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         _verify_token(x_figmol_token)
         try:
             return eng.compare_with_variant(req.variant_path_or_id)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/diff/overlay-3d")
+    async def diff_overlay_3d(
+        req: DiffInteractionsRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Overlay 3D red-lost / green-gained differential contact tubes + ΔΔSASA surface heatmap onto Mol* canvas."""
+        _verify_token(x_figmol_token)
+        try:
+            eng.apply_diff_3d_overlay(req.variant_path_or_id)
+            payload = _view_payload()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _broadcast_state(payload)
+        return payload
+
+    @app.post("/api/diff/clear-3d")
+    async def diff_clear_3d(x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Clear active 3D Δ-Diff overlay and restore normal visualization."""
+        _verify_token(x_figmol_token)
+        eng.clear_diff_3d_overlay()
+        payload = _view_payload()
+        await _broadcast_state(payload)
+        return payload
+
+    @app.post("/api/assembly")
+    async def switch_assembly(
+        req: AssemblySwitchRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        """Toggle the loaded crystal structure between Asymmetric Unit (ASU) and Biological Assembly 1."""
+        _verify_token(x_figmol_token)
+        try:
+            eng.switch_assembly_mode(req.mode)
+            payload = _view_payload()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _broadcast_state(payload)
+        return payload
+
+    @app.post("/api/export-pptx")
+    async def export_pptx(
+        req: ExportPptxRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> Response:
+        """Build and download a native editable 16:9 PowerPoint (.pptx) slide deck with figure + editable Table S1."""
+        import base64
+
+        _verify_token(x_figmol_token)
+        try:
+            b64 = req.figure_png_base64.strip()
+            if "," in b64 and b64.lower().startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            if len(b64) > 35_000_000:
+                raise ValueError("Figure image payload exceeds 25 MB limit.")
+            png_bytes = base64.b64decode(b64, validate=True)
+            if len(png_bytes) > 25 * 1024 * 1024:
+                raise ValueError("Figure image exceeds 25 MB limit.")
+            safe_stem = validate_safe_stem(req.stem)
+            pptx_bytes = eng.export_pptx_slide(png_bytes)
+            return Response(
+                content=pptx_bytes,
+                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pptx"'},
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

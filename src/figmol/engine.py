@@ -198,6 +198,7 @@ class StudioEngine:
         self.history = SpecHistory(FigureSpec())
         self._active_complex: CanonicalComplex | None = None
         self._active_superposition: dict[str, Any] | None = None
+        self._active_diff: dict[str, Any] | None = None
 
     @property
     def spec(self) -> FigureSpec:
@@ -215,10 +216,12 @@ class StudioEngine:
         partner_chain: str | None = None,
         partner_resname: str | None = None,
         mobile_path_or_id: str | None = None,
+        assembly_mode: str = "asu",
     ) -> dict[str, Any]:
-        cpx = self.store.load(path_or_id)
+        cpx = self.store.load(path_or_id, assembly_mode=assembly_mode)
         self._active_complex = cpx
         self._active_superposition = None
+        self._active_diff = None
 
         # Choose sensible default template if none specified
         chosen_tpl = template_id
@@ -445,7 +448,63 @@ class StudioEngine:
         ref_rep = self._compute_interactions(self.spec, ref_cpx)
         var_cpx = self.store.load(variant_path_or_id)
         var_rep = self.interactions.analyze(var_cpx, self.spec.interactions, numbering=self.spec.numbering)
-        return compare_interactions(ref_cpx, ref_rep, var_cpx, var_rep, numbering=self.spec.numbering)
+        res = compare_interactions(ref_cpx, ref_rep, var_cpx, var_rep, numbering=self.spec.numbering)
+        res["variant_path"] = str(var_cpx.source_path)
+        return res
+
+    def apply_diff_3d_overlay(self, variant_path_or_id: str) -> dict[str, Any]:
+        """Compute Δ-Diff vs variant and activate 3D red-lost/green-gained tubes + ΔΔSASA surface heatmap."""
+        diff_res = self.compare_with_variant(variant_path_or_id)
+        self._active_diff = diff_res
+        return self.build_view_payload()
+
+    def clear_diff_3d_overlay(self) -> dict[str, Any]:
+        """Disable 3D Δ-Diff overlay and restore normal contact + surface coloring."""
+        self._active_diff = None
+        return self.build_view_payload()
+
+    def switch_assembly_mode(self, mode: str) -> dict[str, Any]:
+        """Toggle the active structure between crystallographic Asymmetric Unit (ASU) and Biological Assembly 1."""
+        if self._active_complex is None:
+            raise RuntimeError("No structure loaded yet. Call open_structure first.")
+        target_mode = "bioassembly" if str(mode).strip().lower() in ("bioassembly", "bio", "assembly", "1") else "asu"
+        src_path = str(self._active_complex.source_path)
+        tpl = self.spec.template_id
+        cpx = self.store.load(src_path, assembly_mode=target_mode)
+        self._active_complex = cpx
+        self._active_diff = None
+        self._active_superposition = None
+        updated = self.spec.model_copy(deep=True)
+        updated.receptor_chain = cpx.default_receptor_chain
+        updated.receptor_chains = list(cpx.default_receptor_chains)
+        updated.partner_chain = cpx.default_partner_chain
+        updated.partner_chains = list(cpx.default_partner_chains)
+        updated.partner_resname = cpx.default_partner_resname
+        updated.partner_auth_seq = cpx.default_partner_auth_seq
+        updated.partner_icode = cpx.default_partner_icode
+        report = self._compute_interactions(updated, cpx)
+        inset_cam, overview_cam = compute_optimal_cameras(
+            cpx,
+            report,
+            receptor_chain=updated.receptor_chain,
+            partner_chain=updated.partner_chain,
+            partner_resname=updated.partner_resname,
+            receptor_chains=updated.receptor_chains or None,
+            partner_chains=updated.partner_chains or None,
+            partner_auth_seq=updated.partner_auth_seq,
+            partner_icode=updated.partner_icode,
+            tight_single_col=(updated.layout.mode == "single_3d" and updated.layout.width_mm <= 105.0),
+        )
+        updated.camera = inset_cam
+        updated.overview_camera = overview_cam
+        self.history.push(updated, f"Assembly {cpx.active_assembly_mode} ({tpl})")
+        return self.build_view_payload()
+
+    def export_pptx_slide(self, figure_png_bytes: bytes, out_path: Path | None = None) -> bytes:
+        """Compile a native editable widescreen 16:9 PowerPoint (.pptx) deck for the active figure."""
+        from figmol.compiler.pptx_exporter import export_pptx_from_engine
+
+        return export_pptx_from_engine(self, figure_png_bytes=figure_png_bytes, out_path=out_path)
 
     def lint_active_structure(self, clash_overlap_threshold: float = 0.40) -> dict[str, Any]:
         """Run zero-GPL StructLint checkup (SARIF + JSON) on the currently loaded structure."""
@@ -707,8 +766,10 @@ class StudioEngine:
 
         cpx = self._active_complex
         report = self._compute_interactions(spec, cpx)
+        asm_q = f"asm={cpx.active_assembly_mode}"
+        tok_q = f"&token={auth_token}" if auth_token else ""
         q_tok = f"?token={auth_token}" if auth_token else ""
-        struct_url = f"{api_base}/api/structure/{cpx.sha256[:16]}.cif{q_tok}"
+        struct_url = f"{api_base}/api/structure/{cpx.sha256[:16]}.cif?{asm_q}{tok_q}"
         aligned_url: str | None = None
         if self._active_superposition and self._active_superposition.get("aligned_cif_path"):
             aligned_name = Path(self._active_superposition["aligned_cif_path"]).name
@@ -723,6 +784,7 @@ class StudioEngine:
             overview_mode=False,
             aligned_mobile_url=aligned_url,
             superposition_info=self._active_superposition,
+            active_diff=self._active_diff,
         )
         mvs_overview = None
         if spec.layout.mode == "overview_inset":
@@ -739,7 +801,9 @@ class StudioEngine:
         for meas in spec.layers.custom_measurements:
             mid = [round(0.5 * (meas.coord1[k] + meas.coord2[k]), 3) for k in range(3)]
             anchors_3d[f"meas:{meas.id}"] = mid
-        methods = generate_methods_snippet(spec, cpx, report, superposition_info=self._active_superposition)
+        methods = generate_methods_snippet(
+            spec, cpx, report, superposition_info=self._active_superposition, active_diff=self._active_diff
+        )
         total_w, total_h, panel_boxes = compute_panel_layout(spec)
 
         return {
@@ -750,6 +814,16 @@ class StudioEngine:
             "interactions": report.to_dict(numbering=spec.numbering),
             "pae_matrix": cpx.pae_matrix,
             "superposition": self._active_superposition,
+            "active_diff": (
+                {
+                    "summary": self._active_diff["summary"],
+                    "variant_path": self._active_diff.get("variant_path"),
+                    "diff_contacts": self._active_diff.get("diff_contacts", [])[:30],
+                    "residue_sasa_deltas": self._active_diff.get("residue_sasa_deltas", [])[:15],
+                }
+                if self._active_diff
+                else None
+            ),
             "mvs_primary": mvs_primary,
             "mvs_overview": mvs_overview,
             "anchors_3d": anchors_3d,
@@ -797,6 +871,7 @@ class StudioEngine:
             projected_overview=projected_overview,
             inset_box_px=inset_box_px,
             superposition_info=self._active_superposition,
+            active_diff=self._active_diff,
         )
 
     def select_residues_within(
@@ -902,11 +977,20 @@ class StudioEngine:
         recipe.save(recipe_path)
 
         mvs_path = safe_child_path(safe_dir, f"{safe_stem}_state.mvsj")
-        mvs = compile_mvs(effective_spec, cpx, report, structure_url=cpx.source_path.name, camera=effective_spec.camera)
+        mvs = compile_mvs(
+            effective_spec,
+            cpx,
+            report,
+            structure_url=cpx.source_path.name,
+            camera=effective_spec.camera,
+            active_diff=self._active_diff,
+        )
         mvs_path.write_text(json.dumps(mvs, indent=2, ensure_ascii=False), encoding="utf-8")
 
         methods_path = safe_child_path(safe_dir, f"{safe_stem}_methods.txt")
-        methods_text = generate_methods_snippet(effective_spec, cpx, report, superposition_info=self._active_superposition)
+        methods_text = generate_methods_snippet(
+            effective_spec, cpx, report, superposition_info=self._active_superposition, active_diff=self._active_diff
+        )
         methods_path.write_text(methods_text + "\n", encoding="utf-8")
 
         import gemmi

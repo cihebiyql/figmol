@@ -11,6 +11,15 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     chunkSizeWarningLimit: 6000,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/molstar')) return 'vendor-molstar';
+          if (id.includes('node_modules/react') || id.includes('node_modules/lucide-react')) return 'vendor-ui';
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

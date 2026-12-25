@@ -210,6 +210,11 @@ export interface StudioStatePayload {
     default_partner_chain: string | null;
     default_partner_resname: string | null;
     partner_kind: string;
+    model_count?: number;
+    has_bioassembly?: boolean;
+    bioassembly_id?: string | null;
+    bioassembly_chain_count?: number;
+    active_assembly_mode?: 'asu' | 'bioassembly';
     plddt_detected: boolean;
     confidence_metrics: Record<string, any>;
     has_pae: boolean;
@@ -313,6 +318,12 @@ export interface StudioStatePayload {
   };
   pae_matrix?: number[][] | null;
   superposition?: Record<string, any> | null;
+  active_diff?: {
+    summary: Record<string, any>;
+    variant_path?: string | null;
+    diff_contacts: any[];
+    residue_sasa_deltas: any[];
+  } | null;
   mvs_primary?: Record<string, any>;
   mvs_overview?: Record<string, any> | null;
   anchors_3d?: Record<string, [number, number, number]>;

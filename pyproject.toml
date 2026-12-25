@@ -1,11 +1,11 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "figmol"
-version = "0.3.0"
-description = "Open-source local-first PyMOL alternative for publication-grade protein, antibody & peptide visualization, 3D+2D vector interaction diagrams, AF3/Boltz-2 batch triage (ipSAE/ΔSASA), and 13-tool MCP server"
+version = "0.4.0"
+description = "Open-source local-first PyMOL alternative for publication-grade protein, antibody & peptide visualization, 3D+2D vector interaction diagrams, 3D Δ-Diff, editable PPTX/360° video, AF3/Boltz-2 batch triage (ipSAE/ΔSASA), and 18-tool MCP server"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]

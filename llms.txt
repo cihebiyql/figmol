@@ -1,6 +1,6 @@
 # FigMOL
 
-> Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), and a 13-tool Model Context Protocol (MCP) server.
+> Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, 3D red-lost/green-gained `Δ-Diff` + `ΔΔSASA` overlays, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), zero-GPL Studio workbench (StructLint, Developability, Peptide-to-CoFold), editable PowerPoint (`.pptx`) & 360° turntable video (`.webm`) export, and an 18-tool Model Context Protocol (MCP) server.
 
 - Repository: https://github.com/cihebiyql/figmol
 - PyPI package: https://pypi.org/project/figmol/ (`pip install figmol` / `uvx figmol`)
@@ -8,23 +8,29 @@
 - Privacy: 100% local-first on `127.0.0.1` (`--offline` air-gapped mode supported)
 
 ## Core Capabilities
-- **8 Publication Templates (`T1`–`T8`)**: `T1_overview_inset`, `T2_pocket_2d_split`, `T3_surface_physicochem`, `T4_epitope_superposition`, `T5_ai_confidence_pae`, `T6_cyclic_modification`, `T7_goodsell_illustrative`, `T8_pocket_single_col`.
-- **Direct Surface, Multi-Chain & PyMOL/ChimeraX Controls**: 8 receptor representations (`cartoon`, `cartoon_surface`, `surface`, `surface_esp`, `surface_hydrophobicity`, `surface_interface` (buried ΔSASA binding footprint), `surface_bfactor` (B-factor / pLDDT), `spacefill`), `molecular` vs `gaussian` surface toggle, ChimeraX 4-preset lighting (`Soft AO / Studio / Flat / Goodsell`), live 60fps opacity/slab/fog/outline sliders, orthographic/perspective camera, cohesive dark/light 3D+2D mode, automatic multi-chain Fab H+L antibody / PROTAC ternary / protein–DNA/RNA pairing with clickable CDR1/2/3 loop focus, always-visible context chains, live 3D atom hover HUD, weightless residue micro-action capsule, 3D free 2-point distance measurement, `within R Å` selection manager, 2-structure Cα `align` superposition, duplicate-copy-aware receptor/partner/ligand switching, manual camera pose preservation (`sha256` auto-reframe on new structure), visual thumbnail scene bookmarks persisted in YAML, 2-column visual template cards with camera lock, `?` shortcut cheat-sheet, action history log, 100% EN/ZH bilingual UI, and one-click 2× HD screenshot to clipboard.
-- **Interaction & Quantification Engine**: Stress-tested 121/121 PASS across real RCSB PDB complexes (antibodies, nanobodies, small molecules, covalent/metal/heme, cyclic peptides, PROTACs, protein–DNA/RNA, NMR/monomers). Altloc-deduplicated, antibody `icode`-aware (`(chain, auth_seq, icode)`), embedded mmCIF `_chem_comp_bond` / optional CCD chemistry, hybridization lone-pair cone geometry (or Baker–Hubbard explicit-H when H present), minimum heavy-atom pair salt bridges preserving backbone H-bonds, multi-chain metal coordination, asymmetric halogen σ-hole (`≥140°`), bifurcated water bridges (`72°–155°`), π–π / cation–π / CH–π / S–π / amide–π, covalent 1–3 clash exclusion, single-structure Bondi vdW clash gating, exact 2-sided vectorized Shrake–Rupley `ΔSASA`, Dunbrack 2025 `ipSAE`, `LIS`, `pDockQ2`, Fab/VHH/scFv conserved-anchor **CDR1/2/3**, and cyclic peptide exposed-NH permeability radar.
-- **Outputs**: interface contacts Supplementary Table S1 (CSV / TSV / Markdown), 300/600 DPI composite PNG + transparent 3D PNG + co-registered editable vector SVG + declarative YAML recipe + MolViewSpec v1.8 JSON + synced paper Methods text + 44 KB zero-CDN standalone offline interactive HTML + PyMOL (`.pml`) / ChimeraX (`.cxc`) escape hatches.
+- **8 Publication Templates (`T1`–`T8`) + Live `T1` Overview (a) PiP**: `T1_overview_inset` (with live collapsible corner Overview (a) PiP + dashed `Zoom (b)` box), `T2_pocket_2d_split`, `T3_surface_physicochem`, `T4_epitope_superposition`, `T5_ai_confidence_pae`, `T6_cyclic_modification`, `T7_goodsell_illustrative`, `T8_pocket_single_col`.
+- **Direct Surface, Biological Assembly & PyMOL/ChimeraX Controls**: 8 receptor representations (`cartoon`, `cartoon_surface`, `surface`, `surface_esp`, `surface_hydrophobicity`, `surface_interface` (buried ΔSASA binding footprint), `surface_bfactor` (B-factor / pLDDT), `spacefill`), `ASU` vs `BioAssembly 1` crystallographic oligomer toggle (`gemmi.make_assembly`), `molecular` vs `gaussian` surface toggle, ChimeraX 4-preset lighting (`Soft AO / Studio / Flat / Goodsell`), live 60fps opacity/slab/fog/outline sliders, orthographic/perspective camera, cohesive dark/light 3D+2D mode, automatic multi-chain Fab H+L antibody / PROTAC ternary / protein–DNA/RNA pairing with clickable CDR1/2/3 loop focus, live 3D atom hover HUD, weightless residue micro-action capsule, 3D free 2-point distance measurement, `within R Å` selection manager, 2-structure Cα `align` superposition, manual camera pose preservation, visual thumbnail scene bookmarks persisted in YAML, 100% EN/ZH bilingual UI, and one-click 2× HD screenshot to clipboard.
+- **3D `Δ-Diff` & Zero-GPL Studio Workbench**: 3D red-lost / green-gained differential contact tubes + diverging `ΔΔSASA` surface heatmap, SARIF v2.1.0 `StructLint` & `StructFixer` (right-handed CORN-rule L/D chirality verified), green-light Developability (Static SASA + TAP PSH/PPC/PNC; patented SAP avoided), and Peptide-to-CoFold compiler (Boltz-2 YAML, Protenix-v1 JSON, AF3 JSON, HELM, BILN, CRO CSV).
+- **Interaction & Quantification Engine**: Stress-tested 121/121 PASS across real RCSB PDB complexes. Altloc-deduplicated, antibody `icode`-aware, embedded mmCIF `_chem_comp_bond` / optional CCD chemistry, hybridization lone-pair cone geometry (or Baker–Hubbard explicit-H when H present), minimum heavy-atom pair salt bridges, multi-chain metal coordination, asymmetric halogen σ-hole (`≥140°`), bifurcated water bridges (`72°–155°`), π–π / cation–π / CH–π / S–π / amide–π, vectorized Shrake–Rupley `ΔSASA`, Dunbrack 2025 `ipSAE`, `LIS`, `pDockQ2`, Fab/VHH/scFv CDR1/2/3, and cyclic peptide exposed-NH permeability radar.
+- **Outputs**: Native editable 16:9 PowerPoint (`.pptx`, zero external deps, with Table S1 + Methods speaker notes + optional Δ-Diff slide), local 360° turntable video (`.webm`), Supplementary Table S1 (CSV / TSV / Markdown), 300/600 DPI composite PNG + transparent 3D PNG + co-registered editable vector SVG + declarative YAML recipe + MolViewSpec v1.8 JSON + synced paper Methods text + 44 KB zero-CDN standalone offline interactive HTML + PyMOL (`.pml`) / ChimeraX (`.cxc`) escape hatches.
 
 ## CLI Commands
-- `figmol open [structure] [--template ID] [--compare 2nd] [--app] [--offline]`
-- `figmol render <structure> [--template ID] [--dpi 300|600] [--ask "..."] [--html] [--escape-hatches] -o <dir>`
+- `figmol open [structure] [--template ID] [--compare 2nd] [--assembly asu|bioassembly] [--app] [--offline]`
+- `figmol render <structure> [--template ID] [--assembly asu|bioassembly] [--dpi 300|600] [--ask "..."] [--html] [--pptx] [--escape-hatches] -o <dir>`
 - `figmol triage <folder> [--anchors Tyr56,Met769] [-o <dir>]`
 - `figmol contacts <structure> [--fmt markdown|csv|tsv] [-o <file>]`
+- `figmol lint <structure> [--sarif <file>]`
+- `figmol fix <structure> [-o <dir>]`
+- `figmol diff <reference> <variant> [--svg <file>]`
+- `figmol developability <structure> [--chain ID]`
+- `figmol peptide-compile <sequence> [--cyclic] [--mod POS:CCD] [-o <dir>]`
 - `figmol inspect <structure>`
 - `figmol templates`
 - `figmol mcp serve [--transport stdio|streamable-http]`
 - `figmol mcp install <workbuddy|claude-desktop|claude-code|cursor>`
 
-## 13 MCP Tools (`figmol-mcp`)
-`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `export_contacts_table`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`.
+## 18 MCP Tools (`figmol-mcp`)
+`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `export_contacts_table`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`, `lint_structure`, `compare_interactions`, `assess_developability`, `compile_peptide_cofold`, `export_pptx_slide`.
 
 ## Key Documentation
 - [README.md](https://github.com/cihebiyql/figmol/blob/main/README.md)

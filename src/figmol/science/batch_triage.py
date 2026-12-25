@@ -66,6 +66,15 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _pick_first_float(*vals: Any) -> float | None:
+    """Return the first non-None valid float without swallowing legitimate 0.0 values."""
+    for v in vals:
+        f = _safe_float(v)
+        if f is not None:
+            return f
+    return None
+
+
 def _load_bindcraft_tables(base: Path) -> dict[str, dict[str, Any]]:
     """Index BindCraft CSV design stats (`final_design_stats.csv` / `mpnn_design_stats.csv`) by design stem."""
     out: dict[str, dict[str, Any]] = {}
@@ -115,6 +124,14 @@ def detect_model_provenance_and_metrics(
         "sc_rmsd": None,
         "shape_complementarity": None,
         "compliance_warning": None,
+        "vina_kcal_mol": None,
+        "vinardo_kcal_mol": None,
+        "pb_valid": None,
+        "pb_status": None,
+        "pb_pass_ratio": None,
+        "pb_failed_checks": [],
+        "figdock_consensus_rank_score": None,
+        "dual_paradigm_consensus": False,
     }
 
     # 1. BindCraft CSV table match
@@ -139,16 +156,32 @@ def detect_model_provenance_and_metrics(
         if cand.exists():
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
-                if "complex_plddt" in data or "pair_chains_iptm" in data or "boltz" in low_path:
+                if str(data.get("generator") or "").lower().startswith("figdock:") or data.get("schema") == "figdock.triage_sidecar.v1":
+                    meta["model_family"] = "figdock"
+                    meta["vina_kcal_mol"] = _pick_first_float(data.get("vina_kcal_mol"), meta["vina_kcal_mol"])
+                    meta["vinardo_kcal_mol"] = _pick_first_float(data.get("vinardo_kcal_mol"), meta["vinardo_kcal_mol"])
+                    meta["affinity_pred_value"] = _pick_first_float(data.get("affinity_pred_value"), meta["affinity_pred_value"])
+                    meta["affinity_probability_binary"] = _pick_first_float(data.get("affinity_probability_binary"), meta["affinity_probability_binary"])
+                    meta["pb_valid"] = data.get("pb_valid")
+                    meta["pb_status"] = data.get("pb_status")
+                    meta["pb_pass_ratio"] = _pick_first_float(data.get("pb_pass_ratio"), meta["pb_pass_ratio"])
+                    meta["pb_failed_checks"] = list(data.get("pb_failed_checks") or [])
+                    meta["figdock_consensus_rank_score"] = _pick_first_float(
+                        data.get("figdock_consensus_rank_score"), meta["figdock_consensus_rank_score"]
+                    )
+                    meta["dual_paradigm_consensus"] = bool(data.get("dual_paradigm_consensus", False))
+                elif "complex_plddt" in data or "pair_chains_iptm" in data or "boltz" in low_path:
                     meta["model_family"] = "boltzgen" if ("boltzgen" in low_path or "design_score" in data) else "boltz2"
                 elif "design_score" in data or "boltzgen" in str(data.get("model", "")).lower():
                     meta["model_family"] = "boltzgen"
                 elif "sc_rmsd" in data or "rfd3" in low_path or "foundry" in low_path:
                     meta["model_family"] = "foundry_rfd3"
-                meta["iptm"] = _safe_float(data.get("iptm")) or meta["iptm"]
-                meta["ptm"] = _safe_float(data.get("ptm")) or meta["ptm"]
-                meta["confidence_score"] = _safe_float(data.get("confidence_score") or data.get("design_score") or data.get("ranking_score")) or meta["confidence_score"]
-                meta["sc_rmsd"] = _safe_float(data.get("sc_rmsd") or data.get("rmsd"))
+                meta["iptm"] = _pick_first_float(data.get("iptm"), meta["iptm"])
+                meta["ptm"] = _pick_first_float(data.get("ptm"), meta["ptm"])
+                meta["confidence_score"] = _pick_first_float(
+                    data.get("confidence_score"), data.get("design_score"), data.get("ranking_score"), meta["confidence_score"]
+                )
+                meta["sc_rmsd"] = _pick_first_float(data.get("sc_rmsd"), data.get("rmsd"), meta["sc_rmsd"])
             except Exception:
                 pass
 
@@ -160,7 +193,8 @@ def detect_model_provenance_and_metrics(
         if aff.exists():
             try:
                 adata = json.loads(aff.read_text(encoding="utf-8"))
-                meta["model_family"] = "boltz2"
+                if meta["model_family"] != "figdock":
+                    meta["model_family"] = "boltz2"
                 meta["affinity_pred_value"] = _safe_float(adata.get("affinity_pred_value"))
                 meta["affinity_probability_binary"] = _safe_float(adata.get("affinity_probability_binary"))
             except Exception:
@@ -174,9 +208,9 @@ def detect_model_provenance_and_metrics(
             try:
                 if chai_cand.suffix == ".json":
                     cdata = json.loads(chai_cand.read_text(encoding="utf-8"))
-                    meta["iptm"] = _safe_float(cdata.get("iptm")) or meta["iptm"]
-                    meta["ptm"] = _safe_float(cdata.get("ptm")) or meta["ptm"]
-                    meta["confidence_score"] = _safe_float(cdata.get("aggregate_score")) or meta["confidence_score"]
+                    meta["iptm"] = _pick_first_float(cdata.get("iptm"), meta["iptm"])
+                    meta["ptm"] = _pick_first_float(cdata.get("ptm"), meta["ptm"])
+                    meta["confidence_score"] = _pick_first_float(cdata.get("aggregate_score"), meta["confidence_score"])
                 else:
                     with np.load(chai_cand) as npz:
                         if "iptm" in npz:
@@ -188,7 +222,7 @@ def detect_model_provenance_and_metrics(
             except Exception:
                 pass
 
-    # 4. Protenix-v1 summary confidence JSON (enforce open-weights compliance-guard!)
+    # 4. Protenix-v1 summary confidence JSON (open weights only; reject closed v2 weights)
     for p_cand in (
         parent / f"{stem}_summary_confidence.json",
         parent / f"{stem.replace('_sample_', '_summary_confidence_sample_')}.json",
@@ -197,16 +231,16 @@ def detect_model_provenance_and_metrics(
             try:
                 pdata = json.loads(p_cand.read_text(encoding="utf-8"))
                 model_ver = str(pdata.get("model_version") or pdata.get("version") or "").lower()
-                if "v2" in model_ver or "protenix_v2" in low_path:  # compliance-guard
-                    meta["model_family"] = "protenix_blocked_v2"  # compliance-guard
-                    meta["compliance_warning"] = (  # compliance-guard
-                        "WEIGHTS-PROTENIX-V2 guard: proprietary closed weights detected; use Apache-2.0 Protenix-v1 or MIT Boltz-2."  # compliance-guard
+                if "v2" in model_ver or "protenix_v2" in low_path:  # compliance-allow: WEIGHTS-PROTENIX-V2
+                    meta["model_family"] = "protenix_blocked_v2"
+                    meta["compliance_warning"] = (
+                        "WEIGHTS-PROTENIX-V2 guard: proprietary closed weights detected; use Apache-2.0 Protenix-v1 or MIT Boltz-2."  # compliance-allow: WEIGHTS-PROTENIX-V2
                     )
                 else:
                     meta["model_family"] = "protenix_v1"
-                meta["iptm"] = _safe_float(pdata.get("iptm")) or meta["iptm"]
-                meta["ptm"] = _safe_float(pdata.get("ptm")) or meta["ptm"]
-                meta["confidence_score"] = _safe_float(pdata.get("ranking_score")) or meta["confidence_score"]
+                meta["iptm"] = _pick_first_float(pdata.get("iptm"), meta["iptm"])
+                meta["ptm"] = _pick_first_float(pdata.get("ptm"), meta["ptm"])
+                meta["confidence_score"] = _pick_first_float(pdata.get("ranking_score"), meta["confidence_score"])
             except Exception:
                 pass
 
@@ -217,9 +251,9 @@ def detect_model_provenance_and_metrics(
                 rdata = json.loads(rfd_cand.read_text(encoding="utf-8"))
                 if isinstance(rdata, dict) and ("rfd3" in low_path or "foundry" in low_path or "sc_rmsd" in rdata or "rfd" in str(rdata.get("generator", "")).lower()):
                     meta["model_family"] = "foundry_rfd3"
-                    meta["iptm"] = _safe_float(rdata.get("iptm")) or meta["iptm"]
-                    meta["ptm"] = _safe_float(rdata.get("ptm")) or meta["ptm"]
-                    meta["sc_rmsd"] = _safe_float(rdata.get("sc_rmsd")) or meta["sc_rmsd"]
+                    meta["iptm"] = _pick_first_float(rdata.get("iptm"), meta["iptm"])
+                    meta["ptm"] = _pick_first_float(rdata.get("ptm"), meta["ptm"])
+                    meta["sc_rmsd"] = _pick_first_float(rdata.get("sc_rmsd"), meta["sc_rmsd"])
             except Exception:
                 pass
 
@@ -244,16 +278,20 @@ def detect_model_provenance_and_metrics(
 
 
 def _composite_triage_score(row: dict[str, Any], anchor_total: int = 0) -> float:
-    """Compute a transparent, deterministic multi-factor triage score (incorporating hotspot anchor_hits when provided)."""
-    ipsae = float(row.get("ipsae") or 0.0)
-    iptm = float(row.get("iptm") or 0.0)
+    """Compute a transparent, deterministic multi-factor triage score.
+
+    Prefers stricter `ipsae` over `iptm` when both exist (never `max(ipsae, iptm)` which defeats ipSAE).
+    """
+    ipsae_val = row.get("ipsae")
+    iptm_val = row.get("iptm")
+    conf_primary = float(ipsae_val) if ipsae_val is not None else (float(iptm_val) if iptm_val is not None else None)
     plddt = float(row.get("mean_plddt") or 0.0) / 100.0
     buried = min(float(row.get("buried_area_a2") or 0.0), 1200.0) / 1200.0
     polar = min(int(row.get("hbonds", 0)) + 2 * int(row.get("salt_bridges", 0)) + int(row.get("pi_stacking", 0)), 14) / 14.0
     clash_pen = min(int(row.get("steric_clashes", 0)), 10) * 0.08
     anchor_frac = (int(row.get("anchor_hits", 0)) / float(anchor_total)) if anchor_total > 0 else 0.0
-    if ipsae > 0 or iptm > 0:
-        base = 0.35 * max(ipsae, iptm) + 0.20 * plddt + 0.25 * buried + 0.20 * polar
+    if conf_primary is not None:
+        base = 0.35 * conf_primary + 0.20 * plddt + 0.25 * buried + 0.20 * polar
     else:
         base = 0.50 * buried + 0.50 * polar
     score = (0.75 * base + 0.25 * anchor_frac) if anchor_total > 0 else base
@@ -378,13 +416,29 @@ def triage_folder(
         for r_lbl in ifp:
             hotspot_freq[r_lbl] = hotspot_freq.get(r_lbl, 0) + 1
 
-        anchor_hits = sum(1 for r_lbl in ifp if r_lbl.upper() in anchor_norm) if anchor_norm else 0
+        # Match anchor hotspots flexibly: 'Met769', 'MET769', 'A:769', or bare '769'
+        if anchor_norm:
+            hit_keys: set[str] = set()
+            for c in rep.contacts:
+                if c.kind in ("IMHB", "CovalentBridge"):
+                    continue
+                r_lbl = format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode).upper()
+                seq_s = f"{c.receptor_auth_seq}{c.receptor_icode.strip()}".upper()
+                ch_seq = f"{c.receptor_chain}:{seq_s}".upper()
+                if r_lbl in anchor_norm or seq_s in anchor_norm or ch_seq in anchor_norm:
+                    hit_keys.add(r_lbl)
+            anchor_hits = len(hit_keys)
+        else:
+            anchor_hits = 0
+
         conf = cpx.confidence_metrics or {}
-        poly_bfs = [c.mean_bfactor for c in cpx.chains if c.polymer_length > 0]
+        poly_chains = [c for c in cpx.chains if c.polymer_length > 0]
         mean_plddt = None
-        if cpx.plddt_detected and poly_bfs:
+        if cpx.plddt_detected and poly_chains:
             scale = 1.0 if cpx.plddt_scale_100 else 100.0
-            mean_plddt = round(float(sum(poly_bfs) / len(poly_bfs)) * scale, 1)
+            tot_len = sum(c.polymer_length for c in poly_chains)
+            weighted_bf = sum(c.mean_bfactor * c.polymer_length for c in poly_chains) / max(1, tot_len)
+            mean_plddt = round(float(weighted_bf) * scale, 1)
 
         partner_seq = _extract_partner_sequence(cpx, rep.partner_chain)
         ledger_rec = ledger_entries.get(str(fpath)) or ledger_entries.get(fpath.name) or {}
@@ -407,12 +461,20 @@ def triage_folder(
             "affinity_probability_binary": prov.get("affinity_probability_binary"),
             "sc_rmsd": prov.get("sc_rmsd"),
             "shape_complementarity": prov.get("shape_complementarity"),
+            "vina_kcal_mol": prov.get("vina_kcal_mol"),
+            "vinardo_kcal_mol": prov.get("vinardo_kcal_mol"),
+            "pb_valid": prov.get("pb_valid"),
+            "pb_status": prov.get("pb_status"),
+            "pb_pass_ratio": prov.get("pb_pass_ratio"),
+            "pb_failed_checks": prov.get("pb_failed_checks", []),
+            "figdock_consensus_rank_score": prov.get("figdock_consensus_rank_score"),
+            "dual_paradigm_consensus": prov.get("dual_paradigm_consensus", False),
             "ipsae": conf.get("ipsae_computed") if conf.get("ipsae_computed") is not None else conf.get("ipsae"),
             "pdockq2": conf.get("pdockq2"),
             "lis": conf.get("lis"),
             "mean_plddt": mean_plddt,
             "buried_area_a2": rep.buried_area_a2,
-            "apolar_buried_a2": rep.apolar_buried_area_2 if hasattr(rep, "apolar_buried_area_2") else rep.apolar_buried_area_a2,
+            "apolar_buried_a2": rep.apolar_buried_area_a2,
             "hbonds": rep.summary_counts.get("HBond", 0),
             "salt_bridges": rep.summary_counts.get("SaltBridge", 0),
             "pi_stacking": rep.summary_counts.get("PiStacking", 0) + rep.summary_counts.get("CationPi", 0),
@@ -428,12 +490,28 @@ def triage_folder(
             "note": str(ledger_rec.get("note", "")),
         }
         row["composite_score"] = _composite_triage_score(row, anchor_total=len(anchor_norm))
-        row["scoring_scale"] = "ai_confidence_plus_interface" if (row["ipsae"] or row["iptm"]) else "interface_geometry"
+        row["scoring_scale"] = (
+            "ai_confidence_plus_interface"
+            if (row["ipsae"] is not None or row["iptm"] is not None)
+            else "interface_geometry"
+        )
         rows.append(row)
 
-    rows.sort(key=lambda r: (-r["composite_score"], -r["buried_area_a2"], r["steric_clashes"]))
+    # Sort AI-scored designs separately ahead of experimental-only geometry-scored entries so scales never crush each other
+    rows.sort(
+        key=lambda r: (
+            0 if r["scoring_scale"] == "ai_confidence_plus_interface" else 1,
+            -r["composite_score"],
+            -r["buried_area_a2"],
+            r["steric_clashes"],
+        )
+    )
+    scale_counters: dict[str, int] = {}
     for rank_i, r in enumerate(rows, start=1):
         r["rank"] = rank_i
+        sc = r["scoring_scale"]
+        scale_counters[sc] = scale_counters.get(sc, 0) + 1
+        r["scale_rank"] = scale_counters[sc]
 
     # Sequence clustering (MMseqs2 MIT if present, else deterministic k-mer identity)
     seq_clusters = cluster_sequences(
@@ -480,21 +558,33 @@ def triage_folder(
     }
 
 
-def export_shortlist_fasta(
+def export_shortlist_fasta_with_report(
     triage_result: dict[str, Any],
     only_accepted_or_starred: bool = False,
     top_n: int = 96,
-) -> str:
-    """Export top or shortlisted binder/peptide sequences as clean FASTA ready for SeqClone 96/384 batch cloning."""
+    canonical_only: bool = True,
+) -> tuple[str, list[dict[str, str]]]:
+    """Export top or shortlisted binder sequences as FASTA and explicitly report any excluded non-canonical entries.
+
+    When `canonical_only=True`, entries containing non-canonical monomers (`X`, e.g. MSE or AIB/MLE modified peptides)
+    are excluded from ribosomal cloning FASTA AND returned in `excluded` (never silently dropped!).
+    """
+    canonical_aa = set("ACDEFGHIKLMNPQRSTVWY")
     cands = triage_result.get("candidates", [])
     if only_accepted_or_starred:
         picked = [c for c in cands if c.get("decision") == "accept" or c.get("starred")]
     else:
         picked = [c for c in cands if c.get("decision") != "veto"]
     lines: list[str] = []
+    excluded: list[dict[str, str]] = []
     for c in picked[:top_n]:
         seq = (c.get("partner_sequence") or "").strip().upper()
         if not seq:
+            excluded.append({"name": str(c["name"]), "reason": "no_polymer_partner_sequence"})
+            continue
+        if canonical_only and any(ch not in canonical_aa for ch in seq):
+            bad_chars = sorted({ch for ch in seq if ch not in canonical_aa})
+            excluded.append({"name": str(c["name"]), "reason": f"non_canonical_residues:{''.join(bad_chars)}"})
             continue
         clean_name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(c["name"]))
         iptm = c.get("iptm")
@@ -507,7 +597,29 @@ def export_shortlist_fasta(
         lines.append(header)
         for i in range(0, len(seq), 80):
             lines.append(seq[i : i + 80])
-    return "\n".join(lines) + ("\n" if lines else "")
+    header_comment = (
+        f"; excluded_noncanonical={len(excluded)} ({', '.join(e['name'] for e in excluded[:10])})\n"
+        if excluded
+        else ""
+    )
+    fasta_text = header_comment + ("\n".join(lines) + "\n" if lines else "")
+    return fasta_text, excluded
+
+
+def export_shortlist_fasta(
+    triage_result: dict[str, Any],
+    only_accepted_or_starred: bool = False,
+    top_n: int = 96,
+    canonical_only: bool = True,
+) -> str:
+    """Backward-compatible wrapper returning FASTA string (with explicit `; excluded_noncanonical=N` disclosure header if any skipped)."""
+    fasta_text, _ = export_shortlist_fasta_with_report(
+        triage_result,
+        only_accepted_or_starred=only_accepted_or_starred,
+        top_n=top_n,
+        canonical_only=canonical_only,
+    )
+    return fasta_text
 
 
 def render_ifp_heatmap_svg(rows: list[dict[str, Any]], hotspots: list[str]) -> str:
@@ -633,7 +745,9 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
     cols = [
         "rank", "name", "filename", "source_kind", "model_family", "partner_kind", "receptor_chain", "partner",
         "composite_score", "is_pareto_optimal", "seq_cluster_id", "epitope_cluster_id", "decision", "starred",
-        "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "affinity_pred_value", "mean_plddt",
+        "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "vina_kcal_mol", "vinardo_kcal_mol",
+        "pb_status", "pb_pass_ratio", "figdock_consensus_rank_score", "dual_paradigm_consensus",
+        "affinity_pred_value", "mean_plddt",
         "buried_area_a2", "apolar_buried_a2", "hbonds", "salt_bridges", "pi_stacking",
         "water_bridges", "hydrophobic", "steric_clashes", "exposed_nh", "anchor_hits", "partner_sequence",
     ]

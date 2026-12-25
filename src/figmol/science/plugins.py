@@ -9,32 +9,37 @@ from typing import Any
 import numpy as np
 from scipy.spatial import cKDTree
 
+from figmol.science.developability import KD_1
 from figmol.science.interactions import InteractionReport
-from figmol.science.structure import HYDROPHOBICITY_KD, CanonicalComplex, select_primary_atoms
+from figmol.science.structure import AA_3_TO_1, HYDROPHOBICITY_KD, CanonicalComplex, select_primary_atoms
 
 
 def plugin_status() -> dict[str, dict[str, Any]]:
-    """Report availability of optional green-light external structural plugins."""
+    """Probe optional green-light external structural plugins (current release executes built-in engines; external CLIs are detection-only)."""
     return {
         "fpocket": {
             "installed": shutil.which("fpocket") is not None,
-            "license": "MIT",
-            "fallback": "builtin_geometric_cavity",
+            "invoked": False,
+            "license": "MIT (v4+; verify local version)",
+            "active_engine": "builtin_geometric_cavity",
         },
         "p2rank": {
             "installed": shutil.which("prank") is not None,
+            "invoked": False,
             "license": "MIT",
-            "fallback": "builtin_geometric_cavity",
+            "active_engine": "builtin_geometric_cavity",
         },
         "thermompnn": {
             "installed": importlib.util.find_spec("thermompnn") is not None,
+            "invoked": False,
             "license": "MIT",
-            "fallback": "interface_packing_proxy",
+            "active_engine": "interface_packing_disruption_index",
         },
         "pythia": {
             "installed": importlib.util.find_spec("pythia") is not None,
+            "invoked": False,
             "license": "Apache-2.0",
-            "fallback": "interface_packing_proxy",
+            "active_engine": "interface_packing_disruption_index",
         },
     }
 
@@ -170,37 +175,37 @@ def scan_interface_ddg_proxy(
     report: InteractionReport,
     max_positions: int = 12,
 ) -> dict[str, Any]:
-    """Fast local mutational sensitivity matrix (proxy when ThermoMPNN/Pythia GPU weights are not loaded)."""
+    """Fast local non-negative interface packing disruption index (dimensionless heuristic, NOT neural kcal/mol ΔΔG)."""
     aas = list("ACDEFGHIKLMNPQRSTVWY")
     rows: list[dict[str, Any]] = []
-    # Scan top interface partner residues (or receptor residues if ligand)
     targets = report.interface_partner_residues[:max_positions] or report.interface_receptor_residues[:max_positions]
     for res in targets:
         wt_3 = res["resname"]
+        wt_1 = AA_3_TO_1.get(wt_3.upper(), "")
         wt_kd = HYDROPHOBICITY_KD.get(wt_3, 0.0)
         buried = float(res.get("buried_sasa_a2") or 20.0)
         scores: dict[str, float] = {}
         for aa in aas:
-            # Conservative packing proxy: larger burial penalizes drastic hydrophobicity / Pro shifts
-            from figmol.science.developability import KD_1
-
+            if wt_1 == aa:
+                scores[aa] = 0.0
+                continue
             mut_kd = KD_1.get(aa, 0.0)
-            ddg = (abs(mut_kd - wt_kd) * 0.35 + (1.4 if aa == "P" else 0.0)) * min(2.0, buried / 40.0)
-            if wt_3[:1] == aa:
-                ddg = 0.0
-            scores[aa] = round(ddg, 2)
+            disruption = (abs(mut_kd - wt_kd) * 0.35 + (1.4 if aa == "P" else 0.0)) * min(2.0, buried / 40.0)
+            scores[aa] = round(disruption, 2)
         rows.append(
             {
                 "chain": res["chain"],
                 "auth_seq_id": res["auth_seq_id"],
                 "resname": wt_3,
+                "wt_aa1": wt_1,
                 "buried_sasa_a2": buried,
-                "ddg_kcal_mol_proxy": scores,
+                "packing_disruption_index": scores,
             }
         )
     return {
-        "method": "interface_packing_proxy",
-        "note": "Fast deterministic proxy; install ThermoMPNN (MIT) or Pythia (Apache-2.0) for neural ΔΔG inference.",
+        "method": "interface_packing_disruption_index",
+        "units": "dimensionless_nonnegative_heuristic",
+        "note": "Deterministic packing-disruption index (not true ΔΔG energy in kcal/mol); install ThermoMPNN (MIT) or Pythia (Apache-2.0) for signed neural ΔΔG.",
         "alphabet": aas,
         "positions": rows,
     }

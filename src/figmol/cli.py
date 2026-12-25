@@ -32,6 +32,7 @@ def open(
     structure: str | None = typer.Argument(None, help="Local .cif/.pdb path or 4-char PDB ID (optional)"),
     template: str | None = typer.Option(None, "--template", "-t", help="Template ID (e.g. T1_overview_inset, T2_pocket_2d_split)"),
     compare: str | None = typer.Option(None, "--compare", help="Optional second structure for T4 epitope superposition"),
+    assembly: str = typer.Option("asu", "--assembly", help="Assembly mode: asu or bioassembly"),
     port: int = typer.Option(8765, "--port", "-p", help="Localhost port (binds strictly to 127.0.0.1)"),
     app_window: bool = typer.Option(False, "--app", help="Open as a clean frameless desktop app window via system Edge/Chrome"),
     no_browser: bool = typer.Option(False, "--no-browser", help="Start server without launching browser"),
@@ -42,7 +43,7 @@ def open(
         os.environ["FIGMOL_OFFLINE"] = "1"
     engine = StudioEngine()
     if structure:
-        engine.open_structure(structure, template_id=template, mobile_path_or_id=compare)
+        engine.open_structure(structure, template_id=template, mobile_path_or_id=compare, assembly_mode=assembly)
     fastapi_app = create_app(engine=engine)
     url = f"http://127.0.0.1:{port}"
     console.print(f"[bold cyan]FigMOL[/bold cyan] running locally at [underline]{url}[/underline] (127.0.0.1 only, privacy-first)")
@@ -72,16 +73,18 @@ def render(
     dpi: int | None = typer.Option(None, "--dpi", help="Explicit export DPI override (e.g. 300 or 600); if omitted, template/--ask value is used"),
     numbering: str = typer.Option("auth", "--numbering", help="Residue numbering: auth or label"),
     compare: str | None = typer.Option(None, "--compare", help="Second structure for T4 superposition"),
+    assembly: str = typer.Option("asu", "--assembly", help="Assembly mode: asu or bioassembly"),
     ask: str | None = typer.Option(None, "--ask", help="Optional Chinese/English spoken instruction to apply before rendering"),
     offline: bool = typer.Option(False, "--offline", help="Strictly block all outbound RCSB/EBI downloads"),
     escape_hatches: bool = typer.Option(False, "--escape-hatches", help="Also emit PyMOL (.pml) and ChimeraX (.cxc) scripts"),
     html: bool = typer.Option(False, "--html", help="Also emit a single-file offline interactive HTML share page"),
+    pptx: bool = typer.Option(False, "--pptx", help="Also emit an editable native PowerPoint (.pptx) presentation deck"),
 ) -> None:
     """Headlessly render a publication figure bundle (composite PNG + transparent 3D PNG + editable SVG + YAML + Methods)."""
     if offline:
         os.environ["FIGMOL_OFFLINE"] = "1"
     engine = StudioEngine()
-    engine.open_structure(structure, template_id=template, mobile_path_or_id=compare)
+    engine.open_structure(structure, template_id=template, mobile_path_or_id=compare, assembly_mode=assembly)
     updates: dict[str, object] = {"numbering": numbering}
     if palette:
         updates["palette"] = palette
@@ -111,6 +114,10 @@ def render(
 
         html_path = export_standalone_interactive_html(engine, out_dir / f"{stem}_interactive.html")
         console.print(f"  Offline HTML  : {html_path}")
+    if pptx:
+        pptx_path = out_dir / f"{stem}_slides.pptx"
+        engine.export_pptx_slide(Path(res["composite_png"]).read_bytes(), out_path=pptx_path)
+        console.print(f"  Editable PPTX : {pptx_path}")
 
 
 @app.command()

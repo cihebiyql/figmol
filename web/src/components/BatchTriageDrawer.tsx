@@ -104,9 +104,14 @@ export function BatchTriageDrawer({
 
   const handleExportShortlistFasta = async () => {
     if (!triageData) return;
-    const hasAccepted = triageData.candidates.some((c) => c.decision === 'accept' || c.starred || starredPaths.has(c.path));
+    // Use server-persisted ledger state (decision === 'accept' || starred) so exported FASTA strictly matches backend!
+    const hasAccepted = triageData.candidates.some((c) => c.decision === 'accept' || c.starred);
     const fasta = await studioApi.exportShortlistFasta({
       folder: triageData.folder,
+      anchor_residues: anchors
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
       only_accepted_or_starred: hasAccepted,
       top_n: 96,
     });

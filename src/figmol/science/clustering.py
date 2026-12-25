@@ -27,16 +27,23 @@ def _seq_similarity(seq_a: str, seq_b: str) -> float:
     la, lb = len(a), len(b)
     if min(la, lb) / max(la, lb) < 0.5:
         return 0.0
-    # Positional identity when nearly identical length, blended with 3-mer Jaccard for indels
+    # Calibrated identity estimate: exact positional identity for equal/near-equal lengths, else banded DP identity
     if abs(la - lb) <= 2:
         n = min(la, lb)
-        pos_id = sum(1 for i in range(n) if a[i] == b[i]) / max(la, lb)
-    else:
-        pos_id = 0.0
-    ka, kb = _kmer_set(a, 3), _kmer_set(b, 3)
-    k_jac = (len(ka & kb) / len(ka | kb)) if (ka or kb) else 0.0
-    # Convert 3-mer Jaccard to approximate identity scale or take max with positional identity
-    return max(pos_id, k_jac)
+        return sum(1 for i in range(n) if a[i] == b[i]) / max(la, lb)
+    # Lightweight global alignment identity via Levenshtein edit distance (exact sequence identity scale [0, 1])
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(la + 1))
+    for j in range(1, lb + 1):
+        cur = [j] + [0] * la
+        bj = b[j - 1]
+        for i in range(1, la + 1):
+            cost = 0 if a[i - 1] == bj else 1
+            cur[i] = min(prev[i] + 1, cur[i - 1] + 1, prev[i - 1] + cost)
+        prev = cur
+    return max(0.0, 1.0 - prev[la] / float(lb))
 
 
 def cluster_sequences(
@@ -206,27 +213,35 @@ def cluster_epitopes_by_ifp(
 
 
 def compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[str]:
-    """Return candidate paths on the 3-objective Pareto frontier: max(score), max(ΔSASA), min(clashes)."""
-    pts: list[tuple[str, float, float, float]] = []
+    """Return candidate paths on the 3-objective Pareto frontier (computed separately per scoring_scale to avoid scale mixing).
+
+    Sorted best-first (highest composite_score, then highest ΔSASA).
+    """
+    by_scale: dict[str, list[dict[str, Any]]] = {}
     for c in candidates:
-        cid = str(c.get("path") or c.get("name"))
-        raw_y = c.get("ipsae") if c.get("ipsae") is not None else c.get("composite_score")
-        y_score = float(raw_y if raw_y is not None else 0.0)
-        x_sasa = float(c.get("buried_area_a2") or 0.0)
-        z_clean = -float(c.get("steric_clashes") or 0.0)
-        pts.append((cid, x_sasa, y_score, z_clean))
+        scale = str(c.get("scoring_scale") or "default")
+        by_scale.setdefault(scale, []).append(c)
 
     frontier: list[tuple[str, float, float]] = []
-    for i, (cid_i, xi, yi, zi) in enumerate(pts):
-        dominated = False
-        for j, (_, xj, yj, zj) in enumerate(pts):
-            if i == j:
-                continue
-            if xj >= xi and yj >= yi and zj >= zi and (xj > xi or yj > yi or zj > zi):
-                dominated = True
-                break
-        if not dominated:
-            frontier.append((cid_i, xi, yi))
+    for group in by_scale.values():
+        pts: list[tuple[str, float, float, float]] = []
+        for c in group:
+            cid = str(c.get("path") or c.get("name"))
+            y_score = float(c.get("composite_score") or 0.0)
+            x_sasa = float(c.get("buried_area_a2") or 0.0)
+            z_clean = -float(c.get("steric_clashes") or 0.0)
+            pts.append((cid, x_sasa, y_score, z_clean))
+        for i, (cid_i, xi, yi, zi) in enumerate(pts):
+            dominated = False
+            for j, (_, xj, yj, zj) in enumerate(pts):
+                if i == j:
+                    continue
+                if xj >= xi and yj >= yi and zj >= zi and (xj > xi or yj > yi or zj > zi):
+                    dominated = True
+                    break
+            if not dominated:
+                frontier.append((cid_i, xi, yi))
 
-    frontier.sort(key=lambda t: (t[1], -t[2]))
+    # Best-first ordering: highest composite score, then largest buried interface area
+    frontier.sort(key=lambda t: (-t[2], -t[1]))
     return [cid for cid, _, _ in frontier]

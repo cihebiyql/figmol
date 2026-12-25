@@ -3,6 +3,20 @@
 All notable changes to **FigMOL** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- **3D Red-Lost / Green-Gained `Δ-Diff` Overlay + Diverging `ΔΔSASA` Surface Heatmap**: overlays WT-vs-variant differential cylindrical tubes (emerald `+Gained`, crimson `−Lost`, violet `ΔMutated`, sky `↑Stronger`, amber `↓Weaker`) and per-residue diverging `ΔΔSASA` receptor surface coloring directly on the live Mol\* WebGL2 canvas, with clickable hotspot rows, top-left active `Δ-Diff` status pill, synced SVG legend & Methods text (`/api/diff/overlay-3d`, `/api/diff/clear-3d`, MCP `compare_interactions(overlay_3d=True)`).
+- **One-Click Native Editable PowerPoint (`.pptx`) Slide Deck Export**: zero-dependency pure-Python ECMA-376 OpenXML exporter (`src/figmol/compiler/pptx_exporter.py`) generating widescreen 16:9 slides (Slide 1 hero figure + KPIs + speaker notes with Methods & CLI; Slide 2 native editable `<a:tbl>` Supplementary Table S1 + Methods; Slide 3 optional Δ-Diff comparison table), wired across Web Export Drawer (`/api/export-pptx`), CLI (`figmol render --pptx`), and the **18th MCP tool** (`export_pptx_slide`).
+- **One-Click Local 360° Smooth Turntable Video (`.webm`)**: in-browser `MolstarCore.recordTurntableVideo()` using `canvas.captureStream` + `MediaRecorder` rotating smoothly around the orthogonalized camera up axis (`6s / 10s`) with progress bar and exact camera pose restoration.
+- **Biological Assembly (`ASU` vs `BioAssembly 1`) Toggle**: inspects crystallographic `_pdbx_struct_assembly_gen` metadata and expands symmetry oligomers on demand via `gemmi.make_assembly(..., HowToNameCopiedChain.AddNumber)` (capped safely at `≤60,000` heavy atoms) via top-bar `ASU→Bio` toggle pill, `/api/assembly`, and `--assembly bioassembly` CLI option.
+- **Live Collapsible `T1_overview_inset` Overview (a) Picture-in-Picture Card**: renders Panel (a) live in the top-right corner of the 3D viewport with an exact projected dashed `Zoom (b)` rectangle and 1-click collapse/expand.
+- **Modular Architecture & Frontend Code-Splitting**: extracted `nucleic_chemistry.py` and `layout_2d.py` out of `interactions.py` (450 lines slimmer, 100% backward compatible); extracted `i18n.tsx`, `ExportDrawer.tsx`, `OverviewPipCard.tsx`, `ResidueActionBar.tsx`, and `ViewportHud.tsx` out of `StudioApp.tsx`; configured Vite `manualChunks` (`vendor-molstar`, `vendor-ui`) and `React.lazy` for `StudioToolsDrawer` & `BatchTriageDrawer` (main app JS reduced from 3.79 MB monolithic bundle to 185 kB / 56 kB gzip!).
+
+### Fixed
+- **Critical Chirality Sign Fix (`_check_chirality` in `structure.py`)**: corrected inverted right-handed scalar triple-product sign (`det([N-CA, C-CA, CB-CA]) > 0` for L-amino acids, `< 0` for D-amino acids), verified against `1M17.cif` (0 false inversions; StructLint Grade B `78.8/100`) and `1CWA.cif` (`DAL1` accurately detected as `D`), guarded permanently in `test_gate9`.
+- Fixed `1280×720` top-bar responsive overlap when `StudioToolsDrawer` or `BioAsm` pill is shown, centered status toast relative to active canvas to avoid touching `OverviewPipCard`, shortened `RING:...` pill labels and enabled responsive SVG scaling inside `StudioToolsDrawer`, deferred `URL.revokeObjectURL` cleanly, and removed a local machine path comment in `packaging/license_ci_policy.json`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

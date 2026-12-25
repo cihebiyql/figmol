@@ -73,8 +73,8 @@ class ModificationCatalogAdapter:
         self.scout_db: Path | None = self._pick_first("peptide_modifications_clean.sqlite", "peptide_modifications.sqlite")
         self.clean_json: Path | None = self._pick_first("peptide_modifications_clean.json")
         self.is_clean_edition: bool = bool(
-            (self.merged_db and self.merged_db.name.endswith("_clean.sqlite"))
-            or (self.scout_db and self.scout_db.name.endswith("_clean.sqlite"))
+            (self.merged_db and self.merged_db.exists() and self.merged_db.name.endswith("_clean.sqlite"))
+            or (self.scout_db and self.scout_db.exists() and self.scout_db.name.endswith("_clean.sqlite"))
             or (self.clean_json and self.clean_json.exists())
         )
 
@@ -110,16 +110,17 @@ class ModificationCatalogAdapter:
         return row is not None
 
     def _verify_clean_compliance(self, con: sqlite3.Connection) -> dict[str, Any]:
-        """Verify mounted SQLite has 0 CycPeptMPDB rows and 0 bundled Unimod tables."""
+        """Verify mounted SQLite has a populated verified_structures table with 0 CycPeptMPDB rows and 0 bundled Unimod tables."""
         has_unimod_table = self._has_table(con, "unimod_crossref")
+        has_vs_table = self._has_table(con, "verified_structures")
         cycpept_rows = 0
-        if self._has_table(con, "verified_structures"):
+        if has_vs_table:
             row = con.execute(
-                "SELECT COUNT(*) FROM verified_structures WHERE LOWER(source) LIKE '%cycpeptmpdb%'"  # compliance-guard
+                "SELECT COUNT(*) FROM verified_structures WHERE LOWER(source) LIKE '%cycpeptmpdb%'"  # compliance-allow: DATA-CYCPEPTMPDB-NC
             ).fetchone()
             cycpept_rows = int(row[0]) if row else 0
         return {
-            "commercial_clean_verified": (not has_unimod_table and cycpept_rows == 0),
+            "commercial_clean_verified": (has_vs_table and not has_unimod_table and cycpept_rows == 0),
             "unimod_bundled": has_unimod_table,
             "cycpept_rows": cycpept_rows,
         }
@@ -146,11 +147,21 @@ class ModificationCatalogAdapter:
                     info["verified_structures"] = con.execute("SELECT COUNT(*) FROM verified_structures").fetchone()[0]
                 info["compliance"] = self._verify_clean_compliance(con)
         elif self.clean_json and self.clean_json.exists():
-            data = json.loads(self.clean_json.read_text(encoding="utf-8"))
+            raw_txt = self.clean_json.read_text(encoding="utf-8")
+            data = json.loads(raw_txt)
+            vs_list = data.get("verified_structures", [])
+            cyc_hits = sum(
+                1 for r in vs_list if "cycpeptmpdb" in str(r.get("source") or "").lower()  # compliance-allow: DATA-CYCPEPTMPDB-NC
+            )
+            has_unimod = "unimod_crossref" in data
             info["merged_modifications"] = int(data.get("merged_modifications_count", 0))
             info["scout_methods"] = int(data.get("modification_methods_count", 0))
-            info["verified_structures"] = int(data.get("verified_structures_count", len(data.get("verified_structures", []))))
-            info["compliance"] = {"commercial_clean_verified": True, "unimod_bundled": False, "cycpept_rows": 0}
+            info["verified_structures"] = int(data.get("verified_structures_count", len(vs_list)))
+            info["compliance"] = {
+                "commercial_clean_verified": (not has_unimod and cyc_hits == 0),
+                "unimod_bundled": has_unimod,
+                "cycpept_rows": cyc_hits,
+            }
         return info
 
     def list_monomers(self, query: str = "", limit: int = 60) -> list[dict[str, Any]]:
@@ -164,7 +175,7 @@ class ModificationCatalogAdapter:
                 if self._has_table(con, "verified_structures"):
                     rows = con.execute(
                         "SELECT struct_key, source, code_or_cid, name, formula, mw, smiles, inchikey "
-                        "FROM verified_structures WHERE LOWER(source) NOT LIKE '%cycpeptmpdb%'"  # compliance-guard
+                        "FROM verified_structures WHERE LOWER(source) NOT LIKE '%cycpeptmpdb%'"  # compliance-allow: DATA-CYCPEPTMPDB-NC
                     ).fetchall()
                     for r in rows:
                         d = dict(r)
@@ -178,7 +189,7 @@ class ModificationCatalogAdapter:
             data = json.loads(self.clean_json.read_text(encoding="utf-8"))
             for r in data.get("verified_structures", []):
                 src = str(r.get("source") or "")
-                if "cycpeptmpdb" in src.lower():  # compliance-guard
+                if "cycpeptmpdb" in src.lower():  # compliance-allow: DATA-CYCPEPTMPDB-NC
                     continue
                 d = dict(r)
                 d["license"] = "CC0-1.0" if "rcsb" in src.lower() else "Public-Domain-USGov"

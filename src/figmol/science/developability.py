@@ -62,10 +62,10 @@ LIABILITY_SUBSTITUTIONS: dict[str, str] = {
 
 
 def detect_optional_developability_plugins() -> dict[str, dict[str, Any]]:
-    """Probe optional green-light developability libraries (strictly excluding GPL/non-commercial tools)."""
+    """Probe optional green-light developability libraries (detection-only in current release; built-in engine is active)."""
     specs = {
         "biopython": ("Bio", "LicenseRef-Biopython-License-Agreement", "Sequence physicochemical stats"),
-        "freesasa": ("freesasa", "MIT", "C-accelerated SASA engine (fallback: built-in Shrake-Rupley)"),
+        "freesasa": ("freesasa", "MIT", "C-accelerated SASA engine"),
         "biophi": ("biophi", "MIT", "Antibody OASis humanness & Sapiens humanization"),
         "mhcflurry": ("mhcflurry", "Apache-2.0", "MHC-I peptide presentation / immunogenicity"),
         "admet_ai": ("admet_ai", "MIT", "Small-molecule / peptide ADMET neural predictors"),
@@ -73,21 +73,27 @@ def detect_optional_developability_plugins() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for key, (mod_name, lic, role) in specs.items():
         installed = importlib.util.find_spec(mod_name) is not None
-        out[key] = {"installed": installed, "license": lic, "role": role}
+        out[key] = {
+            "installed": installed,
+            "invoked": False,
+            "active_engine": "builtin_cleanroom_developability",
+            "license": lic,
+            "role": role,
+        }
     return out
 
 
-def compute_net_charge(sequence: str, ph: float = 7.4, disulfide_cys_count: int = 0) -> float:
-    """Henderson-Hasselbalch net formal charge at specified pH."""
+def compute_net_charge(sequence: str, ph: float = 7.4, disulfide_cys_count: int = 0, is_cyclic: bool = False) -> float:
+    """Henderson-Hasselbalch net formal charge at specified pH (omits N/C termini for head-to-tail macrocycles)."""
     seq = sequence.upper().strip()
     if not seq:
         return 0.0
-    pos = 1.0 / (1.0 + 10.0 ** (ph - PKA_POS["N_term"]))
+    pos = 0.0 if is_cyclic else (1.0 / (1.0 + 10.0 ** (ph - PKA_POS["N_term"])))
     for aa in ("K", "R", "H"):
         cnt = seq.count(aa)
         if cnt:
             pos += cnt / (1.0 + 10.0 ** (ph - PKA_POS[aa]))
-    neg = 1.0 / (1.0 + 10.0 ** (PKA_NEG["C_term"] - ph))
+    neg = 0.0 if is_cyclic else (1.0 / (1.0 + 10.0 ** (PKA_NEG["C_term"] - ph)))
     for aa in ("D", "E", "Y"):
         cnt = seq.count(aa)
         if cnt:
@@ -98,21 +104,21 @@ def compute_net_charge(sequence: str, ph: float = 7.4, disulfide_cys_count: int 
     return round(pos - neg, 2)
 
 
-def compute_isoelectric_point(sequence: str, disulfide_cys_count: int = 0) -> float:
+def compute_isoelectric_point(sequence: str, disulfide_cys_count: int = 0, is_cyclic: bool = False) -> float:
     """Bisection solver for theoretical pI."""
     if not sequence.strip():
         return 7.0
     lo, hi = 1.0, 14.0
     for _ in range(36):
         mid = 0.5 * (lo + hi)
-        if compute_net_charge(sequence, ph=mid, disulfide_cys_count=disulfide_cys_count) > 0:
+        if compute_net_charge(sequence, ph=mid, disulfide_cys_count=disulfide_cys_count, is_cyclic=is_cyclic) > 0:
             lo = mid
         else:
             hi = mid
     return round(0.5 * (lo + hi), 2)
 
 
-def compute_sequence_physicochem(sequence: str, disulfide_cys_count: int = 0) -> dict[str, Any]:
+def compute_sequence_physicochem(sequence: str, disulfide_cys_count: int = 0, is_cyclic: bool = False) -> dict[str, Any]:
     """Compute core green-light sequence physicochemical properties."""
     seq = "".join(ch for ch in sequence.upper() if ch in AA_MASS_DA)
     if not seq:
@@ -127,7 +133,7 @@ def compute_sequence_physicochem(sequence: str, disulfide_cys_count: int = 0) ->
             "extinction_coeff_reduced": 0,
             "extinction_coeff_oxidized": 0,
         }
-    mw = sum(AA_MASS_DA[aa] for aa in seq) + 18.01528
+    mw = sum(AA_MASS_DA[aa] for aa in seq) + (0.0 if is_cyclic else 18.01528)
     gravy = sum(KD_1.get(aa, 0.0) for aa in seq) / len(seq)
     arom = 100.0 * sum(1 for aa in seq if aa in ("F", "W", "Y")) / len(seq)
     n_w = seq.count("W")
@@ -137,9 +143,9 @@ def compute_sequence_physicochem(sequence: str, disulfide_cys_count: int = 0) ->
     return {
         "length": len(seq),
         "mw_da": round(mw, 1),
-        "pi": compute_isoelectric_point(seq, disulfide_cys_count=disulfide_cys_count),
-        "charge_ph74": compute_net_charge(seq, ph=7.4, disulfide_cys_count=disulfide_cys_count),
-        "charge_ph55": compute_net_charge(seq, ph=5.5, disulfide_cys_count=disulfide_cys_count),
+        "pi": compute_isoelectric_point(seq, disulfide_cys_count=disulfide_cys_count, is_cyclic=is_cyclic),
+        "charge_ph74": compute_net_charge(seq, ph=7.4, disulfide_cys_count=disulfide_cys_count, is_cyclic=is_cyclic),
+        "charge_ph55": compute_net_charge(seq, ph=5.5, disulfide_cys_count=disulfide_cys_count, is_cyclic=is_cyclic),
         "gravy": round(gravy, 3),
         "aromaticity_pct": round(arom, 1),
         "extinction_coeff_reduced": ext_red,
@@ -192,22 +198,46 @@ def assess_developability(
     model = st[0]
     gemmi_ch = next((ch for ch in model if ch.name == chain_id), None)
 
-    # Identify disulfide/thioether-bonded Cys residues in this chain so we only flag UNPAIRED free Cys!
-    bonded_cys_seqs: set[int] = set()
+    # Identify covalently bridged Cys vs true Disulf Cys (only true S-S bridges contribute to ε280 oxidized!)
+    bonded_cys_seqs: set[tuple[int, str]] = set()
+    disulf_cys_seqs: set[tuple[int, str]] = set()
     for cb in cpx.covalent_bonds + cpx.repaired_cyclic_bonds:
         if cb.chain1 == chain_id and cb.resname1 == "CYS":
-            bonded_cys_seqs.add(cb.auth_seq1)
+            bonded_cys_seqs.add((cb.auth_seq1, ""))
+            if cb.bond_type == "Disulf":
+                disulf_cys_seqs.add((cb.auth_seq1, ""))
         if cb.chain2 == chain_id and cb.resname2 == "CYS":
-            bonded_cys_seqs.add(cb.auth_seq2)
+            bonded_cys_seqs.add((cb.auth_seq2, ""))
+            if cb.bond_type == "Disulf":
+                disulf_cys_seqs.add((cb.auth_seq2, ""))
 
-    # Interface residue set (for distinguishing safe non-interface mitigation vs risky interface sites)
-    interface_seqs: set[int] = set()
+    # Interface residue set with insertion code awareness
+    interface_seqs: set[tuple[int, str]] = set()
     if report is not None:
         for r in report.interface_partner_residues + report.interface_receptor_residues:
             if r["chain"] == chain_id:
-                interface_seqs.add(int(r["auth_seq_id"]))
+                interface_seqs.add((int(r["auth_seq_id"]), str(r.get("icode") or "").strip()))
 
-    # Compute per-residue static Shrake-Rupley SASA in the chain monomer
+    # Compute per-residue SASA strictly in THERAPEUTIC ENTITY context (target chain + its own glycans/ligands,
+    # EXCLUDING antigen/receptor partner!) so paratope PTM hotspots (e.g. CDR deamidation) are NEVER masked by bound antigen!
+    # Also compute bound-complex SASA as a separate informational field (`complex_sasa_a2`).
+    entity_coords_list: list[list[float]] = []
+    entity_radii_list: list[float] = []
+    complex_coords_list: list[list[float]] = []
+    complex_radii_list: list[float] = []
+    for ch_all in model:
+        for r_all in ch_all:
+            if r_all.is_water():
+                continue
+            for a_all in select_primary_atoms(r_all):
+                pt = [a_all.pos.x, a_all.pos.y, a_all.pos.z]
+                rad = VDW_RADII.get(a_all.element.name.upper(), 1.70)
+                complex_coords_list.append(pt)
+                complex_radii_list.append(rad)
+                if ch_all.name == chain_id:
+                    entity_coords_list.append(pt)
+                    entity_radii_list.append(rad)
+
     res_entries: list[dict[str, Any]] = []
     if gemmi_ch is not None:
         poly = list(gemmi_ch.get_polymer())
@@ -222,12 +252,19 @@ def assess_developability(
                 atom_res_idx.append(idx)
 
         res_sasa = np.zeros(len(poly), dtype=float)
+        res_cpx_sasa = np.zeros(len(poly), dtype=float)
         if all_coords:
             c_arr = np.array(all_coords, dtype=float)
             r_arr = np.array(all_radii, dtype=float)
-            a_sasa = _atom_sasa_subset(c_arr, r_arr, c_arr, r_arr, probe_radius=1.4)
+            ent_arr = np.array(entity_coords_list, dtype=float) if entity_coords_list else c_arr
+            ent_r_arr = np.array(entity_radii_list, dtype=float) if entity_radii_list else r_arr
+            a_sasa = _atom_sasa_subset(c_arr, r_arr, ent_arr, ent_r_arr, probe_radius=1.4)
+            cpx_arr = np.array(complex_coords_list, dtype=float) if complex_coords_list else ent_arr
+            cpx_r_arr = np.array(complex_radii_list, dtype=float) if complex_radii_list else ent_r_arr
+            a_cpx_sasa = _atom_sasa_subset(c_arr, r_arr, cpx_arr, cpx_r_arr, probe_radius=1.4)
             for ai, ridx in enumerate(atom_res_idx):
                 res_sasa[ridx] += float(a_sasa[ai])
+                res_cpx_sasa[ridx] += float(a_cpx_sasa[ai])
 
         for idx, r in enumerate(poly):
             prim = select_primary_atoms(r)
@@ -235,23 +272,27 @@ def assess_developability(
                 continue
             ca = next((a for a in prim if a.name == "CA"), prim[0])
             aa1 = AA_3_TO_1.get(r.name, "X")
+            ic = r.seqid.icode.strip()
             res_entries.append(
                 {
                     "index": idx,
                     "chain": chain_id,
                     "auth_seq_id": int(r.seqid.num),
+                    "icode": ic,
                     "resname": r.name,
                     "aa1": aa1,
                     "sasa_a2": round(float(res_sasa[idx]), 1),
+                    "complex_sasa_a2": round(float(res_cpx_sasa[idx]), 1),
                     "coord": [round(ca.pos.x, 3), round(ca.pos.y, 3), round(ca.pos.z, 3)],
-                    "in_interface": int(r.seqid.num) in interface_seqs,
+                    "in_interface": (int(r.seqid.num), ic) in interface_seqs,
                     "hydrophobicity": HYDROPHOBICITY_KD.get(r.name, 0.0),
                     "charge": RESIDUE_CHARGE.get(r.name, 0.0),
                 }
             )
 
     seq_str = "".join(e["aa1"] for e in res_entries)
-    phys = compute_sequence_physicochem(seq_str, disulfide_cys_count=len(bonded_cys_seqs))
+    is_cyc_chain = bool(chosen_ch_summary and chosen_ch_summary.is_cyclic)
+    phys = compute_sequence_physicochem(seq_str, disulfide_cys_count=len(disulf_cys_seqs), is_cyclic=is_cyc_chain)
 
     # 1. Chemical Liability / PTM Hotspot Scan cross-referenced with 3D SASA & Interface status
     liabilities: list[dict[str, Any]] = []
@@ -285,11 +326,21 @@ def assess_developability(
             }
         )
 
+    def _are_contiguous(a_ent: dict[str, Any], b_ent: dict[str, Any]) -> bool:
+        """Verify consecutive residues aren't separated by a missing loop / chain break."""
+        d_seq = b_ent["auth_seq_id"] - a_ent["auth_seq_id"]
+        if d_seq in (0, 1):
+            return True
+        # Also allow physical CA-CA continuity <= 4.3 Å for non-standard numbering jumps
+        return float(np.linalg.norm(np.array(a_ent["coord"]) - np.array(b_ent["coord"]))) <= 4.3
+
     n_res = len(res_entries)
     for i, e in enumerate(res_entries):
         aa = e["aa1"]
-        nxt = res_entries[i + 1]["aa1"] if i + 1 < n_res else ""
-        nxt2 = res_entries[i + 2]["aa1"] if i + 2 < n_res else ""
+        has_n1 = i + 1 < n_res and _are_contiguous(e, res_entries[i + 1])
+        has_n2 = has_n1 and i + 2 < n_res and _are_contiguous(res_entries[i + 1], res_entries[i + 2])
+        nxt = res_entries[i + 1]["aa1"] if has_n1 else ""
+        nxt2 = res_entries[i + 2]["aa1"] if has_n2 else ""
         if aa == "N" and nxt == "G":
             _add_liab(i, "deamidation", "NG", "high", "Canonical rapid Asn-Gly deamidation site.", "deamidation_NG")
         elif aa == "N" and nxt in ("S", "T", "H"):
@@ -309,7 +360,7 @@ def assess_developability(
             _add_liab(i, "oxidation", "W", "medium", "Highly exposed Trp susceptible to photo-oxidation.", "oxidation_W")
         if aa == "N" and nxt != "P" and nxt2 in ("S", "T") and nxt:
             _add_liab(i, "n_glycosylation", f"N{nxt}{nxt2}", "high", "Canonical N-linked glycosylation sequon.", "n_glycosylation")
-        if aa == "C" and e["auth_seq_id"] not in bonded_cys_seqs:
+        if aa == "C" and (e["auth_seq_id"], "") not in bonded_cys_seqs:
             _add_liab(i, "unpaired_cys", "C", "high", "Unpaired free Cysteine thiol (aggregation/scrambling risk).", "unpaired_cys")
         if aa in ("K", "R") and nxt in ("K", "R"):
             _add_liab(i, "proteolysis", f"{aa}{nxt}", "low", "Dibasic proteolytic cleavage motif.", "proteolysis_dibasic")
@@ -428,16 +479,22 @@ def assess_developability(
                         }
                     break
 
-    # Overall traffic-light developability verdict
+    # Normalize patch scores per exposed residue so 10-aa peptides and 500-aa receptors remain directly comparable!
+    n_exp = max(1, len(exposed_entries))
+    psh_per_res = round(psh_total / n_exp, 3)
+    ppc_per_res = round(ppc_total / n_exp, 3)
+    pnc_per_res = round(pnc_total / n_exp, 3)
+
+    # Overall traffic-light developability verdict using length-normalized thresholds
     high_liabs = sum(1 for x in liabilities if x["severity"] == "high")
     med_liabs = sum(1 for x in liabilities if x["severity"] == "medium")
     flags: list[str] = []
     if high_liabs > 0:
         flags.append(f"{high_liabs} high-severity solvent-exposed PTM/Cys liability hotspot(s)")
-    if psh_total > 120.0:
-        flags.append(f"Elevated static surface hydrophobic patch score (PSH_proxy={psh_total:.1f})")
-    if ppc_total > 2.5:
-        flags.append(f"Elevated positive surface charge patch (PPC_proxy={ppc_total:.2f})")
+    if psh_per_res > 0.75:
+        flags.append(f"Elevated normalized surface hydrophobic patch density (PSH/res={psh_per_res:.2f}, total={psh_total:.1f})")
+    if ppc_per_res > 0.05:
+        flags.append(f"Elevated positive surface charge patch density (PPC/res={ppc_per_res:.3f})")
     if phys["length"] > 0 and (phys["pi"] >= 9.5 or phys["pi"] <= 4.5):
         flags.append(f"Extreme theoretical pI ({phys['pi']:.2f}) may affect formulation solubility")
 
@@ -450,15 +507,19 @@ def assess_developability(
         "flags": flags,
         "compliance_guard": {
             "sap_patent_avoided": "PATENT-SAP-US9922164B2 (MIT/Novartis SAP mutation formula NOT implemented before 2029-06-19)",
-            "surface_patch_method": "Static Shrake-Rupley SASA + TAP-inspired PSH/PPC/PNC/SFvCSP descriptors (MIT/BSD clean-room)",
+            "sasa_context": "therapeutic_entity_only (partner excluded so paratope PTM hotspots remain visible; complex_sasa_a2 also computed)",
+            "surface_patch_method": "Static therapeutic-entity Shrake-Rupley SASA + length-normalized TAP-inspired PSH/PPC/PNC/SFvCSP proxy (MIT/BSD clean-room)",
             "gpl_or_noncommercial_used": False,
         },
         "physicochem": phys,
         "tap_surface_patches": {
             "exposed_residue_count": len(exposed_entries),
             "psh_proxy": round(psh_total, 2),
+            "psh_per_exposed_res": psh_per_res,
             "ppc_proxy": round(ppc_total, 2),
+            "ppc_per_exposed_res": ppc_per_res,
             "pnc_proxy": round(pnc_total, 2),
+            "pnc_per_exposed_res": pnc_per_res,
             "sfvcsp_proxy": sfvcsp_proxy,
         },
         "liabilities": liabilities,

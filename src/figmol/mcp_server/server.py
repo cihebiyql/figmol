@@ -1,4 +1,4 @@
-"""Standard MCP Server (stdio / streamable-http) with 13 high-semantic tools, session isolation, and WorkBuddy installer."""
+"""Standard MCP Server (stdio / streamable-http) with 18 high-semantic tools, session isolation, and WorkBuddy installer."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class _SessionPool:
 
 
 def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
-    """Create the FigMOL MCPServer exposing 13 thread-safe, session-isolated, schema-validated tools."""
+    """Create the FigMOL MCPServer exposing 18 thread-safe, session-isolated, schema-validated tools."""
     pool = _SessionPool()
     if default_engine is not None:
         pool._engines["default"] = default_engine
@@ -346,6 +346,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         variant_path_or_id: str,
         svg_out_dir: str | None = None,
         stem: str = "delta_interactions",
+        overlay_3d: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Compute 3D/2D Δ-Difference interactions (gained/lost/strengthened/weakened + ΔΔSASA) between two complexes."""
@@ -353,6 +354,8 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             eng = pool.engine(session_id)
             eng.open_structure(reference_path_or_id)
             res = eng.compare_with_variant(variant_path_or_id)
+            if overlay_3d:
+                eng._active_diff = res
         svg_path = None
         if svg_out_dir:
             safe_dir = validate_safe_out_dir(svg_out_dir)
@@ -363,6 +366,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             svg_path = str(dest)
         return {
             "summary": res["summary"],
+            "overlay_3d_active": overlay_3d,
             "top_diffs": res["diff_contacts"][:25],
             "top_sasa_deltas": res["residue_sasa_deltas"][:10],
             "svg_path": svg_path,
@@ -414,6 +418,38 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             }
         )
         return _compile(spec)
+
+    @mcp.tool()
+    def export_pptx_slide(
+        out_dir: str,
+        stem: str = "figmol_slides",
+        dpi: int | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Render the active figure and export an editable native 16:9 PowerPoint (.pptx) deck with Table S1 & Methods."""
+        safe_dir = validate_safe_out_dir(out_dir)
+        safe_stem = validate_safe_stem(stem)
+        with pool._lock:
+            eng = pool.engine(session_id)
+            if eng.active_complex is None:
+                raise RuntimeError("No structure loaded in this session. Call apply_template first.")
+            r = pool.renderer(session_id)
+            rendered = r.render_figure_bundle(
+                out_dir=safe_dir,
+                stem=f"{safe_stem[:120]}_fig",
+                dpi_override=dpi or 220,
+                include_escape_hatches=False,
+                generate_preview=False,
+            )
+            png_bytes = Path(rendered["composite_png"]).read_bytes()
+            pptx_path = safe_child_path(safe_dir, f"{safe_stem}.pptx")
+            eng.export_pptx_slide(png_bytes, out_path=pptx_path)
+        return {
+            "pptx_path": str(pptx_path),
+            "size_bytes": pptx_path.stat().st_size,
+            "composite_png": rendered["composite_png"],
+            "has_diff_slide": eng._active_diff is not None,
+        }
 
     return mcp
 

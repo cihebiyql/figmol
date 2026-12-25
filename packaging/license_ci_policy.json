@@ -93,7 +93,7 @@
     {
       "id": "DATA-CYCPEPTMPDB-NC",
       "description": "CycPeptMPDB is academic-use-only (no commercial redistribution)",
-      "rule": "Reject any bundled dataset/CSV/SQLite referencing CycPeptMPDB_v1.2 or CycPeptMPDB_Peptide_All.csv. Use clean-room catalog at D:/work/蛋白质设计/外部调研/多肽化学修饰数据库_商用合规清洗版/."
+      "rule": "Reject any bundled dataset/CSV/SQLite referencing CycPeptMPDB_v1.2 or CycPeptMPDB_Peptide_All.csv. Use a clean-room commercial-safe catalog configured via FIGMOL_MOD_DB_DIR."
     },
     {
       "id": "DATA-UNIMOD-COPYLEFT",

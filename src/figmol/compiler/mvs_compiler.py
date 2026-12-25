@@ -216,6 +216,41 @@ def _polymer_chain_selector(cpx: CanonicalComplex, chain: str, split_from_ligand
     return {"auth_asym_id": chain}
 
 
+def _delta_sasa_color_nodes(
+    cpx: CanonicalComplex,
+    active_diff: dict[str, Any],
+    chains: list[str],
+) -> list[dict[str, Any]]:
+    """Paint receptor surface with diverging emerald (+ΔΔSASA) / porcelain (0) / crimson (-ΔΔSASA) heatmap."""
+    ch_set = set(chains)
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "#059669": [],  # Strong buried gain (>= +15 A^2)
+        "#6EE7B7": [],  # Mild buried gain (+3..+15 A^2)
+        "#FCA5A5": [],  # Mild buried loss (-15..-3 A^2)
+        "#DC2626": [],  # Strong buried loss (<= -15 A^2)
+    }
+    for rd in active_diff.get("residue_sasa_deltas", []):
+        ch = str(rd.get("chain") or "")
+        if ch not in ch_set:
+            continue
+        dd = float(rd.get("delta_sasa_a2") or 0.0)
+        sel = _res_sel(ch, int(rd["auth_seq_id"]), str(rd.get("icode", "")))
+        if dd >= 15.0:
+            buckets["#059669"].append(sel)
+        elif dd >= 3.0:
+            buckets["#6EE7B7"].append(sel)
+        elif dd <= -15.0:
+            buckets["#DC2626"].append(sel)
+        elif dd <= -3.0:
+            buckets["#FCA5A5"].append(sel)
+
+    nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#F1F5F9"}}]
+    for col in ("#059669", "#6EE7B7", "#FCA5A5", "#DC2626"):
+        if buckets[col]:
+            nodes.append({"kind": "color", "params": {"color": col, "selector": buckets[col]}})
+    return nodes
+
+
 def compile_mvs(
     spec: FigureSpec,
     cpx: CanonicalComplex,
@@ -225,6 +260,7 @@ def compile_mvs(
     overview_mode: bool = False,
     aligned_mobile_url: str | None = None,
     superposition_info: dict[str, Any] | None = None,
+    active_diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile FigureSpec + CanonicalComplex + InteractionReport into a valid MolViewSpec v1.8 JSON."""
     pal = spec.resolved_palette()
@@ -294,7 +330,9 @@ def compile_mvs(
                 }
             )
         elif rec_repr in ("surface_esp", "surface_hydrophobicity", "surface_interface", "surface_bfactor", "surface"):
-            if spec.layers.color_by_plddt:
+            if active_diff is not None and not overview_mode:
+                surf_colors = _delta_sasa_color_nodes(cpx, active_diff, [rch])
+            elif spec.layers.color_by_plddt:
                 surf_colors = _plddt_color_nodes(cpx, [rch])
             elif rec_repr in ("surface_esp", "surface_hydrophobicity"):
                 surf_colors = _physicochem_color_nodes(cpx, [rch], rec_repr)
@@ -317,7 +355,18 @@ def compile_mvs(
             repr_nodes: list[dict[str, Any]] = [
                 {"kind": "representation", "params": {"type": "cartoon", "size_factor": 0.92}, "children": c_colors}
             ]
-            if rec_repr == "cartoon_surface" and spec.layers.receptor_surface_opacity > 0.01:
+            if active_diff is not None and not overview_mode:
+                diff_surf_op = max(0.38, spec.layers.receptor_surface_opacity)
+                repr_nodes.append(
+                    {
+                        "kind": "representation",
+                        "params": {"type": "surface", "surface_type": surf_type},
+                        "children": _delta_sasa_color_nodes(cpx, active_diff, [rch]) + [
+                            {"kind": "opacity", "params": {"opacity": diff_surf_op}}
+                        ],
+                    }
+                )
+            elif rec_repr == "cartoon_surface" and spec.layers.receptor_surface_opacity > 0.01:
                 surf_opacity = min(0.18, spec.layers.receptor_surface_opacity) if overview_mode else spec.layers.receptor_surface_opacity
                 repr_nodes.append(
                     {
@@ -446,6 +495,13 @@ def compile_mvs(
                 if rk not in seen_rk and c.receptor_chain not in hidden_set:
                     seen_rk.add(rk)
                     contact_rec_keys.append(rk)
+        if active_diff is not None:
+            for dc in active_diff.get("diff_contacts", []):
+                if dc.get("status") in ("gained", "lost", "mutated", "strengthened", "weakened"):
+                    rk = (str(dc["receptor_chain"]), int(dc["receptor_auth_seq"]), str(dc.get("receptor_icode", "")).strip())
+                    if rk not in seen_rk and rk[0] not in hidden_set:
+                        seen_rk.add(rk)
+                        contact_rec_keys.append(rk)
         for r in report.interface_receptor_residues:
             if len(contact_rec_keys) >= 8:
                 break
@@ -636,9 +692,53 @@ def compile_mvs(
             }
         )
 
-    # 8. 3D Cylindrical Dashed Interaction Tubes & Cyclic Covalent Closure Bridges (omit noisy partner-receptor dashes in T4 competition view)
+    # 8. 3D Cylindrical Dashed Interaction Tubes & Cyclic Covalent Closure Bridges (or 3D Δ-Diff Red-Lost/Green-Gained Overlay!)
     prim_children: list[dict[str, Any]] = []
-    if spec.interactions.enabled and not overview_mode and not is_superpose_mode:
+    if active_diff is not None and not overview_mode and not is_superpose_mode:
+        diff_palette = {
+            "gained": ("#059669", 0.095, 0.16, "+ Gained"),
+            "lost": ("#DC2626", 0.095, 0.26, "− Lost"),
+            "mutated": ("#7C3AED", 0.090, 0.20, "Δ Mutated"),
+            "strengthened": ("#0284C7", 0.080, 0.18, "↑ Stronger"),
+            "weakened": ("#D97706", 0.080, 0.26, "↓ Weaker"),
+            "conserved": ("#94A3B8", 0.045, 0.24, "= Conserved"),
+        }
+        conserved_drawn = 0
+        for dc in active_diff.get("diff_contacts", []):
+            p_coord = dc.get("partner_coord")
+            r_coord = dc.get("receptor_coord")
+            if not (isinstance(p_coord, list) and len(p_coord) == 3 and isinstance(r_coord, list) and len(r_coord) == 3):
+                continue
+            status = str(dc.get("status") or "conserved")
+            if status == "conserved":
+                if conserved_drawn >= 8:
+                    continue
+                conserved_drawn += 1
+            col, rad, dlen, tag = diff_palette.get(status, diff_palette["conserved"])
+            dist_txt = (
+                f"{dc['var_distance']:.2f} Å"
+                if status == "gained" and dc.get("var_distance") is not None
+                else (
+                    f"was {dc['ref_distance']:.2f} Å"
+                    if status == "lost" and dc.get("ref_distance") is not None
+                    else f"{dc.get('ref_distance', 0):.2f}→{dc.get('var_distance', 0):.2f} Å"
+                )
+            )
+            prim_children.append(
+                {
+                    "kind": "primitive",
+                    "params": {
+                        "kind": "tube",
+                        "start": p_coord,
+                        "end": r_coord,
+                        "radius": rad,
+                        "dash_length": dlen,
+                        "color": col,
+                        "tooltip": f"{tag} {dc.get('kind', '')}: {dc.get('partner_label', '')}.{dc.get('partner_atom', '')} — {dc.get('receptor_label', '')}.{dc.get('receptor_atom', '')} ({dist_txt})",
+                    },
+                }
+            )
+    elif spec.interactions.enabled and not overview_mode and not is_superpose_mode:
         type_to_color = {
             "HBond": pal["hbond"],
             "SaltBridge": pal["salt_bridge"],
@@ -789,6 +889,7 @@ def generate_methods_snippet(
     cpx: CanonicalComplex,
     report: InteractionReport,
     superposition_info: dict[str, Any] | None = None,
+    active_diff: dict[str, Any] | None = None,
 ) -> str:
     """Auto-generate a strictly accurate Methods paragraph driven ONLY by criteria actually used in the figure."""
     src_desc = (
@@ -889,6 +990,21 @@ def generate_methods_snippet(
             parts.append(
                 "The 2D interface map displays sequence-ordered partner residues linked by crossing-minimized Bézier ribbons to interacting receptor hotspots."
             )
+
+    if active_diff and active_diff.get("summary"):
+        ds = active_diff["summary"]
+        sc = ds.get("status_counts", {})
+        parts.append(
+            f"A 3D Δ-difference contact overlay comparing {ds.get('reference_name')} (reference) versus {ds.get('variant_name')} (variant) "
+            f"was projected onto the interface (+{sc.get('gained', 0)} gained in emerald, −{sc.get('lost', 0)} lost in crimson, "
+            f"Δ{sc.get('mutated', 0)} mutated in violet, ↑{sc.get('strengthened', 0)} strengthened in blue, ↓{sc.get('weakened', 0)} weakened in amber) "
+            f"alongside a diverging per-residue ΔΔSASA surface heatmap (net ΔΔSASA = {ds.get('delta_buried_area_a2', 0.0):+.1f} Å²)."
+        )
+
+    if cpx.active_assembly_mode == "bioassembly" and cpx.bioassembly_id:
+        parts.append(
+            f"The biological assembly (BioAssembly {cpx.bioassembly_id}, {cpx.bioassembly_chain_count} polymer chains) was reconstructed from crystallographic symmetry operators via gemmi."
+        )
 
     if superposition_info and spec.layout.mode == "superposition_compare":
         parts.append(
