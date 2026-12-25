@@ -9,8 +9,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
+import re
+import unicodedata
+from collections import Counter
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -67,18 +71,25 @@ def _safe_float(val: Any) -> float | None:
 
 
 def _safe_str_list(val: Any, max_items: int = 32) -> list[str]:
-    """Safely coerce a list/tuple of tags without splitting a bare string into characters."""
+    """Safely coerce a list/tuple/set of tags deterministically without splitting a bare string into characters."""
     if val is None:
         return []
     if isinstance(val, str):
         s = val.strip()
         return [s] if s else []
-    if isinstance(val, (list, tuple, set)):
+    if isinstance(val, (list, tuple, set, frozenset)):
+        items_iter: list[Any] = (
+            sorted(val, key=lambda x: str(x))
+            if isinstance(val, (set, frozenset))
+            else list(val)
+        )
         out: list[str] = []
-        for item in val:
+        for item in items_iter:
             if len(out) >= max_items:
                 break
             if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                if isinstance(item, float) and (np.isnan(item) or np.isinf(item)):
+                    continue
                 s = str(item).strip()
                 if s:
                     out.append(s)
@@ -86,12 +97,80 @@ def _safe_str_list(val: Any, max_items: int = 32) -> list[str]:
     return []
 
 
+_FORMULA_CHARS = frozenset({"=", "+", "-", "@", "|", "\t", "\r", "\n"})
+_PURE_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _strip_leading_ctrl_ws(s: str) -> str:
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        cat = unicodedata.category(ch)
+        if ch in (" ", "\t", "\r", "\n", "\x0b", "\x0c", "\ufeff") or cat in ("Cc", "Cf", "Zs"):
+            idx += 1
+        else:
+            break
+    return s[idx:]
+
+
+def _is_dangerous_line_start(seg: str) -> bool:
+    if not seg:
+        return False
+    lead_orig = _strip_leading_ctrl_ws(seg)
+    lead_nfkc = _strip_leading_ctrl_ws(unicodedata.normalize("NFKC", seg))
+    if lead_orig and lead_orig[0] in _FORMULA_CHARS:
+        return True
+    return bool(lead_nfkc and lead_nfkc[0] in _FORMULA_CHARS)
+
+
+def sanitize_csv_cell(val: Any) -> Any:
+    """Neutralize Excel/LibreOffice/Sheets CSV formula injection (incl. BOM/control/NFKC/pipe/multiline) while preserving genuine finite numbers."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, (int, float)):
+        return "" if (isinstance(val, float) and (np.isnan(val) or np.isinf(val))) else val
+    s = str(val)
+    if not s:
+        return ""
+    # Preserve pure finite numeric strings (e.g. "-9.84", "+1.5") with NO control characters or line breaks
+    if not any(ord(ch) < 0x20 or unicodedata.category(ch) in ("Cc", "Cf") for ch in s):
+        s_num = s.strip(" ")
+        if _PURE_NUM_RE.fullmatch(s_num):
+            try:
+                if math.isfinite(float(s_num)):
+                    return s
+            except ValueError:
+                pass
+    # Neutralize embedded formula-prefixed continuation lines in multiline cells
+    if "\n" in s or "\r" in s:
+        parts = re.split(r"(\r\n|\r|\n)", s)
+        for idx in range(2, len(parts), 2):
+            if _is_dangerous_line_start(parts[idx]):
+                parts[idx] = "'" + parts[idx]
+        s = "".join(parts)
+    ch0 = s[0]
+    cat0 = unicodedata.category(ch0)
+    if ch0 in _FORMULA_CHARS or ch0 == "\ufeff" or cat0 in ("Cc", "Cf") or _is_dangerous_line_start(s):
+        return "'" + s
+    return s
+
+
 def _safe_bool(val: Any, default: bool | None = None) -> bool | None:
-    """Safely parse booleans without treating string `'false'` or `'0'` as True."""
+    """Safely parse booleans without treating string `'false'`, `'0'`, `NaN`, or `Inf` as True."""
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return bool(val)
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        if f == 1.0:
+            return True
+        if f == 0.0:
+            return False
+        return default
     if isinstance(val, str):
         low = val.strip().lower()
         if low in ("true", "1", "yes", "pass", "passed"):
@@ -101,112 +180,347 @@ def _safe_bool(val: Any, default: bool | None = None) -> bool | None:
     return default
 
 
+_AMBIGUOUS_SIDECAR: dict[str, Any] = {"__figmol_ambiguous__": True}
+
+_QC_FAIL_ALIASES = frozenset({
+    "FAIL", "FAILED", "REJECT", "REJECTED", "INVALID", "QC_FAIL",
+    "ERROR", "ABORT", "ARTIFACT", "CONTAMINATED", "BAD", "INACTIVE_FAIL",
+})
+_QC_WARN_ALIASES = frozenset({
+    "WARN", "WARNING", "BORDERLINE", "WEAK", "PARTIAL", "CENSORED", "AMBIGUOUS",
+})
+_QC_PASS_ALIASES = frozenset({
+    "PASS", "PASSED", "OK", "VALID", "HIT", "CONFIRMED_HIT", "CONFIRMED", "ACTIVE",
+})
+_QC_SEVERITY = {"FAIL": 3, "WARN": 2, "PASS": 1}
+
+
+def _classify_qc_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip().upper().replace("-", "_").replace(" ", "_")
+    if not tok:
+        return None
+    if tok in _QC_FAIL_ALIASES or "FAIL" in tok or "REJECT" in tok or "INVALID" in tok:
+        return "FAIL"
+    if tok in _QC_WARN_ALIASES or "WARN" in tok:
+        return "WARN"
+    if tok in _QC_PASS_ALIASES:
+        return "PASS"
+    return None
+
+
+def _normalize_safe_sidecar_id(
+    raw_id: str,
+    src_parent: Path,
+    base: Path,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Validate and normalize a sidecar candidate identifier without path traversal (`..` / absolute paths).
+
+    Returns `(scoped_rel_posix, parent_rel, stem, rejection_reason)`.
+    """
+    s = raw_id.strip()
+    if not s:
+        return None, None, None, None
+    if "\x00" in s or re.match(r"^[A-Za-z]:", s):
+        return None, None, None, f"rejected absolute/unsafe sidecar id '{s[:64]}'"
+    norm = s.replace("\\", "/")
+    if norm.startswith("/"):
+        return None, None, None, f"rejected absolute sidecar id '{s[:64]}'"
+    raw_parts = [p for p in norm.split("/") if p != ""]
+    if any(p == ".." for p in raw_parts):
+        return None, None, None, f"rejected traversal sidecar id '{s[:64]}'"
+    clean_parts = [p for p in raw_parts if p != "."]
+    if not clean_parts:
+        return None, None, None, None
+    rel_clean = PurePosixPath(*clean_parts).as_posix()
+    try:
+        parent_rel = src_parent.resolve().relative_to(base).as_posix()
+        if parent_rel == ".":
+            parent_rel = ""
+    except Exception:
+        parent_rel = ""
+    if parent_rel and not (rel_clean == parent_rel or rel_clean.startswith(parent_rel + "/")):
+        scoped_rel = f"{parent_rel}/{rel_clean}"
+    else:
+        scoped_rel = rel_clean
+    stem = PurePosixPath(rel_clean).stem
+    return scoped_rel, parent_rel, stem or None, None
+
+
+class _SidecarLayerIndex:
+    """Collision-safe single-layer sidecar index (never silently overwrites conflicting duplicate records)."""
+
+    def __init__(self, layer_name: str, warnings_out: list[dict[str, str]]) -> None:
+        self.layer_name = layer_name
+        self.warnings_out = warnings_out
+        self.rel_map: dict[str, dict[str, Any]] = {}
+        self.dir_map: dict[tuple[str, str], dict[str, Any]] = {}
+        self.stem_map: dict[str, dict[str, Any]] = {}
+        self.ambiguous_rel: set[str] = set()
+        self.ambiguous_dir: set[tuple[str, str]] = set()
+        self.ambiguous_stem: set[str] = set()
+
+    def _warn(self, src_label: str, msg: str) -> None:
+        if len(self.warnings_out) < 24:
+            self.warnings_out.append({"file": src_label, "error": msg})
+
+    def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
+        if key in self.ambiguous_rel:
+            return
+        prev = self.rel_map.get(key)
+        if prev is not None and prev != rec:
+            self.ambiguous_rel.add(key)
+            self.rel_map.pop(key, None)
+            self._warn(src_label, f"{self.layer_name}: ambiguous duplicate record for '{key}' (skipped)")
+            return
+        self.rel_map[key] = rec
+
+    def _put_dir(self, key: tuple[str, str], rec: dict[str, Any], src_label: str) -> None:
+        if key in self.ambiguous_dir:
+            return
+        prev = self.dir_map.get(key)
+        if prev is not None and prev != rec:
+            self.ambiguous_dir.add(key)
+            self.dir_map.pop(key, None)
+            self._warn(src_label, f"{self.layer_name}: ambiguous duplicate stem '{key[1]}' in '{key[0] or '.'}' (skipped)")
+            return
+        self.dir_map[key] = rec
+
+    def _put_stem(self, stem: str, rec: dict[str, Any]) -> None:
+        if stem in self.ambiguous_stem:
+            return
+        prev = self.stem_map.get(stem)
+        if prev is not None and prev != rec:
+            self.ambiguous_stem.add(stem)
+            self.stem_map.pop(stem, None)
+            return
+        self.stem_map[stem] = rec
+
+    def add_record(self, raw_id: str, rec: dict[str, Any], src_parent: Path, base: Path, src_label: str) -> None:
+        scoped_rel, parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
+        if err:
+            self._warn(src_label, err)
+            return
+        if not scoped_rel:
+            return
+        self._put_rel(scoped_rel, rec, src_label)
+        no_ext = PurePosixPath(scoped_rel).with_suffix("").as_posix()
+        if no_ext != scoped_rel:
+            self._put_rel(no_ext, rec, src_label)
+        if stem:
+            self._put_dir((parent_rel or "", stem), rec, src_label)
+            self._put_stem(stem, rec)
+
+    def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
+        try:
+            rel_p = fpath.resolve().relative_to(base).as_posix()
+            parent_rel = fpath.parent.resolve().relative_to(base).as_posix()
+            if parent_rel == ".":
+                parent_rel = ""
+        except Exception:
+            rel_p, parent_rel = fpath.name, ""
+        no_ext = PurePosixPath(rel_p).with_suffix("").as_posix()
+        if rel_p in self.ambiguous_rel or no_ext in self.ambiguous_rel or (parent_rel, fpath.stem) in self.ambiguous_dir:
+            return _AMBIGUOUS_SIDECAR
+        hit = self.rel_map.get(rel_p) or self.rel_map.get(no_ext) or self.dir_map.get((parent_rel, fpath.stem))
+        if hit is not None:
+            return hit
+        if not allow_bare_stem or fpath.stem in self.ambiguous_stem:
+            return None
+        return self.stem_map.get(fpath.stem)
+
+
+def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Field-level merge of AssayLink `*_wetlab_overlay.json` and `assay_link.json` without losing complementary fields."""
+    if overlay is _AMBIGUOUS_SIDECAR or base_rec is _AMBIGUOUS_SIDECAR:
+        return None
+    if overlay is None and base_rec is None:
+        return None
+    if overlay is None:
+        return dict(base_rec) if base_rec is not None else None
+    if base_rec is None:
+        return dict(overlay)
+
+    # Start from overlay, then layer non-null base fields on top (preserving complementary fields from both!)
+    merged: dict[str, Any] = dict(overlay)
+    for k, v in base_rec.items():
+        if v is not None and v != "" and v != []:
+            merged[k] = v
+
+    # Merge alarms deterministically (union sorted)
+    alarms = sorted(set(_safe_str_list(overlay.get("qc_alarms")) + _safe_str_list(base_rec.get("qc_alarms"))))
+    if alarms:
+        merged["qc_alarms"] = alarms
+
+    # Strict boolean safety: False in EITHER layer propagates!
+    fdr_o = _safe_bool(overlay.get("fdr_pass"), None)
+    fdr_b = _safe_bool(base_rec.get("fdr_pass"), None)
+    if fdr_o is False or fdr_b is False:
+        merged["fdr_pass"] = False
+    elif fdr_b is not None:
+        merged["fdr_pass"] = fdr_b
+    elif fdr_o is not None:
+        merged["fdr_pass"] = fdr_o
+
+    koff_o = _safe_bool(overlay.get("k_off_identifiable"), None)
+    koff_b = _safe_bool(base_rec.get("k_off_identifiable"), None)
+    if koff_o is False or koff_b is False:
+        merged["k_off_identifiable"] = False
+    elif koff_b is not None:
+        merged["k_off_identifiable"] = koff_b
+    elif koff_o is not None:
+        merged["k_off_identifiable"] = koff_o
+
+    # Preserve both `overall_qc` and `assay_status` so stricter QC failure always wins downstream
+    if overlay.get("overall_qc") is not None and base_rec.get("overall_qc") is None:
+        merged["overall_qc"] = overlay["overall_qc"]
+    if base_rec.get("assay_status") is not None:
+        merged["assay_status"] = base_rec["assay_status"]
+    elif overlay.get("assay_status") is not None:
+        merged["assay_status"] = overlay["assay_status"]
+
+    # Merge notes if distinct
+    notes = [
+        str(x).strip()
+        for x in (base_rec.get("assay_note") or base_rec.get("note"), overlay.get("assay_note") or overlay.get("note"))
+        if isinstance(x, str) and x.strip()
+    ]
+    if notes:
+        merged["assay_note"] = " | ".join(dict.fromkeys(notes))
+    return merged
+
+
 def _load_bundle_and_assay_sidecars(
     base: Path,
-) -> tuple[
-    tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
-    tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
-]:
-    """Resiliently load optional FigDock `triage_bundle.json` and AssayLink wet-lab feedback JSONs (never crashes on dirty input).
+    sidecar_warnings: list[dict[str, str]],
+) -> tuple[_SidecarLayerIndex, _SidecarLayerIndex, _SidecarLayerIndex]:
+    """Resiliently load FigDock bundles & AssayLink base/overlay sidecars with collision & traversal protection."""
+    bundle_idx = _SidecarLayerIndex("figdock", sidecar_warnings)
+    assay_overlay_idx = _SidecarLayerIndex("assay_overlay", sidecar_warnings)
+    assay_base_idx = _SidecarLayerIndex("assay_base", sidecar_warnings)
 
-    Indexes by (1) normalized relative POSIX path from `base`, (2) `(parent_rel, stem)` for colocated folders,
-    and (3) bare `stem` fallback ONLY when unique across the tree (prevents `a/pose.cif` & `b/pose.cif` collisions!).
-    """
-
-    def _make_store() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
-        return {}, {}, {}, set()
-
-    b_rel, b_dir, b_stem, b_dup = _make_store()
-    a_rel, a_dir, a_stem, a_dup = _make_store()
-
-    def _index_entries(
-        raw: Any,
-        src_parent: Path,
-        rel_map: dict[str, dict[str, Any]],
-        dir_map: dict[tuple[str, str], dict[str, Any]],
-        stem_map: dict[str, dict[str, Any]],
-        dup_stems: set[str],
-        list_keys: tuple[str, ...],
-    ) -> None:
-        items: list[Any] = []
+    def _extract_items(raw: Any, list_keys: tuple[str, ...], src_label: str) -> list[dict[str, Any]]:
+        out_items: list[dict[str, Any]] = []
         if isinstance(raw, list):
-            items = raw
-        elif isinstance(raw, dict):
-            matched_list = False
-            for lk in list_keys:
-                if isinstance(raw.get(lk), list):
-                    items = raw[lk]
-                    matched_list = True
-                    break
-            if not matched_list:
-                # Support both mapping-shaped `{id: {...}}` AND single-record root objects `{candidate_id: ..., kd_nm: ...}`
-                if any(k in raw for k in ("candidate_id", "name", "stem", "filename", "design", "pose_id", "rel_path")):
-                    items = [raw]
-                else:
-                    for k, v in raw.items():
-                        if isinstance(v, dict):
-                            rec = dict(v)
-                            rec.setdefault("name", str(k))
-                            items.append(rec)
+            return [x for x in raw if isinstance(x, dict)]
+        if not isinstance(raw, dict):
+            return []
+
+        # Support FigDock `figdock_triage_bundle.v2` (`figdock_scores.json`):
+        # handles BOTH top-level `ranked_poses` + `complexes` AND nested `complexes[].ranked_poses[]`
+        if raw.get("schema") == "figdock_triage_bundle.v2":
+            raw_cpx = raw.get("complexes")
+            complexes: list[Any] = raw_cpx if isinstance(raw_cpx, list) else []
+            # Shape A: nested `complexes[i].ranked_poses`
+            nested_found = False
+            for cx in complexes:
+                if isinstance(cx, dict) and isinstance(cx.get("ranked_poses"), list) and isinstance(cx.get("complex_cif"), str):
+                    nested_found = True
+                    # Take rank-1 pose (or first pose) for that complex CIF
+                    valid_poses = [p for p in cx["ranked_poses"] if isinstance(p, dict)]
+                    if valid_poses:
+                        valid_poses.sort(key=lambda p: (_safe_float(p.get("pose_rank")) or 9999.0))
+                        rec = dict(valid_poses[0])
+                        rec["rel_path"] = cx["complex_cif"]
+                        rec.setdefault("generator", f"figdock:{rec.get('engine') or 'vina'}")
+                        out_items.append(rec)
+            if nested_found:
+                return out_items
+
+            # Shape B: top-level `ranked_poses` paired with `complexes` by UNIQUE `ligand_id` (NO unsafe positional fallback!)
+            if isinstance(raw.get("ranked_poses"), list):
+                cpx_by_lid: dict[str, list[str]] = {}
+                for cx in complexes:
+                    if isinstance(cx, dict) and isinstance(cx.get("ligand_id"), str) and isinstance(cx.get("complex_cif"), str):
+                        cpx_by_lid.setdefault(cx["ligand_id"], []).append(cx["complex_cif"])
+                dup_lids = {lid for lid, cifs in cpx_by_lid.items() if len(set(cifs)) > 1}
+                for dl in sorted(dup_lids):
+                    if len(sidecar_warnings) < 24:
+                        sidecar_warnings.append(
+                            {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
+                        )
+                for pose in raw["ranked_poses"]:
+                    if not isinstance(pose, dict):
+                        continue
+                    rec = dict(pose)
+                    rec.setdefault("generator", f"figdock:{pose.get('engine') or 'vina'}")
+                    lid = pose.get("ligand_id")
+                    if isinstance(lid, str) and lid in dup_lids:
+                        continue
+                    if isinstance(lid, str) and lid in cpx_by_lid:
+                        rec.setdefault("rel_path", cpx_by_lid[lid][0])
+                    out_items.append(rec)
+                return out_items
+
+        matched_list = False
+        for lk in list_keys:
+            if isinstance(raw.get(lk), list):
+                out_items = [x for x in raw[lk] if isinstance(x, dict)]
+                matched_list = True
+                break
+        if not matched_list:
+            if any(k in raw for k in ("candidate_id", "construct_id", "name", "stem", "filename", "design", "pose_id", "rel_path", "ligand_id")):
+                out_items = [raw]
+            else:
+                for k, v in sorted(raw.items(), key=lambda kv: str(kv[0])):
+                    if isinstance(v, dict):
+                        rec = dict(v)
+                        rec.setdefault("name", str(k))
+                        out_items.append(rec)
+        return out_items
+
+    def _ingest_file(path: Path, target_idx: _SidecarLayerIndex, list_keys: tuple[str, ...]) -> None:
         try:
-            parent_rel = src_parent.resolve().relative_to(base).as_posix()
+            src_label = path.resolve().relative_to(base).as_posix()
         except Exception:
-            parent_rel = ""
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            raw_id = item.get("rel_path") or item.get("candidate_id") or item.get("name") or item.get("stem") or item.get("filename") or item.get("design") or item.get("pose_id")
+            src_label = path.name
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            if len(sidecar_warnings) < 24:
+                sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
+            return
+        for item in _extract_items(raw, list_keys, src_label):
+            raw_id = (
+                item.get("rel_path")
+                or item.get("complex_cif")
+                or item.get("candidate_id")
+                or item.get("construct_id")
+                or item.get("name")
+                or item.get("stem")
+                or item.get("filename")
+                or item.get("design")
+                or item.get("pose_id")
+                or item.get("ligand_id")
+            )
             if not isinstance(raw_id, str) or not raw_id.strip():
                 continue
-            norm_rel = raw_id.strip().replace("\\", "/").lstrip("./")
-            rel_map[norm_rel] = item
-            rel_map[Path(norm_rel).with_suffix("").as_posix()] = item
-            stem = Path(norm_rel).stem
-            if stem:
-                dir_map[(parent_rel, stem)] = item
-                if stem in stem_map:
-                    dup_stems.add(stem)
-                else:
-                    stem_map[stem] = item
+            target_idx.add_record(raw_id, item, path.parent, base, src_label)
+            lid_extra = item.get("ligand_id")
+            if isinstance(lid_extra, str) and lid_extra.strip() and lid_extra.strip() != raw_id.strip():
+                # Only register bare ligand_id alias when safe & non-colliding
+                s_rel, p_rel, l_stem, _ = _normalize_safe_sidecar_id(lid_extra, path.parent, base)
+                if l_stem and l_stem != PurePosixPath(raw_id.strip().replace("\\", "/")).stem:
+                    target_idx._put_dir((p_rel or "", l_stem), item, src_label)
 
-    for bname in ("triage_bundle.json", "figdock_bundle.json", "figdock_triage_bundle.json"):
-        for bp in base.rglob(bname):
-            try:
-                _index_entries(json.loads(bp.read_text(encoding="utf-8", errors="replace")), bp.parent, b_rel, b_dir, b_stem, b_dup, ("candidates", "poses", "items", "results"))
-            except Exception:
-                continue
+    for bname in ("triage_bundle.json", "figdock_bundle.json", "figdock_triage_bundle.json", "figdock_scores.json"):
+        for bp in sorted(base.rglob(bname), key=lambda p: p.as_posix()):
+            _ingest_file(bp, bundle_idx, ("candidates", "poses", "ranked_poses", "items", "results"))
 
-    for aname in ("assay_link.json", "assay_results.json", "wetlab_assays.json"):
-        for ap in base.rglob(aname):
-            try:
-                _index_entries(json.loads(ap.read_text(encoding="utf-8", errors="replace")), ap.parent, a_rel, a_dir, a_stem, a_dup, ("assays", "records", "results", "entries", "items"))
-            except Exception:
-                continue
+    overlay_files: list[Path] = []
+    for opat in ("*_wetlab_overlay.json", "wetlab_overlay.json"):
+        overlay_files.extend(sorted(base.rglob(opat), key=lambda p: p.as_posix()))
+    for op in dict.fromkeys(overlay_files):
+        _ingest_file(op, assay_overlay_idx, ("constructs", "assays", "records", "results", "entries", "items"))
 
-    for d_s in b_dup:
-        b_stem.pop(d_s, None)
-    for d_s in a_dup:
-        a_stem.pop(d_s, None)
-    return (b_rel, b_dir, b_stem), (a_rel, a_dir, a_stem)
+    base_assay_files: list[Path] = []
+    for apat in ("assay_results.json", "wetlab_assays.json", "assay_link.json"):
+        base_assay_files.extend(sorted(base.rglob(apat), key=lambda p: p.as_posix()))
+    for ap in dict.fromkeys(base_assay_files):
+        _ingest_file(ap, assay_base_idx, ("assays", "constructs", "records", "results", "entries", "items"))
 
-
-def _lookup_sidecar(
-    fpath: Path,
-    base: Path,
-    store: tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
-) -> dict[str, Any] | None:
-    rel_map, dir_map, stem_map = store
-    try:
-        rel_p = fpath.resolve().relative_to(base).as_posix()
-        parent_rel = fpath.parent.resolve().relative_to(base).as_posix()
-    except Exception:
-        rel_p, parent_rel = fpath.name, ""
-    return (
-        rel_map.get(rel_p)
-        or rel_map.get(Path(rel_p).with_suffix("").as_posix())
-        or dir_map.get((parent_rel, fpath.stem))
-        or stem_map.get(fpath.stem)
-    )
+    return bundle_idx, assay_overlay_idx, assay_base_idx
 
 
 def _pick_first_float(*vals: Any) -> float | None:
@@ -218,11 +532,18 @@ def _pick_first_float(*vals: Any) -> float | None:
     return None
 
 
-def _load_bindcraft_tables(base: Path) -> dict[str, dict[str, Any]]:
-    """Index BindCraft CSV design stats (`final_design_stats.csv` / `mpnn_design_stats.csv`) by design stem."""
-    out: dict[str, dict[str, Any]] = {}
+def _load_bindcraft_tables(
+    base: Path,
+    sidecar_warnings: list[dict[str, str]],
+) -> _SidecarLayerIndex:
+    """Deterministically index BindCraft CSV design stats with sorted traversal and collision protection."""
+    idx = _SidecarLayerIndex("bindcraft", sidecar_warnings)
     for csv_name in ("final_design_stats.csv", "mpnn_design_stats.csv", "trajectory_stats.csv"):
-        for csv_path in base.rglob(csv_name):
+        for csv_path in sorted(base.rglob(csv_name), key=lambda p: p.as_posix()):
+            try:
+                src_label = csv_path.resolve().relative_to(base).as_posix()
+            except Exception:
+                src_label = csv_path.name
             try:
                 with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                     reader = csv.DictReader(fh)
@@ -230,8 +551,7 @@ def _load_bindcraft_tables(base: Path) -> dict[str, dict[str, Any]]:
                         design_key = (row.get("Design") or row.get("design_name") or row.get("name") or "").strip()
                         if not design_key:
                             continue
-                        stem = Path(design_key).stem
-                        out[stem] = {
+                        rec = {
                             "model_family": "bindcraft",
                             "iptm": _safe_float(row.get("Average_i_pTM") or row.get("i_pTM") or row.get("iptm")),
                             "ptm": _safe_float(row.get("Average_pTM") or row.get("pTM") or row.get("ptm")),
@@ -243,15 +563,19 @@ def _load_bindcraft_tables(base: Path) -> dict[str, dict[str, Any]]:
                             ),
                             "sequence": (row.get("Sequence") or row.get("sequence") or "").strip() or None,
                         }
-            except Exception:
-                continue
-    return out
+                        idx.add_record(design_key, rec, csv_path.parent, base, src_label)
+            except Exception as exc:
+                if len(sidecar_warnings) < 24:
+                    sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
+    return idx
 
 
 def detect_model_provenance_and_metrics(
     fpath: Path,
     cpx: CanonicalComplex,
-    bindcraft_index: dict[str, dict[str, Any]] | None = None,
+    bindcraft_index: _SidecarLayerIndex | None = None,
+    base: Path | None = None,
+    allow_bare_stem: bool = True,
 ) -> dict[str, Any]:
     """Identify upstream generative model (Boltz-2 / BoltzGen / Foundry RFD3 / BindCraft / Chai-1 / Protenix-v1 / AF3) & sidecar scores."""
     stem = fpath.stem
@@ -259,9 +583,11 @@ def detect_model_provenance_and_metrics(
     low_path = str(fpath).lower()
     meta: dict[str, Any] = {
         "model_family": "experimental" if cpx.source_kind == "experimental" else "ai_generic",
-        "iptm": cpx.confidence_metrics.get("iptm"),
-        "ptm": cpx.confidence_metrics.get("ptm"),
-        "confidence_score": cpx.confidence_metrics.get("ranking_score") or cpx.confidence_metrics.get("confidence_score"),
+        "iptm": _safe_float(cpx.confidence_metrics.get("iptm")),
+        "ptm": _safe_float(cpx.confidence_metrics.get("ptm")),
+        "confidence_score": _pick_first_float(
+            cpx.confidence_metrics.get("ranking_score"), cpx.confidence_metrics.get("confidence_score")
+        ),
         "affinity_pred_value": None,
         "affinity_probability_binary": None,
         "sc_rmsd": None,
@@ -277,17 +603,18 @@ def detect_model_provenance_and_metrics(
         "dual_paradigm_consensus": False,
     }
 
-    # 1. BindCraft CSV table match
-    if bindcraft_index and stem in bindcraft_index:
-        bc = bindcraft_index[stem]
-        meta["model_family"] = "bindcraft"
-        if bc.get("iptm") is not None:
-            meta["iptm"] = bc["iptm"]
-        if bc.get("ptm") is not None:
-            meta["ptm"] = bc["ptm"]
-        if bc.get("shape_complementarity") is not None:
-            meta["shape_complementarity"] = bc["shape_complementarity"]
-        return meta
+    # 1. BindCraft CSV table match (scoped & collision-safe)
+    if bindcraft_index is not None:
+        bc = bindcraft_index.lookup(fpath, base or fpath.parent, allow_bare_stem=allow_bare_stem)
+        if bc is not None and bc is not _AMBIGUOUS_SIDECAR:
+            meta["model_family"] = "bindcraft"
+            if bc.get("iptm") is not None:
+                meta["iptm"] = bc["iptm"]
+            if bc.get("ptm") is not None:
+                meta["ptm"] = bc["ptm"]
+            if bc.get("shape_complementarity") is not None:
+                meta["shape_complementarity"] = bc["shape_complementarity"]
+            return meta
 
     # 2. Boltz-2 / BoltzGen sidecar JSONs (`confidence_<stem>.json`, `affinity_<stem>.json`, `<stem>_metrics.json`)
     boltz_candidates = [
@@ -423,18 +750,23 @@ def detect_model_provenance_and_metrics(
 
 
 def _composite_triage_score(row: dict[str, Any], anchor_total: int = 0) -> float:
-    """Compute a transparent, deterministic multi-factor triage score.
+    """Compute a transparent, deterministic, finite-safe multi-factor triage score.
 
     Prefers stricter `ipsae` over `iptm` when both exist (never `max(ipsae, iptm)` which defeats ipSAE).
     """
-    ipsae_val = row.get("ipsae")
-    iptm_val = row.get("iptm")
-    conf_primary = float(ipsae_val) if ipsae_val is not None else (float(iptm_val) if iptm_val is not None else None)
-    plddt = float(row.get("mean_plddt") or 0.0) / 100.0
-    buried = min(float(row.get("buried_area_a2") or 0.0), 1200.0) / 1200.0
-    polar = min(int(row.get("hbonds", 0)) + 2 * int(row.get("salt_bridges", 0)) + int(row.get("pi_stacking", 0)), 14) / 14.0
-    clash_pen = min(int(row.get("steric_clashes", 0)), 10) * 0.08
-    anchor_frac = (int(row.get("anchor_hits", 0)) / float(anchor_total)) if anchor_total > 0 else 0.0
+    ipsae_val = _safe_float(row.get("ipsae"))
+    iptm_val = _safe_float(row.get("iptm"))
+    conf_primary = ipsae_val if ipsae_val is not None else iptm_val
+    plddt = (_safe_float(row.get("mean_plddt")) or 0.0) / 100.0
+    buried = min(max(0.0, _safe_float(row.get("buried_area_a2")) or 0.0), 1200.0) / 1200.0
+    hb = max(0, int(_safe_float(row.get("hbonds")) or 0))
+    sb = max(0, int(_safe_float(row.get("salt_bridges")) or 0))
+    pi = max(0, int(_safe_float(row.get("pi_stacking")) or 0))
+    clashes = max(0, int(_safe_float(row.get("steric_clashes")) or 0))
+    ahits = max(0, int(_safe_float(row.get("anchor_hits")) or 0))
+    polar = min(hb + 2 * sb + pi, 14) / 14.0
+    clash_pen = min(clashes, 10) * 0.08
+    anchor_frac = (ahits / float(anchor_total)) if anchor_total > 0 else 0.0
     if conf_primary is not None:
         base = 0.35 * conf_primary + 0.20 * plddt + 0.25 * buried + 0.20 * polar
     else:
@@ -523,16 +855,24 @@ def triage_folder(
     s_store = store or StructureStore()
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
-    bindcraft_index = _load_bindcraft_tables(base)
-    bundle_index, assay_index = _load_bundle_and_assay_sidecars(base)
+    sidecar_warnings: list[dict[str, str]] = []
+    bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings)
+    bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(base, sidecar_warnings)
 
     patterns = ("*.cif", "*.mmcif", "*.pdb")
     found: list[Path] = []
     for pat in patterns:
         it = base.rglob(pat) if recursive else base.glob(pat)
-        found.extend(sorted(it))
-    eff_max = int(max_files) if isinstance(max_files, (int, float)) and not isinstance(max_files, bool) else 200
+        found.extend(it)
+    found.sort(key=lambda p: p.resolve().as_posix())
+    raw_max = _safe_float(max_files)
+    eff_max = int(raw_max) if raw_max is not None else 200
     unique_files = list(dict.fromkeys(found))[: max(1, min(eff_max, 500))]
+    stem_counts = Counter(p.stem for p in unique_files)
+    eff_seq_id = _safe_float(seq_cluster_identity)
+    seq_cluster_identity = min(1.0, max(0.0, eff_seq_id if eff_seq_id is not None else 0.70))
+    eff_epi_j = _safe_float(epitope_jaccard_threshold)
+    epitope_jaccard_threshold = min(1.0, max(0.0, eff_epi_j if eff_epi_j is not None else 0.45))
 
     anchor_norm = {
         str(a).strip().upper()
@@ -555,37 +895,141 @@ def triage_folder(
             errors.append({"file": fpath.name, "error": str(exc)})
             continue
 
-        prov = detect_model_provenance_and_metrics(fpath, cpx, bindcraft_index=bindcraft_index)
+        allow_bare = stem_counts.get(fpath.stem, 0) == 1
+        prov = detect_model_provenance_and_metrics(
+            fpath, cpx, bindcraft_index=bindcraft_index, base=base, allow_bare_stem=allow_bare
+        )
         # Merge optional FigDock triage_bundle.json metadata safely (path/dir-scoped, zero duplicate-stem collisions!)
-        b_meta = _lookup_sidecar(fpath, base, bundle_index)
-        if isinstance(b_meta, dict):
+        b_meta = bundle_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        if isinstance(b_meta, dict) and b_meta is not _AMBIGUOUS_SIDECAR:
             if prov["model_family"] in ("experimental", "ai_generic") and str(b_meta.get("generator") or b_meta.get("source") or "").lower().startswith("figdock"):
                 prov["model_family"] = "figdock"
             prov["vina_kcal_mol"] = _pick_first_float(prov.get("vina_kcal_mol"), b_meta.get("vina_kcal_mol"))
             prov["vinardo_kcal_mol"] = _pick_first_float(prov.get("vinardo_kcal_mol"), b_meta.get("vinardo_kcal_mol"))
             prov["figdock_consensus_rank_score"] = _pick_first_float(
-                prov.get("figdock_consensus_rank_score"), b_meta.get("figdock_consensus_rank_score"), b_meta.get("consensus_score")
+                prov.get("figdock_consensus_rank_score"),
+                b_meta.get("figdock_consensus_rank_score"),
+                b_meta.get("dual_consensus_score"),
+                b_meta.get("consensus_score"),
             )
             if prov.get("pb_valid") is None:
                 prov["pb_valid"] = _safe_bool(b_meta.get("pb_valid"), None)
+            if prov.get("pb_status") is None and isinstance(b_meta.get("pb_status"), str):
+                prov["pb_status"] = str(b_meta["pb_status"])[:64]
+            elif prov.get("pb_status") is None and prov.get("pb_valid") is not None:
+                prov["pb_status"] = "PASS" if prov["pb_valid"] else "FAIL"
+            if prov.get("pb_pass_ratio") is None:
+                prov["pb_pass_ratio"] = _safe_float(b_meta.get("pb_pass_ratio"))
             if not prov.get("pb_failed_checks"):
                 prov["pb_failed_checks"] = _safe_str_list(b_meta.get("pb_failed_checks"))
+            if not prov.get("dual_paradigm_consensus"):
+                prov["dual_paradigm_consensus"] = bool(_safe_bool(b_meta.get("dual_paradigm_consensus"), False))
 
-        # Merge optional AssayLink wet-lab feedback writeback safely (Kd / IC50 / Ki / status)
-        a_meta = _lookup_sidecar(fpath, base, assay_index)
+        # Merge optional AssayLink v0.2.0 (`*_wetlab_overlay.json` + `assay_link.json`) at field level!
+        # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
+        ov_meta = assay_overlay_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        bs_meta = assay_base_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        a_meta = _merge_assay_layers(ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
-            kd_nm = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
-            ic50_nm = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
-            ki_nm = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
-            a_status = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
-            a_note = str(a_meta.get("assay_note") or a_meta.get("note") or "").strip()[:240] or None
-            if any(x is not None for x in (kd_nm, ic50_nm, ki_nm, a_status)):
+            k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
+            fdr_ok = _safe_bool(a_meta.get("fdr_pass"), None)
+            alarms = _safe_str_list(a_meta.get("qc_alarms"))
+            if fdr_ok is False and "fdr_failed" not in alarms:
+                alarms.append("fdr_failed")
+
+            raw_status_s = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
+            raw_ov_qc_s = str(a_meta.get("overall_qc") or "").strip()[:48] or None
+            qc_cls_1 = _classify_qc_token(raw_status_s)
+            qc_cls_2 = _classify_qc_token(raw_ov_qc_s)
+            qc_candidates = [c for c in (qc_cls_1, qc_cls_2) if c is not None]
+            qc_status = max(qc_candidates, key=lambda c: _QC_SEVERITY[c]) if qc_candidates else None
+            if fdr_ok is False:
+                qc_status = "FAIL"
+            qc_pass: bool | None = (
+                False if qc_status == "FAIL" else (True if qc_status in ("PASS", "WARN") else None)
+            )
+            a_status = raw_status_s or qc_status or raw_ov_qc_s
+
+            raw_kd = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
+            kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
+            kd_ub = _safe_float(a_meta.get("kd_nm_upper_bound"))
+            if kd_ub is not None and kd_ub <= 0:
+                kd_ub = None
+            raw_ic50 = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
+            raw_ec50 = _safe_float(a_meta.get("ec50_nm") if "ec50_nm" in a_meta else a_meta.get("EC50_nM"))
+            raw_ki = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
+
+            if a_meta.get("xc50_nm") is not None:
+                xc_val = _safe_float(a_meta.get("xc50_nm"))
+                if xc_val is not None and xc_val > 0:
+                    xm_raw = str(a_meta.get("xc50_metric") or "").strip().upper()
+                    if xm_raw == "IC50" and raw_ic50 is None:
+                        raw_ic50 = xc_val
+                    elif xm_raw == "EC50" and raw_ec50 is None:
+                        raw_ec50 = xc_val
+                    elif xm_raw == "KD" and kd_nm is None and k_off_ok is not False:
+                        kd_nm = xc_val
+                    elif xm_raw == "KI" and raw_ki is None:
+                        raw_ki = xc_val
+                    elif xm_raw and xm_raw not in ("IC50", "EC50", "KD", "KI"):
+                        alarms.append(f"unknown_xc50_metric:{xm_raw[:24]}")
+                    elif not xm_raw and raw_ic50 is None:
+                        alarms.append("unspecified_xc50_metric")
+
+            # Gate ALL potency values on FDR pass: if `fdr_pass is False`, suppress potency calls from hit metrics
+            if fdr_ok is False:
+                kd_nm = None
+                kd_ub = None
+                raw_ic50 = None
+                raw_ec50 = None
+                raw_ki = None
+
+            ic50_nm = raw_ic50 if (raw_ic50 is not None and raw_ic50 > 0) else None
+            ec50_nm = raw_ec50 if (raw_ec50 is not None and raw_ec50 > 0) else None
+            ki_nm = raw_ki if (raw_ki is not None and raw_ki > 0) else None
+            tm_c = _safe_float(a_meta.get("tm_c"))
+            monomer_pct = _safe_float(a_meta.get("monomer_pct"))
+
+            affinity_metric: str | None = None
+            affinity_censored = False
+            if kd_nm is not None:
+                affinity_metric = "Kd"
+            elif ki_nm is not None:
+                affinity_metric = "Ki"
+            elif ic50_nm is not None:
+                affinity_metric = "IC50"
+            elif ec50_nm is not None:
+                affinity_metric = "EC50"
+            elif kd_ub is not None:
+                affinity_metric = "Kd"
+                affinity_censored = True
+
+            alarms = sorted(dict.fromkeys(alarms))
+            raw_note = str(a_meta.get("assay_note") or a_meta.get("note") or "").strip()
+            a_note = (raw_note or "; ".join(alarms))[:240] or None
+            plate_s = str(a_meta.get("plate") or "").strip()[:48] or None
+            well_s = str(a_meta.get("well") or "").strip()[:16] or None
+            spr_m = str(a_meta.get("spr_model") or a_meta.get("spr_recommended_model") or "").strip()[:32] or None
+            if any(x is not None for x in (kd_nm, kd_ub, ic50_nm, ec50_nm, ki_nm, tm_c, monomer_pct, a_status)) or alarms:
                 assay_summary = {
                     "kd_nm": kd_nm,
+                    "kd_nm_upper_bound": kd_ub,
                     "ic50_nm": ic50_nm,
+                    "ec50_nm": ec50_nm,
                     "ki_nm": ki_nm,
+                    "affinity_metric": affinity_metric,
+                    "affinity_censored": affinity_censored,
+                    "tm_c": tm_c,
+                    "monomer_pct": monomer_pct,
+                    "plate": plate_s,
+                    "well": well_s,
+                    "spr_model": spr_m,
                     "assay_status": a_status,
+                    "qc_status": qc_status,
+                    "qc_pass": qc_pass,
+                    "fdr_pass": fdr_ok,
+                    "qc_alarms": alarms,
                     "assay_note": a_note,
                 }
         mfam = prov["model_family"]
@@ -669,7 +1113,10 @@ def triage_folder(
             "steric_clashes": len(rep.steric_clashes),
             "exposed_nh": rep.permeability_radar.get("exposed_nh_count") if rep.permeability_radar.get("applicable") else None,
             "anchor_hits": anchor_hits,
-            "ifp": ifp,
+            "ifp": {
+                k: sorted(v, key=lambda x: (IFP_PRIORITY.index(x) if x in IFP_PRIORITY else 99, x))
+                for k, v in sorted(ifp.items())
+            },
             "decision": str(ledger_rec.get("decision") or "unreviewed") if ledger_rec.get("decision") in ("accept", "hold", "veto", "unreviewed") else "unreviewed",
             "starred": bool(ledger_rec.get("starred", False)),
             "veto_reasons": _safe_str_list(ledger_rec.get("reasons")),
@@ -682,15 +1129,62 @@ def triage_folder(
             if (row["ipsae"] is not None or row["iptm"] is not None)
             else "interface_geometry"
         )
+        # Honest dry-wet concordance label (strictly gates on QC/FDR AND PoseBusters validity; never fabricates!)
+        concordance = "unpaired"
+        if assay_summary is not None:
+            qc_pass_flag = assay_summary.get("qc_pass")
+            fdr_pass_flag = assay_summary.get("fdr_pass")
+            wet_aff_nm = next(
+                (
+                    v
+                    for v in (
+                        assay_summary.get("kd_nm"),
+                        assay_summary.get("ki_nm"),
+                        assay_summary.get("ic50_nm"),
+                        assay_summary.get("ec50_nm"),
+                        assay_summary.get("kd_nm_upper_bound"),
+                    )
+                    if v is not None
+                ),
+                None,
+            )
+            if qc_pass_flag is False or fdr_pass_flag is False:
+                concordance = "assay_qc_fail"
+            elif row.get("pb_valid") is False:
+                concordance = "dry_pose_fail"
+            elif wet_aff_nm is not None:
+                wet_strong = float(wet_aff_nm) <= 100.0
+                vina_v = _safe_float(row.get("vina_kcal_mol"))
+                ipsae_v = _safe_float(row.get("ipsae"))
+                iptm_v = _safe_float(row.get("iptm"))
+                if vina_v is not None:
+                    dry_strong = vina_v <= -7.5
+                elif ipsae_v is not None:
+                    dry_strong = ipsae_v >= 0.55
+                elif iptm_v is not None:
+                    dry_strong = iptm_v >= 0.65
+                else:
+                    dry_strong = float(row["composite_score"]) >= 0.55
+                if dry_strong and wet_strong:
+                    concordance = "concordant_hit"
+                elif dry_strong and not wet_strong:
+                    concordance = "dry_false_positive"
+                elif not dry_strong and wet_strong:
+                    concordance = "wet_surprise"
+                else:
+                    concordance = "concordant_inactive"
+        row["dry_wet_concordance"] = concordance
         rows.append(row)
 
-    # Sort AI-scored designs separately ahead of experimental-only geometry-scored entries so scales never crush each other
+    # Deterministic multi-key sort with filename + path tie-breakers (100% invariant across PYTHONHASHSEED!)
     rows.sort(
         key=lambda r: (
             0 if r["scoring_scale"] == "ai_confidence_plus_interface" else 1,
             -r["composite_score"],
             -r["buried_area_a2"],
             r["steric_clashes"],
+            r["filename"],
+            r["path"],
         )
     )
     scale_counters: dict[str, int] = {}
@@ -707,8 +1201,9 @@ def triage_folder(
     )
     # Epitope IFP clustering
     epi_clusters = cluster_epitopes_by_ifp(rows, jaccard_threshold=epitope_jaccard_threshold)
-    # Pareto frontier
-    pareto_paths = set(compute_pareto_frontier(rows))
+    # Pareto frontier (preserve exact deterministic sorted list — NEVER iterate an unordered set!)
+    pareto_ordered = compute_pareto_frontier(rows)
+    pareto_paths = set(pareto_ordered)
 
     for r in rows:
         r["seq_cluster_id"] = seq_clusters["assignments"].get(r["path"], "S0")
@@ -724,7 +1219,9 @@ def triage_folder(
         "succeeded_count": len(rows),
         "error_count": len(errors),
         "errors": errors[:10],
-        "model_families": model_family_counts,
+        "sidecar_warning_count": len(sidecar_warnings),
+        "sidecar_warnings": sidecar_warnings[:24],
+        "model_families": dict(sorted(model_family_counts.items())),
         "sequence_clustering": {
             "method": seq_clusters["method"],
             "min_seq_id": seq_clusters["min_seq_id"],
@@ -737,7 +1234,7 @@ def triage_folder(
             "cluster_count": epi_clusters["cluster_count"],
             "clusters": epi_clusters["clusters"][:30],
         },
-        "pareto_frontier_paths": list(pareto_paths),
+        "pareto_frontier_paths": pareto_ordered,
         "veto_reason_presets": VETO_REASON_PRESETS,
         "hotspots": hotspots,
         "candidates": rows,
@@ -927,28 +1424,46 @@ def render_ifp_heatmap_svg(rows: list[dict[str, Any]], hotspots: list[str]) -> s
 
 
 def export_triage_csv(triage_result: dict[str, Any]) -> str:
-    """Serialize triage leaderboard cleanly to RFC 4180 CSV (including FigDock PoseBusters & AssayLink wet-lab columns)."""
+    """Serialize triage leaderboard to formula-injection-safe RFC 4180 CSV (including FigDock PoseBusters & AssayLink wet-lab columns)."""
     buf = io.StringIO()
     cols = [
         "rank", "name", "filename", "source_kind", "model_family", "partner_kind", "receptor_chain", "partner",
         "composite_score", "is_pareto_optimal", "seq_cluster_id", "epitope_cluster_id", "decision", "starred",
+        "dry_wet_concordance",
         "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "vina_kcal_mol", "vinardo_kcal_mol",
         "pb_valid", "pb_status", "pb_pass_ratio", "pb_failed_checks", "figdock_consensus_rank_score", "dual_paradigm_consensus",
-        "affinity_pred_value", "assay_kd_nm", "assay_ic50_nm", "assay_ki_nm", "assay_status", "assay_note", "mean_plddt",
+        "affinity_pred_value",
+        "assay_plate", "assay_well", "assay_affinity_metric", "assay_affinity_censored",
+        "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
+        "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
+        "assay_status", "assay_note",
+        "mean_plddt",
         "buried_area_a2", "apolar_buried_a2", "hbonds", "salt_bridges", "pi_stacking",
-        "water_bridges", "hydrophobic", "steric_clashes", "exposed_nh", "anchor_hits", "partner_sequence",
+        "water_bridges", "hydrophobic", "steric_clashes", "exposed_nh", "anchor_hits", "veto_reasons", "note", "partner_sequence",
     ]
-    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
-    writer.writeheader()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([sanitize_csv_cell(c) for c in cols])
     for row in triage_result.get("candidates", []):
         out_r = dict(row)
         out_r["pb_failed_checks"] = ";".join(_safe_str_list(row.get("pb_failed_checks")))
+        out_r["veto_reasons"] = ";".join(_safe_str_list(row.get("veto_reasons")))
         af = row.get("assay_feedback")
         if isinstance(af, dict):
+            out_r["assay_plate"] = af.get("plate")
+            out_r["assay_well"] = af.get("well")
+            out_r["assay_affinity_metric"] = af.get("affinity_metric")
+            out_r["assay_affinity_censored"] = af.get("affinity_censored")
             out_r["assay_kd_nm"] = af.get("kd_nm")
+            out_r["assay_kd_upper_bound_nm"] = af.get("kd_nm_upper_bound")
             out_r["assay_ic50_nm"] = af.get("ic50_nm")
+            out_r["assay_ec50_nm"] = af.get("ec50_nm")
             out_r["assay_ki_nm"] = af.get("ki_nm")
+            out_r["assay_tm_c"] = af.get("tm_c")
+            out_r["assay_monomer_pct"] = af.get("monomer_pct")
+            out_r["assay_qc_status"] = af.get("qc_status")
+            out_r["assay_qc_pass"] = af.get("qc_pass")
+            out_r["assay_fdr_pass"] = af.get("fdr_pass")
             out_r["assay_status"] = af.get("assay_status")
             out_r["assay_note"] = af.get("assay_note")
-        writer.writerow(out_r)
+        writer.writerow([sanitize_csv_cell(out_r.get(col)) for col in cols])
     return buf.getvalue()

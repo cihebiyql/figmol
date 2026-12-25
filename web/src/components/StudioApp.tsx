@@ -209,6 +209,7 @@ export function StudioApp() {
   const reframeRef = useRef<boolean>(true);
   const mvsLoadingRef = useRef<boolean>(false);
   const camSyncTimerRef = useRef<number | null>(null);
+  const visibleTriageRef = useRef<TriageCandidate[] | null>(null);
 
   const t = STRINGS[lang];
 
@@ -493,7 +494,8 @@ export function StudioApp() {
             }).catch(() => {});
           }
         } else if ((e.key.toLowerCase() === 'j' || e.key.toLowerCase() === 'k') && triageData?.candidates.length) {
-          const list = triageData.candidates;
+          const list = visibleTriageRef.current !== null ? visibleTriageRef.current : triageData.candidates;
+          if (!list.length) return;
           const curIdx = list.findIndex((c) => c.path === activeCandPath);
           const nextIdx =
             e.key.toLowerCase() === 'j'
@@ -2317,7 +2319,13 @@ export function StudioApp() {
                     return next;
                   })
                 }
-                onResult={(res) => setTriageData(res)}
+                onResult={(res) => {
+                  visibleTriageRef.current = null;
+                  setTriageData(res);
+                }}
+                onVisibleCandidatesChange={(vis) => {
+                  visibleTriageRef.current = vis;
+                }}
                 onSelectCandidate={handleSelectTriageCandidate}
                 onSuperposeCandidate={handleSuperposeCandidate}
                 onDiffCandidate={(cand) => {

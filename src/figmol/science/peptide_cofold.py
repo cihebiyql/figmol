@@ -488,11 +488,15 @@ def compile_peptide_cofold(spec: PeptideDesignSpec) -> dict[str, Any]:
         elif br.bridge_type == "staple":
             mw_est -= 28.054  # Loss of ethylene (C2H4) during ring-closing metathesis (RCM)
 
+    from figmol.science.batch_triage import sanitize_csv_cell
+
     cro_buf = io.StringIO()
     cw = csv.writer(cro_buf, lineterminator="\n")
-    cw.writerow(["Name", "Length", "N_Term", "C_Term", "BILN", "HELM", "Cyclization", "Est_MW_Da", "Target_Purity", "Warnings"])
+    cro_headers = ["Name", "Length", "N_Term", "C_Term", "BILN", "HELM", "Cyclization", "Est_MW_Da", "Target_Purity", "Warnings"]
+    cw.writerow([sanitize_csv_cell(h) for h in cro_headers])
     cyc_desc = "; ".join(f"{b.bridge_type}({b.pos1}-{b.pos2})" for b in spec.bridges) or "Linear"
-    cw.writerow([spec.name, n_len, spec.n_term_cap, spec.c_term_cap, biln, helm, cyc_desc, f"{mw_est:.2f}", ">=95% HPLC", " | ".join(warnings)])
+    cro_row = [spec.name, n_len, spec.n_term_cap, spec.c_term_cap, biln, helm, cyc_desc, f"{mw_est:.2f}", ">=95% HPLC", " | ".join(warnings)]
+    cw.writerow([sanitize_csv_cell(c) for c in cro_row])
 
     return {
         "name": spec.name,

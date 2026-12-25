@@ -16,6 +16,7 @@ FigMOL is designed for researchers handling unpublished macromolecular sequences
 
 | Version | Supported |
 | :--- | :---: |
+| `0.5.x` | Yes |
 | `0.4.x` | Yes |
 | `< 0.4` | No |
 

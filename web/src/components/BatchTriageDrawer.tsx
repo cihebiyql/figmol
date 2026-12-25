@@ -1,14 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Download,
   FileText,
+  FlaskConical,
   FolderSearch,
   GitCompareArrows,
+  ShieldCheck,
   Star,
   X,
 } from 'lucide-react';
@@ -27,8 +30,12 @@ interface Props {
   onSuperposeCandidate?: (cand: TriageCandidate) => void;
   /** 1-click Δ-difference interaction compare against the currently active pose. */
   onDiffCandidate?: (cand: TriageCandidate) => void;
+  /** Keep global J/K keyboard shortcuts synchronized with the active filtered & sorted view. */
+  onVisibleCandidatesChange?: (visible: TriageCandidate[]) => void;
   onClose: () => void;
 }
+
+type SortKey = 'default' | 'wet_affinity' | 'concordance' | 'vina';
 
 const VETO_LABELS: Record<string, { zh: string; en: string }> = {
   steric_clash: { zh: '空间穿模', en: 'Clash' },
@@ -38,6 +45,77 @@ const VETO_LABELS: Record<string, { zh: string; en: string }> = {
   exposed_nh: { zh: '暴露 NH', en: 'Exposed NH' },
   developability_risk: { zh: '成药性红灯', en: 'Dev risk' },
 };
+
+const CONCORDANCE_META: Record<string, { zh: string; en: string; rank: number; tone: 'ok' | 'warn' | 'danger' | 'special' | 'muted' }> = {
+  concordant_hit: { zh: '干湿一致命中', en: 'Dry-Wet Hit', rank: 0, tone: 'ok' },
+  wet_surprise: { zh: '湿实验惊喜', en: 'Wet Hit', rank: 1, tone: 'special' },
+  concordant_inactive: { zh: '干湿一致弱', en: 'Both Weak', rank: 2, tone: 'muted' },
+  dry_false_positive: { zh: '干湿背离', en: 'Dry FP', rank: 3, tone: 'warn' },
+  dry_pose_fail: { zh: '构象质检未过', en: 'PB Fail', rank: 4, tone: 'danger' },
+  assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', rank: 5, tone: 'danger' },
+  unpaired: { zh: '未配对', en: 'Unpaired', rank: 6, tone: 'muted' },
+};
+
+function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
+  if (!af || typeof af !== 'object') return false;
+  return (
+    (af.kd_nm != null && Number.isFinite(af.kd_nm) && af.kd_nm > 0) ||
+    (af.kd_nm_upper_bound != null && Number.isFinite(af.kd_nm_upper_bound) && af.kd_nm_upper_bound > 0) ||
+    (af.ki_nm != null && Number.isFinite(af.ki_nm) && af.ki_nm > 0) ||
+    (af.ic50_nm != null && Number.isFinite(af.ic50_nm) && af.ic50_nm > 0) ||
+    (af.ec50_nm != null && Number.isFinite(af.ec50_nm) && af.ec50_nm > 0) ||
+    (af.tm_c != null && Number.isFinite(af.tm_c)) ||
+    (af.monomer_pct != null && Number.isFinite(af.monomer_pct)) ||
+    Boolean(af.assay_status && af.assay_status.trim()) ||
+    Boolean(af.qc_status && af.qc_status.trim()) ||
+    Boolean(af.qc_alarms && af.qc_alarms.length > 0)
+  );
+}
+
+function bestWetAffinityNm(
+  c: TriageCandidate,
+): { value: number; censored: boolean; modalityGroup: 0 | 1; label: string } | null {
+  const af = c.assay_feedback;
+  if (!hasRealAssay(af) || !af) return null;
+  if (af.kd_nm != null && Number.isFinite(af.kd_nm) && af.kd_nm > 0) {
+    return { value: af.kd_nm, censored: false, modalityGroup: 0, label: `Kd ${fmtNm(af.kd_nm)}` };
+  }
+  if (af.ki_nm != null && Number.isFinite(af.ki_nm) && af.ki_nm > 0) {
+    return { value: af.ki_nm, censored: false, modalityGroup: 0, label: `Ki ${fmtNm(af.ki_nm)}` };
+  }
+  if (af.kd_nm_upper_bound != null && Number.isFinite(af.kd_nm_upper_bound) && af.kd_nm_upper_bound > 0) {
+    return { value: af.kd_nm_upper_bound, censored: true, modalityGroup: 0, label: `Kd <${fmtNm(af.kd_nm_upper_bound)}` };
+  }
+  if (af.ic50_nm != null && Number.isFinite(af.ic50_nm) && af.ic50_nm > 0) {
+    return { value: af.ic50_nm, censored: false, modalityGroup: 1, label: `IC50 ${fmtNm(af.ic50_nm)}` };
+  }
+  if (af.ec50_nm != null && Number.isFinite(af.ec50_nm) && af.ec50_nm > 0) {
+    return { value: af.ec50_nm, censored: false, modalityGroup: 1, label: `EC50 ${fmtNm(af.ec50_nm)}` };
+  }
+  return null;
+}
+
+function fmtNm(v: number): string {
+  if (v >= 1000) return `${(v / 1000).toFixed(2)} µM`;
+  if (v >= 10) return `${v.toFixed(1)} nM`;
+  return `${v.toFixed(2)} nM`;
+}
+
+function toneBadgeClass(tone: 'ok' | 'warn' | 'danger' | 'special' | 'muted'): string {
+  if (tone === 'ok') return 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]';
+  if (tone === 'warn') return 'bg-[var(--fm-warn-bg)] text-[var(--fm-warn-ink)] border border-[var(--fm-warn-border)]';
+  if (tone === 'danger') return 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]';
+  if (tone === 'special') return 'bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border border-[var(--fm-special-border)]';
+  return 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] border border-[var(--fm-border-hairline)]';
+}
+
+function assayQcTone(status?: string | null): 'ok' | 'warn' | 'danger' | 'muted' {
+  const s = (status || '').toUpperCase();
+  if (s === 'PASS' || s === 'CONFIRMED_HIT' || s === 'HIT') return 'ok';
+  if (s === 'WARN' || s === 'WEAK' || s === 'BORDERLINE') return 'warn';
+  if (s === 'FAIL' || s === 'REJECT' || s === 'INACTIVE') return 'danger';
+  return 'muted';
+}
 
 export function BatchTriageDrawer({
   lang,
@@ -49,6 +127,7 @@ export function BatchTriageDrawer({
   onSelectCandidate,
   onSuperposeCandidate,
   onDiffCandidate,
+  onVisibleCandidatesChange,
   onClose,
 }: Props) {
   const [folder, setFolder] = useState('');
@@ -59,6 +138,11 @@ export function BatchTriageDrawer({
   const [showErrors, setShowErrors] = useState(false);
   const [vetoOpenPath, setVetoOpenPath] = useState<string | null>(null);
   const [filterDecision, setFilterDecision] = useState<'all' | 'active' | 'accept' | 'veto'>('all');
+  const [onlyPbPass, setOnlyPbPass] = useState(false);
+  const [onlyWithAssay, setOnlyWithAssay] = useState(false);
+  const [seqClusterFilter, setSeqClusterFilter] = useState<string>('all');
+  const [epiClusterFilter, setEpiClusterFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<SortKey>('default');
 
   const runScan = async () => {
     setLoading(true);
@@ -83,11 +167,12 @@ export function BatchTriageDrawer({
 
   const downloadText = (filename: string, content: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(a.href);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const handleDownloadCsv = async () => {
@@ -104,7 +189,6 @@ export function BatchTriageDrawer({
 
   const handleExportShortlistFasta = async () => {
     if (!triageData) return;
-    // Use server-persisted ledger state (decision === 'accept' || starred) so exported FASTA strictly matches backend!
     const hasAccepted = triageData.candidates.some((c) => c.decision === 'accept' || c.starred);
     const fasta = await studioApi.exportShortlistFasta({
       folder: triageData.folder,
@@ -145,20 +229,97 @@ export function BatchTriageDrawer({
     }
   };
 
+  // Detect whether batch includes real wet-lab AssayLink or FigDock fields so N/A disclosures stay honest & contextual
+  const batchFlags = useMemo(() => {
+    const cands = triageData?.candidates ?? [];
+    const assayCount = cands.filter((c) => hasRealAssay(c.assay_feedback)).length;
+    const pbEvaluatedCount = cands.filter((c) => c.pb_valid !== null && c.pb_valid !== undefined).length;
+    const pbPassCount = cands.filter((c) => c.pb_valid === true).length;
+    const vinaCount = cands.filter((c) => c.vina_kcal_mol != null && Number.isFinite(c.vina_kcal_mol)).length;
+    const seqClusters = Array.from(new Set(cands.map((c) => c.seq_cluster_id).filter(Boolean) as string[])).sort();
+    const epiClusters = Array.from(new Set(cands.map((c) => c.epitope_cluster_id).filter(Boolean) as string[])).sort();
+    return {
+      hasAnyAssay: assayCount > 0,
+      assayCount,
+      hasAnyFigDock: pbEvaluatedCount > 0 || vinaCount > 0 || cands.some((c) => c.model_family === 'figdock'),
+      pbEvaluatedCount,
+      pbPassCount,
+      vinaCount,
+      seqClusters,
+      epiClusters,
+    };
+  }, [triageData]);
+
   const visibleCandidates = useMemo(() => {
     if (!triageData) return [];
-    return triageData.candidates.filter((c) => {
-      if (filterDecision === 'active') return c.decision !== 'veto';
-      if (filterDecision === 'accept') return c.decision === 'accept' || c.starred || starredPaths.has(c.path);
-      if (filterDecision === 'veto') return c.decision === 'veto';
+    const filtered = triageData.candidates.filter((c) => {
+      if (filterDecision === 'active' && c.decision === 'veto') return false;
+      if (filterDecision === 'accept' && !(c.decision === 'accept' || c.starred || starredPaths.has(c.path))) return false;
+      if (filterDecision === 'veto' && c.decision !== 'veto') return false;
+      if (onlyPbPass && c.pb_valid !== true) return false;
+      if (onlyWithAssay && !hasRealAssay(c.assay_feedback)) return false;
+      if (seqClusterFilter !== 'all' && c.seq_cluster_id !== seqClusterFilter) return false;
+      if (epiClusterFilter !== 'all' && c.epitope_cluster_id !== epiClusterFilter) return false;
       return true;
     });
-  }, [triageData, filterDecision, starredPaths]);
+    if (sortBy === 'default') return filtered;
 
-  // Pareto scatter plot geometry (ΔSASA vs Composite/ipSAE score)
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'wet_affinity') {
+        const wa = bestWetAffinityNm(a);
+        const wb = bestWetAffinityNm(b);
+        // Unmeasured N/A strictly last; group equilibrium binding (Kd/Ki) ahead of functional (IC50/EC50);
+        // within a modality group sort ascending by nM so Kd <0.8 nM outranks Kd 14.2 nM, exact beats censored tie.
+        if (wa && !wb) return -1;
+        if (!wa && wb) return 1;
+        if (wa && wb) {
+          if (wa.modalityGroup !== wb.modalityGroup) return wa.modalityGroup - wb.modalityGroup;
+          if (wa.value !== wb.value) return wa.value - wb.value;
+          if (wa.censored !== wb.censored) return wa.censored ? 1 : -1;
+        }
+        return a.rank - b.rank;
+      }
+      if (sortBy === 'concordance') {
+        const ra = CONCORDANCE_META[a.dry_wet_concordance ?? 'unpaired']?.rank ?? 9;
+        const rb = CONCORDANCE_META[b.dry_wet_concordance ?? 'unpaired']?.rank ?? 9;
+        if (ra !== rb) return ra - rb;
+        const wa = bestWetAffinityNm(a);
+        const wb = bestWetAffinityNm(b);
+        if (wa && wb) {
+          if (wa.modalityGroup !== wb.modalityGroup) return wa.modalityGroup - wb.modalityGroup;
+          if (wa.value !== wb.value) return wa.value - wb.value;
+        }
+        return a.rank - b.rank;
+      }
+      if (sortBy === 'vina') {
+        const va = a.vina_kcal_mol != null && Number.isFinite(a.vina_kcal_mol) ? a.vina_kcal_mol : null;
+        const vb = b.vina_kcal_mol != null && Number.isFinite(b.vina_kcal_mol) ? b.vina_kcal_mol : null;
+        if (va != null && vb == null) return -1;
+        if (va == null && vb != null) return 1;
+        if (va != null && vb != null && va !== vb) return va - vb;
+        return a.rank - b.rank;
+      }
+      return a.rank - b.rank;
+    });
+  }, [
+    triageData,
+    filterDecision,
+    onlyPbPass,
+    onlyWithAssay,
+    seqClusterFilter,
+    epiClusterFilter,
+    sortBy,
+    starredPaths,
+  ]);
+
+  useEffect(() => {
+    onVisibleCandidatesChange?.(visibleCandidates);
+  }, [visibleCandidates, onVisibleCandidatesChange]);
+
+  // Pareto scatter plot geometry driven strictly by active `visibleCandidates` (honors PB / Assay / Cluster / Decision filters!)
   const paretoSvgModel = useMemo(() => {
-    if (!triageData || triageData.candidates.length === 0) return null;
-    const cands = triageData.candidates;
+    if (!triageData || visibleCandidates.length === 0) return null;
+    const cands = visibleCandidates;
     const maxSasa = Math.max(400, ...cands.map((c) => c.buried_area_a2 || 0)) * 1.08;
     const maxScore = Math.max(1.0, ...cands.map((c) => c.composite_score || 0)) * 1.05;
     const W = 310;
@@ -176,50 +337,63 @@ export function BatchTriageDrawer({
     }));
     const frontier = pts.filter((p) => p.cand.is_pareto_optimal).sort((a, b) => a.x - b.x);
     return { W, H, padL, padT, plotW, plotH, maxSasa, maxScore, pts, frontier };
-  }, [triageData]);
+  }, [triageData, visibleCandidates]);
 
   return (
-    <div className="h-full flex flex-col bg-white">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
-        <div className="flex items-center gap-2">
-          <FolderSearch className="w-4 h-4 text-sky-600" />
-          <h3 className="text-sm font-bold text-slate-900">
-            {lang === 'zh' ? 'Lightroom 选片台 · 聚类与否决账本' : 'Lightroom Triage & Veto Ledger'}
+    <div data-testid="batch-triage-drawer" className="h-full flex flex-col bg-[var(--fm-bg-chrome)] text-[var(--fm-ink-primary)]">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--fm-border-hairline)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <FolderSearch className="w-4 h-4 text-[var(--fm-accent-ink)] shrink-0" />
+          <h3 className="text-[13px] font-bold text-[var(--fm-ink-primary)] truncate">
+            {lang === 'zh' ? '干湿融合选片台 · 聚类与账本' : 'Dry-Wet Triage & Veto Ledger'}
           </h3>
         </div>
-        <button onClick={onClose} className="p-1 rounded hover:bg-slate-100 text-slate-500 cursor-pointer">
+        <button
+          type="button"
+          aria-label={lang === 'zh' ? '关闭选片台' : 'Close Triage Drawer'}
+          onClick={onClose}
+          className="p-1 rounded-lg hover:bg-[var(--fm-bg-hover)] text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer transition"
+        >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      <div className="p-3 border-b border-slate-200 space-y-2 bg-slate-50/70">
+      <div className="p-3 border-b border-[var(--fm-border-hairline)] space-y-2 bg-[var(--fm-bg-subtle)]/60">
         <input
+          data-testid="triage-folder-input"
           value={folder}
           onChange={(e) => setFolder(e.target.value)}
-          placeholder={lang === 'zh' ? '本地目录（支持 Boltz-2/RFD3/BindCraft/Chai-1/Protenix-v1）' : 'Folder (Boltz-2 / RFD3 / BindCraft / Chai-1 / Protenix-v1)'}
-          className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 ring-sky-500"
+          placeholder={
+            lang === 'zh'
+              ? '本地目录（Boltz-2 / FigDock / AssayLink / BindCraft / AF3）'
+              : 'Folder (Boltz-2 / FigDock / AssayLink / BindCraft / AF3)'
+          }
+          className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[var(--fm-border-strong)] bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] focus:outline-none focus:ring-2 ring-[var(--fm-accent)]"
         />
         <div className="flex gap-1.5">
           <input
             value={anchors}
             onChange={(e) => setAnchors(e.target.value)}
             placeholder={lang === 'zh' ? '关键热点锚点（可选，如 Tyr56,Met769）' : 'Anchor hotspots (optional: Tyr56,Met769)'}
-            className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 ring-sky-500"
+            className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-[var(--fm-border-strong)] bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] focus:outline-none focus:ring-2 ring-[var(--fm-accent)]"
           />
           <button
+            type="button"
+            data-testid="btn-triage-scan"
             onClick={runScan}
             disabled={loading}
-            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white disabled:opacity-50 cursor-pointer transition shrink-0"
           >
             {loading ? (lang === 'zh' ? '扫描中…' : 'Scanning…') : lang === 'zh' ? '扫描聚类' : 'Scan'}
           </button>
         </div>
-        {err && <p className="text-[11px] text-rose-600 font-medium">{err}</p>}
+        {err && <p className="text-[11px] text-[var(--fm-danger-ink)] font-medium">{err}</p>}
         {triageData && triageData.error_count > 0 && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50/80 overflow-hidden">
+          <div className="rounded-lg border border-[var(--fm-warn-border)] bg-[var(--fm-warn-bg)] overflow-hidden">
             <button
+              type="button"
               onClick={() => setShowErrors((v) => !v)}
-              className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70 cursor-pointer"
+              className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold text-[var(--fm-warn-ink)] hover:brightness-95 cursor-pointer"
             >
               {showErrors ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
               <AlertTriangle className="w-3.5 h-3.5" />
@@ -230,32 +404,73 @@ export function BatchTriageDrawer({
             {showErrors && (
               <ul className="max-h-28 overflow-y-auto px-2.5 pb-2 space-y-1">
                 {triageData.errors.map((e) => (
-                  <li key={e.file} className="text-[10.5px] leading-snug text-amber-900/90">
+                  <li key={e.file} className="text-[10.5px] leading-snug text-[var(--fm-warn-ink)]">
                     <span className="font-mono font-semibold">{e.file}</span>
-                    <span className="text-amber-800/80"> — {e.error}</span>
+                    <span> — {e.error}</span>
                   </li>
                 ))}
               </ul>
             )}
           </div>
         )}
+
         {triageData && (
           <div className="space-y-1.5 pt-1">
-            <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-slate-600">
-              <span>
+            {/* Dry-Wet / FigDock Telemetry Ribbon */}
+            {(batchFlags.hasAnyAssay || batchFlags.hasAnyFigDock) && (
+              <div
+                data-testid="triage-fusion-summary"
+                className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] text-[10px] fm-num"
+              >
+                {batchFlags.hasAnyAssay && (
+                  <span className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ok-ink)]">
+                    <FlaskConical className="w-3 h-3" />
+                    {lang === 'zh'
+                      ? `AssayLink 湿实验 ${batchFlags.assayCount}/${triageData.succeeded_count}`
+                      : `AssayLink ${batchFlags.assayCount}/${triageData.succeeded_count}`}
+                  </span>
+                )}
+                {batchFlags.hasAnyFigDock && (
+                  <span className="inline-flex items-center gap-1 font-semibold text-[var(--fm-accent-ink)]">
+                    <ShieldCheck className="w-3 h-3" />
+                    {batchFlags.pbEvaluatedCount > 0
+                      ? lang === 'zh'
+                        ? `PB 通过 ${batchFlags.pbPassCount}/${batchFlags.pbEvaluatedCount}`
+                        : `PB PASS ${batchFlags.pbPassCount}/${batchFlags.pbEvaluatedCount}`
+                      : 'PB N/A'}
+                  </span>
+                )}
+                {(triageData.sidecar_warning_count ?? 0) > 0 && (
+                  <span
+                    title={(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`).join('\n')}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-warn-ink)]"
+                  >
+                    <AlertTriangle className="w-3 h-3" />
+                    {lang === 'zh'
+                      ? `边车告警 ${triageData.sidecar_warning_count}`
+                      : `Sidecar Warn ${triageData.sidecar_warning_count}`}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-[var(--fm-ink-secondary)]">
+              <span className="fm-num">
                 {lang === 'zh'
-                  ? `已评 ${triageData.succeeded_count} · 序列 ${triageData.sequence_clustering?.cluster_count ?? 0} 簇 · 表位 ${triageData.epitope_clustering?.cluster_count ?? 0} 簇`
-                  : `${triageData.succeeded_count} poses · ${triageData.sequence_clustering?.cluster_count ?? 0} seq / ${triageData.epitope_clustering?.cluster_count ?? 0} epi clusters`}
+                  ? `显示 ${visibleCandidates.length}/${triageData.succeeded_count} · 序列 ${triageData.sequence_clustering?.cluster_count ?? 0} 簇 · 表位 ${triageData.epitope_clustering?.cluster_count ?? 0} 簇`
+                  : `${visibleCandidates.length}/${triageData.succeeded_count} poses · ${triageData.sequence_clustering?.cluster_count ?? 0} seq / ${triageData.epitope_clustering?.cluster_count ?? 0} epi`}
               </span>
               <div className="flex items-center gap-1">
                 {(['list', 'pareto', 'heatmap'] as const).map((vm) => (
                   <button
                     key={vm}
+                    type="button"
+                    aria-pressed={viewMode === vm}
                     onClick={() => setViewMode(vm)}
-                    className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
+                    className={`px-2 py-0.5 rounded font-semibold border cursor-pointer transition ${
                       viewMode === vm
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        ? 'bg-[var(--fm-accent)] text-white border-[var(--fm-accent)]'
+                        : 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-secondary)] border-[var(--fm-border-hairline)] hover:text-[var(--fm-ink-primary)]'
                     }`}
                   >
                     {vm === 'list' ? (lang === 'zh' ? '列表' : 'List') : vm === 'pareto' ? 'Pareto' : 'IFP'}
@@ -263,14 +478,101 @@ export function BatchTriageDrawer({
                 ))}
               </div>
             </div>
+
+            {/* Sort & Scientific Gating Bar (Wet Affinity / Dry-Wet Concordance / Vina + PB PASS / Has Assay) */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+              <div className="inline-flex items-center gap-1 flex-1 min-w-[140px]">
+                <ArrowUpDown className="w-3 h-3 text-[var(--fm-ink-muted)] shrink-0" />
+                <select
+                  data-testid="triage-sort-select"
+                  aria-label={lang === 'zh' ? '候选排序方式' : 'Sort candidates'}
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortKey)}
+                  className="flex-1 px-1.5 py-0.5 rounded-md border border-[var(--fm-border-hairline)] bg-[var(--fm-bg-surface)] text-[10.5px] font-semibold text-[var(--fm-ink-primary)] cursor-pointer"
+                >
+                  <option value="default">{lang === 'zh' ? '排序：综合评分' : 'Sort: Composite'}</option>
+                  <option value="wet_affinity">{lang === 'zh' ? '排序：湿实验亲和力优先' : 'Sort: Wet-Lab Affinity ↑'}</option>
+                  <option value="concordance">{lang === 'zh' ? '排序：干湿一致性优先' : 'Sort: Dry-Wet Concordance'}</option>
+                  <option value="vina">{lang === 'zh' ? '排序：Vina 结合能优先' : 'Sort: Vina kcal/mol ↑'}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                data-testid="filter-pb-pass"
+                aria-pressed={onlyPbPass}
+                onClick={() => setOnlyPbPass((v) => !v)}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer transition ${
+                  onlyPbPass
+                    ? 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border-[var(--fm-ok-border)]'
+                    : 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-secondary)] border-[var(--fm-border-hairline)] hover:text-[var(--fm-ink-primary)]'
+                }`}
+              >
+                {lang === 'zh' ? '仅 PB 通过' : 'PB PASS'}
+              </button>
+              <button
+                type="button"
+                data-testid="filter-has-assay"
+                aria-pressed={onlyWithAssay}
+                onClick={() => setOnlyWithAssay((v) => !v)}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer transition ${
+                  onlyWithAssay
+                    ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] border-[var(--fm-accent)]/40'
+                    : 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-secondary)] border-[var(--fm-border-hairline)] hover:text-[var(--fm-ink-primary)]'
+                }`}
+              >
+                {lang === 'zh' ? '仅含湿实验' : 'Has Assay'}
+              </button>
+            </div>
+
+            {(batchFlags.seqClusters.length > 1 || batchFlags.epiClusters.length > 1) && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                {batchFlags.seqClusters.length > 1 && (
+                  <select
+                    data-testid="filter-seq-cluster"
+                    aria-label={lang === 'zh' ? '按序列簇筛选' : 'Filter by sequence cluster'}
+                    value={seqClusterFilter}
+                    onChange={(e) => setSeqClusterFilter(e.target.value)}
+                    className="flex-1 min-w-[110px] px-1.5 py-0.5 rounded-md border border-[var(--fm-border-hairline)] bg-[var(--fm-bg-surface)] text-[10px] font-semibold text-[var(--fm-ink-primary)] cursor-pointer"
+                  >
+                    <option value="all">{lang === 'zh' ? '序列簇：全部' : 'Seq Cluster: All'}</option>
+                    {batchFlags.seqClusters.map((cl) => (
+                      <option key={cl} value={cl}>
+                        {lang === 'zh' ? `序列簇 ${cl}` : `Seq ${cl}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {batchFlags.epiClusters.length > 1 && (
+                  <select
+                    data-testid="filter-epi-cluster"
+                    aria-label={lang === 'zh' ? '按表位簇筛选' : 'Filter by epitope cluster'}
+                    value={epiClusterFilter}
+                    onChange={(e) => setEpiClusterFilter(e.target.value)}
+                    className="flex-1 min-w-[110px] px-1.5 py-0.5 rounded-md border border-[var(--fm-border-hairline)] bg-[var(--fm-bg-surface)] text-[10px] font-semibold text-[var(--fm-ink-primary)] cursor-pointer"
+                  >
+                    <option value="all">{lang === 'zh' ? '表位簇：全部' : 'Epi Cluster: All'}</option>
+                    {batchFlags.epiClusters.map((cl) => (
+                      <option key={cl} value={cl}>
+                        {lang === 'zh' ? `表位簇 ${cl}` : `Epi ${cl}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
               <div className="flex items-center gap-1">
                 {(['all', 'active', 'accept', 'veto'] as const).map((f) => (
                   <button
                     key={f}
+                    type="button"
+                    aria-pressed={filterDecision === f}
                     onClick={() => setFilterDecision(f)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
-                      filterDecision === f ? 'bg-sky-100 text-sky-800' : 'text-slate-500 hover:bg-slate-100'
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer transition ${
+                      filterDecision === f
+                        ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                        : 'text-[var(--fm-ink-muted)] hover:bg-[var(--fm-bg-hover)] hover:text-[var(--fm-ink-primary)]'
                     }`}
                   >
                     {f === 'all'
@@ -285,15 +587,18 @@ export function BatchTriageDrawer({
               </div>
               <div className="flex items-center gap-1">
                 <button
+                  type="button"
                   onClick={handleExportShortlistFasta}
                   title={lang === 'zh' ? '导出优选序列 FASTA 直接导入 SeqClone 96孔板克隆' : 'Export shortlist FASTA for SeqClone'}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold hover:bg-emerald-100 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)] font-semibold hover:brightness-95 cursor-pointer"
                 >
                   <FileText className="w-3 h-3" /> FASTA→SeqClone
                 </button>
                 <button
+                  type="button"
+                  data-testid="btn-triage-csv"
                   onClick={handleDownloadCsv}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 font-semibold hover:bg-slate-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold hover:bg-[var(--fm-bg-hover)] cursor-pointer"
                 >
                   <Download className="w-3 h-3" /> CSV
                 </button>
@@ -305,41 +610,42 @@ export function BatchTriageDrawer({
 
       <div className="flex-1 overflow-y-auto p-3">
         {!triageData ? (
-          <div className="text-center py-10 text-xs text-slate-500 space-y-2">
-            <p className="font-semibold text-slate-700">
-              {lang === 'zh' ? '异构多模型本地零泄密 Lightroom 选片台' : 'Local-First Multi-Model Lightroom Triage'}
+          <div className="text-center py-10 text-xs text-[var(--fm-ink-secondary)] space-y-2">
+            <p className="font-semibold text-[var(--fm-ink-primary)]">
+              {lang === 'zh' ? '异构多模型干湿融合 Lightroom 选片台' : 'Local-First Dry-Wet Fusion Triage Workbench'}
             </p>
-            <p>
+            <p className="leading-relaxed">
               {lang === 'zh'
-                ? '自动识别 Boltz-2 / BoltzGen / RFD3 / BindCraft / Chai-1 / Protenix-v1，执行序列+表位聚类、Pareto 筛片、J/K 切图与否决理由账本。'
-                : 'Auto-imports Boltz-2 / BoltzGen / RFD3 / BindCraft / Chai-1 / Protenix-v1 with sequence/epitope clustering, Pareto frontier & veto ledger.'}
+                ? '自动接入 Boltz-2 / FigDock (Vina + PoseBusters) / AssayLink (Kd·IC50·Tm·QC) / BindCraft / AF3，执行序列+表位聚类、干湿一致性排序、J/K 切图与防注入 CSV 导出。'
+                : 'Auto-ingests Boltz-2 / FigDock (Vina + PoseBusters) / AssayLink (Kd·IC50·Tm·QC) / BindCraft / AF3 with clustering, dry-wet concordance sorting & formula-safe CSV.'}
             </p>
           </div>
         ) : viewMode === 'heatmap' ? (
           <div className="space-y-2">
             <div className="flex justify-end">
               <button
+                type="button"
                 onClick={() => downloadText('ifp_heatmap.svg', triageData.ifp_heatmap_svg, 'image/svg+xml')}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-white border border-slate-200 font-semibold hover:bg-slate-50 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold hover:bg-[var(--fm-bg-hover)] cursor-pointer"
               >
                 <Download className="w-3 h-3" /> {lang === 'zh' ? '下载矢量 SVG' : 'Download SVG'}
               </button>
             </div>
             <div
-              className="border border-slate-200 rounded-xl p-2 bg-white overflow-x-auto"
+              className="border border-[var(--fm-border-hairline)] rounded-xl p-2 bg-[var(--fm-bg-surface)] overflow-x-auto [&_svg]:min-w-max [&_svg]:h-auto"
               dangerouslySetInnerHTML={{ __html: triageData.ifp_heatmap_svg }}
             />
           </div>
         ) : viewMode === 'pareto' && paretoSvgModel ? (
           <div className="space-y-2">
-            <div className="text-[11px] text-slate-600 font-medium">
+            <div className="text-[11px] text-[var(--fm-ink-secondary)] font-medium">
               {lang === 'zh'
                 ? 'Pareto 前沿散点（点击任意点秒切 3D）：横轴 ΔSASA，纵轴综合评分，实线为非支配前沿'
                 : 'Pareto Frontier Scatter (click any dot): X = ΔSASA, Y = Composite Score'}
             </div>
             <svg
               viewBox={`0 0 ${paretoSvgModel.W} ${paretoSvgModel.H}`}
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/50"
+              className="w-full rounded-xl border border-[var(--fm-border-hairline)] bg-[var(--fm-bg-surface)]"
             >
               <line
                 x1={paretoSvgModel.padL}
@@ -360,7 +666,7 @@ export function BatchTriageDrawer({
               {paretoSvgModel.frontier.length >= 2 && (
                 <polyline
                   fill="none"
-                  stroke="#0284C7"
+                  stroke="#0B6BCB"
                   strokeWidth={1.6}
                   strokeDasharray="4,2"
                   points={paretoSvgModel.frontier.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
@@ -370,21 +676,34 @@ export function BatchTriageDrawer({
                 const isAct = activeCandidatePath === cand.path;
                 const fill =
                   cand.decision === 'veto'
-                    ? '#CBD5E1'
+                    ? '#94A3B8'
                     : cand.decision === 'accept' || cand.starred
-                    ? '#059669'
+                    ? '#10B981'
                     : cand.is_pareto_optimal
-                    ? '#0284C7'
+                    ? '#0B6BCB'
                     : '#64748B';
                 return (
-                  <g key={cand.path} className="cursor-pointer" onClick={() => onSelectCandidate(cand)}>
+                  <g
+                    key={cand.path}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`#${cand.rank} ${cand.name}`}
+                    className="cursor-pointer focus:outline-none"
+                    onClick={() => onSelectCandidate(cand)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter' || ev.key === ' ') {
+                        ev.preventDefault();
+                        onSelectCandidate(cand);
+                      }
+                    }}
+                  >
                     <title>{`#${cand.rank} ${cand.name} · Score ${cand.composite_score} · ΔSASA ${cand.buried_area_a2} Å²`}</title>
                     <circle
                       cx={x}
                       cy={y}
                       r={isAct ? 6 : cand.is_pareto_optimal ? 4.8 : 3.6}
                       fill={fill}
-                      stroke={isAct ? '#0F172A' : '#FFFFFF'}
+                      stroke={isAct ? '#38BDF8' : '#FFFFFF'}
                       strokeWidth={isAct ? 2 : 1}
                     />
                   </g>
@@ -395,7 +714,7 @@ export function BatchTriageDrawer({
                 y={paretoSvgModel.H - 6}
                 textAnchor="middle"
                 fontSize={9.5}
-                fill="#475569"
+                fill="#64748B"
               >
                 ΔSASA (Å²)
               </text>
@@ -405,11 +724,15 @@ export function BatchTriageDrawer({
                 transform={`rotate(-90 12 ${paretoSvgModel.padT + paretoSvgModel.plotH / 2})`}
                 textAnchor="middle"
                 fontSize={9.5}
-                fill="#475569"
+                fill="#64748B"
               >
                 Score
               </text>
             </svg>
+          </div>
+        ) : visibleCandidates.length === 0 ? (
+          <div className="text-center py-8 text-xs text-[var(--fm-ink-muted)]">
+            {lang === 'zh' ? '当前筛选条件下无匹配候选，请放宽 PB / 湿实验筛选。' : 'No candidates match the active filters.'}
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -417,107 +740,227 @@ export function BatchTriageDrawer({
               const active = activeCandidatePath === c.path;
               const starred = starredPaths.has(c.path) || c.starred || c.decision === 'accept';
               const vetoed = c.decision === 'veto';
+              const wetAff = bestWetAffinityNm(c);
+              const concMeta =
+                c.dry_wet_concordance && c.dry_wet_concordance !== 'unpaired'
+                  ? CONCORDANCE_META[c.dry_wet_concordance]
+                  : null;
+              const pbFailedList = c.pb_failed_checks ?? [];
+              const showFigDockRow =
+                batchFlags.hasAnyFigDock || c.vina_kcal_mol != null || c.pb_valid !== undefined || c.pb_status != null;
+              const hasAssay = hasRealAssay(c.assay_feedback);
+              const showAssayRow = batchFlags.hasAnyAssay || hasAssay;
+
               return (
                 <div
                   key={c.path}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={active}
+                  data-testid={`triage-cand-${c.name}`}
                   onClick={() => onSelectCandidate(c)}
-                  className={`p-2.5 rounded-xl border cursor-pointer transition ${
+                  onKeyDown={(ev) => {
+                    if (ev.target === ev.currentTarget && (ev.key === 'Enter' || ev.key === ' ')) {
+                      ev.preventDefault();
+                      onSelectCandidate(c);
+                    }
+                  }}
+                  className={`p-2.5 rounded-xl border cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fm-accent)] ${
                     vetoed
-                      ? 'border-slate-200 bg-slate-50/70 opacity-65'
+                      ? 'border-[var(--fm-border-hairline)] bg-[var(--fm-bg-subtle)]/50 opacity-65'
                       : active
-                      ? 'border-sky-500 bg-sky-50/70 ring-1 ring-sky-400'
-                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                      ? 'border-[var(--fm-accent)] bg-[var(--fm-bg-active-soft)] ring-1 ring-[var(--fm-accent)]/35'
+                      : 'border-[var(--fm-border-hairline)] bg-[var(--fm-bg-surface)] hover:border-[var(--fm-border-strong)] hover:bg-[var(--fm-bg-hover)]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[11px] font-bold text-sky-700 bg-sky-100 px-1.5 py-0.5 rounded">#{c.rank}</span>
-                      <span className={`text-xs font-bold truncate ${vetoed ? 'line-through text-slate-400' : 'text-slate-900'}`}>
+                      <span className="text-[11px] fm-num font-bold text-[var(--fm-accent-ink)] bg-[var(--fm-bg-active-soft)] px-1.5 py-0.5 rounded">
+                        #{c.rank}
+                      </span>
+                      <span
+                        className={`text-xs font-bold truncate ${
+                          vetoed ? 'line-through text-[var(--fm-ink-muted)]' : 'text-[var(--fm-ink-primary)]'
+                        }`}
+                      >
                         {c.name}
                       </span>
                       {c.is_pareto_optimal && (
-                        <span className="px-1 py-0.5 rounded bg-sky-600 text-white text-[9px] font-bold">Pareto</span>
+                        <span className="px-1 py-0.5 rounded bg-[var(--fm-accent)] text-white text-[9px] font-bold shrink-0">
+                          Pareto
+                        </span>
                       )}
                     </div>
                     <div className="flex items-center gap-0.5 shrink-0">
                       {!active && onDiffCandidate && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDiffCandidate(c);
                           }}
                           title={lang === 'zh' ? '与当前结构做 Δ-差分互作对比' : 'Δ-Diff interactions vs active pose'}
-                          className="px-1.5 py-0.5 rounded text-[10px] font-bold text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 cursor-pointer"
+                          className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border border-[var(--fm-special-border)] hover:brightness-95 cursor-pointer"
                         >
                           Δ
                         </button>
                       )}
                       {!active && onSuperposeCandidate && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onSuperposeCandidate(c);
                           }}
                           title={lang === 'zh' ? 'T4 叠合到当前结构对比' : 'Superpose onto active pose (T4)'}
-                          className="p-1 rounded text-slate-500 hover:text-sky-700 hover:bg-sky-50 cursor-pointer"
+                          className="p-1 rounded text-[var(--fm-ink-muted)] hover:text-[var(--fm-accent-ink)] hover:bg-[var(--fm-bg-active-soft)] cursor-pointer"
                         >
                           <GitCompareArrows className="w-3.5 h-3.5" />
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           onToggleStar(c.path);
                           void setCandidateDecision(c, starred ? 'unreviewed' : 'accept');
                         }}
                         title={lang === 'zh' ? '标记入选 (Accept)' : 'Accept / Star'}
-                        className={`p-1 rounded cursor-pointer ${starred ? 'text-emerald-600' : 'text-slate-300 hover:text-emerald-500'}`}
+                        className={`p-1 rounded cursor-pointer ${
+                          starred ? 'text-[var(--fm-ok-ink)]' : 'text-[var(--fm-ink-muted)] hover:text-[var(--fm-ok-ink)]'
+                        }`}
                       >
                         {starred ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Star className="w-3.5 h-3.5" />}
                       </button>
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setVetoOpenPath(vetoOpenPath === c.path ? null : c.path);
                         }}
                         title={lang === 'zh' ? '否决并记入理由账本' : 'Veto with reason'}
-                        className={`p-1 rounded cursor-pointer ${vetoed ? 'text-rose-600 bg-rose-50' : 'text-slate-300 hover:text-rose-500'}`}
+                        className={`p-1 rounded cursor-pointer ${
+                          vetoed
+                            ? 'text-[var(--fm-danger-ink)] bg-[var(--fm-danger-bg)]'
+                            : 'text-[var(--fm-ink-muted)] hover:text-[var(--fm-danger-ink)]'
+                        }`}
                       >
                         <Ban className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1 mt-1.5 text-[10px]">
-                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white font-bold">S {c.composite_score.toFixed(2)}</span>
+
+                  {/* Row 1: Core Structure & AI Confidence Metrics */}
+                  <div className="flex flex-wrap items-center gap-1 mt-1.5 text-[10px] fm-num">
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--fm-accent)] text-white font-bold">
+                      S {c.composite_score.toFixed(2)}
+                    </span>
                     {c.model_family && (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">{c.model_family}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border border-[var(--fm-special-border)] font-semibold">
+                        {c.model_family}
+                      </span>
                     )}
                     {c.seq_cluster_id && c.seq_cluster_id !== 'S0' && (
-                      <span className="px-1 py-0.5 rounded bg-teal-50 text-teal-800 font-mono font-semibold">{c.seq_cluster_id}</span>
+                      <span className="px-1 py-0.5 rounded bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] fm-mono font-semibold">
+                        {c.seq_cluster_id}
+                      </span>
                     )}
                     {c.epitope_cluster_id && c.epitope_cluster_id !== 'E0' && (
-                      <span className="px-1 py-0.5 rounded bg-amber-50 text-amber-800 font-mono font-semibold">{c.epitope_cluster_id}</span>
+                      <span className="px-1 py-0.5 rounded bg-[var(--fm-warn-bg)] text-[var(--fm-warn-ink)] fm-mono font-semibold">
+                        {c.epitope_cluster_id}
+                      </span>
                     )}
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
                       ΔSASA {c.buried_area_a2.toFixed(0)}
                     </span>
                     {c.ipsae != null && (
-                      <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 font-semibold">
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] font-semibold">
                         ipSAE {c.ipsae.toFixed(2)}
                       </span>
                     )}
-                    <span
-                      className={`px-1.5 py-0.5 rounded font-semibold ${
-                        c.steric_clashes > 0 ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'
-                      }`}
-                    >
+                    <span className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(c.steric_clashes > 0 ? 'danger' : 'ok')}`}>
                       {c.steric_clashes > 0 ? `Clash ${c.steric_clashes}` : '0 Clash'}
                     </span>
                   </div>
+
+                  {/* Row 2: FigDock Docking Energy & PoseBusters Gating (honest N/A when unmeasured!) */}
+                  {showFigDockRow && (
+                    <div className="flex flex-wrap items-center gap-1 mt-1.5 pt-1.5 border-t border-[var(--fm-border-hairline)] text-[10px] fm-num">
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
+                        Vina {c.vina_kcal_mol != null ? `${c.vina_kcal_mol.toFixed(2)} kcal/mol` : 'N/A'}
+                      </span>
+                      <span
+                        title={
+                          pbFailedList.length > 0
+                            ? `${lang === 'zh' ? 'PoseBusters 未通过项' : 'PoseBusters failed'}: ${pbFailedList.join(', ')}`
+                            : undefined
+                        }
+                        className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(
+                          c.pb_valid === true ? 'ok' : c.pb_valid === false ? 'danger' : 'muted',
+                        )}`}
+                      >
+                        {c.pb_valid === true
+                          ? 'PB PASS'
+                          : c.pb_valid === false
+                          ? `PB FAIL${pbFailedList.length ? ` (${pbFailedList.length})` : ''}`
+                          : 'PB N/A'}
+                      </span>
+                      {c.dual_paradigm_consensus && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] font-semibold">
+                          {lang === 'zh' ? '双范式一致' : 'Dual Consensus'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Row 3: AssayLink Wet-Lab Experimental Overlay (Kd / IC50 / Ki / Tm / QC — NEVER fabricated!) */}
+                  {showAssayRow && (
+                    <div
+                      data-testid={`triage-assay-row-${c.name}`}
+                      className="flex flex-wrap items-center gap-1 mt-1.5 pt-1.5 border-t border-[var(--fm-border-hairline)] text-[10px] fm-num"
+                    >
+                      {hasAssay && c.assay_feedback ? (
+                        <>
+                          <span
+                            title={c.assay_feedback.assay_note ?? undefined}
+                            className={`px-1.5 py-0.5 rounded font-bold ${toneBadgeClass(assayQcTone(c.assay_feedback.assay_status))}`}
+                          >
+                            QC {c.assay_feedback.assay_status || 'N/A'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
+                            {wetAff ? wetAff.label : 'Kd/IC50 N/A'}
+                          </span>
+                          {c.assay_feedback.tm_c != null && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
+                              Tm {c.assay_feedback.tm_c.toFixed(1)}°C
+                            </span>
+                          )}
+                          {c.assay_feedback.monomer_pct != null && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
+                              Mono {c.assay_feedback.monomer_pct.toFixed(0)}%
+                            </span>
+                          )}
+                          {concMeta && (
+                            <span className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(concMeta.tone)}`}>
+                              {lang === 'zh' ? concMeta.zh : concMeta.en}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] font-medium">
+                          {lang === 'zh' ? '湿实验 Assay: N/A' : 'Wet-Lab Assay: N/A'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   {c.veto_reasons && c.veto_reasons.length > 0 && (
                     <div className="mt-1 flex flex-wrap gap-1">
                       {c.veto_reasons.map((r) => (
-                        <span key={r} className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[9.5px] font-semibold">
+                        <span
+                          key={r}
+                          className="px-1.5 py-0.5 rounded bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)] text-[9.5px] font-semibold"
+                        >
                           {VETO_LABELS[r]?.[lang] ?? r}
                         </span>
                       ))}
@@ -525,22 +968,24 @@ export function BatchTriageDrawer({
                   )}
                   {vetoOpenPath === c.path && (
                     <div
-                      className="mt-2 pt-2 border-t border-slate-200 flex flex-wrap gap-1"
+                      className="mt-2 pt-2 border-t border-[var(--fm-border-hairline)] flex flex-wrap gap-1"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {Object.entries(VETO_LABELS).map(([key, lbl]) => (
                         <button
                           key={key}
+                          type="button"
                           onClick={() => void setCandidateDecision(c, 'veto', [key])}
-                          className="px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-semibold cursor-pointer"
+                          className="px-1.5 py-0.5 rounded bg-[var(--fm-danger-bg)] hover:brightness-95 text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)] text-[10px] font-semibold cursor-pointer"
                         >
                           {lbl[lang]}
                         </button>
                       ))}
                       {vetoed && (
                         <button
+                          type="button"
                           onClick={() => void setCandidateDecision(c, 'unreviewed', [])}
-                          className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-semibold cursor-pointer"
+                          className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-hover)] text-[var(--fm-ink-secondary)] text-[10px] font-semibold cursor-pointer"
                         >
                           {lang === 'zh' ? '撤销否决' : 'Undo veto'}
                         </button>

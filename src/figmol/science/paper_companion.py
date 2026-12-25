@@ -448,29 +448,140 @@ def _strip_pdf_comments(chunk: bytes) -> bytes:
     return bytes(out)
 
 
-_CTM_OP_RE = re.compile(
+MAX_FORM_DEPTH = 8
+MAX_FORM_EXPANSIONS = 64
+MAX_RESOURCE_DEPTH = 64
+MAX_RESOURCE_REFS = 2048
+MAX_PAGE_TREE_NODES = 4096
+
+_GFX_OP_RE = re.compile(
     rb"(?<![A-Za-z])([qQ])(?![A-Za-z])|"
     rb"([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+"
-    rb"([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+cm\b"
+    rb"([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+cm\b|"
+    rb"/([A-Za-z0-9._+-]+)\s+Do\b"
 )
+
+_MATRIX_RE = re.compile(
+    rb"/Matrix\s*\[\s*([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+"
+    rb"([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*\]"
+)
+
+_PDF_DELIMS = frozenset(b" \t\r\n\x0c\x00()<>[]{}/%")
+
+
+def _split_stream_bt_blocks(stream: bytes) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    """Single-pass PDF content lexer identifying top-level `BT ... ET` blocks outside literal/hex strings and comments.
+
+    Prevents legitimate scientific prose such as `(The ET domain includes T790M ...)` from truncating extraction.
+    """
+    blocks: list[tuple[bytes, bytes]] = []
+    n = len(stream)
+    i = 0
+    in_bt = False
+    gfx_start = 0
+    bt_body_start = 0
+    pending_gfx = b""
+
+    while i < n:
+        b = stream[i]
+        if b == 0x25:  # % comment to end of line
+            nl = stream.find(b"\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if b == 0x28:  # ( literal string ) with nested parens and backslash escapes
+            depth_p = 1
+            i += 1
+            while i < n and depth_p > 0:
+                ch = stream[i]
+                if ch == 0x5C:  # backslash escape
+                    i += 2
+                    continue
+                if ch == 0x28:
+                    depth_p += 1
+                elif ch == 0x29:
+                    depth_p -= 1
+                i += 1
+            continue
+        if b == 0x3C and i + 1 < n and stream[i + 1] != 0x3C:  # <hex string>
+            end = stream.find(b">", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if b in _PDF_DELIMS:
+            i += 1
+            continue
+        tok_start = i
+        while i < n and stream[i] not in _PDF_DELIMS:
+            i += 1
+        tok = stream[tok_start:i]
+        if not in_bt and tok == b"BT":
+            pending_gfx = stream[gfx_start:tok_start]
+            bt_body_start = i
+            in_bt = True
+        elif in_bt and tok == b"ET":
+            blocks.append((pending_gfx, stream[bt_body_start:tok_start]))
+            gfx_start = i
+            in_bt = False
+
+    if in_bt:
+        blocks.append((pending_gfx, stream[bt_body_start:]))
+        return blocks, b""
+    return blocks, stream[gfx_start:]
+
+
+def _extract_balanced_pdf_dict(body: bytes, key: bytes) -> bytes | None:
+    """Extract the inner bytes of `key << ... >>` handling arbitrary nested `<< ... >>` dictionaries and strings."""
+    m = re.search(re.escape(key) + rb"\s*<<", body)
+    if not m:
+        return None
+    start = m.end()
+    i = start
+    n = len(body)
+    depth = 1
+    while i < n and depth > 0:
+        b = body[i]
+        if b == 0x28:  # literal string
+            dp = 1
+            i += 1
+            while i < n and dp > 0:
+                if body[i] == 0x5C:
+                    i += 2
+                    continue
+                if body[i] == 0x28:
+                    dp += 1
+                elif body[i] == 0x29:
+                    dp -= 1
+                i += 1
+            continue
+        if b == 0x3C and i + 1 < n and body[i + 1] == 0x3C:
+            depth += 1
+            i += 2
+            continue
+        if b == 0x3E and i + 1 < n and body[i + 1] == 0x3E:
+            depth -= 1
+            if depth == 0:
+                return body[start:i]
+            i += 2
+            continue
+        i += 1
+    return body[start:]
 
 
 def _extract_text_from_content_stream(
     stream: bytes,
     font_cmaps: dict[str, tuple[dict[bytes, str], dict[int, str]]],
     fallback_cmap: dict[bytes, str],
+    *,
+    xobject_map: dict[str, int] | None = None,
+    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] | None = None,
+    budget: list[int] | None = None,
 ) -> str:
-    """Coordinate-aware PDF content stream extractor with full 6-param CTM, kerning TJ spacing & 2-column reordering."""
+    """Coordinate-aware PDF content stream extractor with full 6-param CTM, nested Form XObject (`Do`) expansion & 2-column reordering."""
     spans: list[tuple[float, float, float, str]] = []
-    cur_font = ""
-    cur_size = 10.0
     positioned_count = 0
     unpositioned_count = 0
     seq_y = 10000.0
-
-    # Full 6-parameter PDF affine CTM stack: (a, b, c, d, e, f)
-    ctm_stack: list[tuple[float, float, float, float, float, float]] = [(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)]
-    cursor_pos = 0
+    expansions = [0]
+    eff_budget = budget if budget is not None else [MAX_TOTAL_DECOMPRESSED]
 
     def _flush_buf(
         buf: list[str],
@@ -496,190 +607,241 @@ def _extract_text_from_content_stream(
                 spans.append((ux, uy, fs, txt))
             buf.clear()
 
-    for bt_m in re.finditer(rb"BT\b(.*?)\bET", stream, re.DOTALL):
-        pre = _strip_pdf_comments(stream[cursor_pos : bt_m.start()])
-        cursor_pos = bt_m.end()
-        for g_m in _CTM_OP_RE.finditer(pre):
-            if g_m.group(1) == b"q":
-                ctm_stack.append(ctm_stack[-1])
-            elif g_m.group(1) == b"Q" and len(ctm_stack) > 1:
-                ctm_stack.pop()
-            elif g_m.group(2) is not None:
-                m_new = (
-                    float(g_m.group(2)),
-                    float(g_m.group(3)),
-                    float(g_m.group(4)),
-                    float(g_m.group(5)),
-                    float(g_m.group(6)),
-                    float(g_m.group(7)),
-                )
-                ctm_stack[-1] = _ctm_mul(ctm_stack[-1], m_new)
+    def _walk_stream(
+        cur_stream: bytes,
+        cur_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]],
+        cur_xobjs: dict[str, int],
+        init_ctm: tuple[float, float, float, float, float, float],
+        active_forms: frozenset[int],
+        depth: int,
+    ) -> None:
+        cur_font = ""
+        cur_size = 10.0
+        ctm_stack: list[tuple[float, float, float, float, float, float]] = [init_ctm]
 
-        cur_ctm = ctm_stack[-1]
-        bt_blk = bt_m.group(1)
-        i = 0
-        n = len(bt_blk)
-        tokens: list[tuple[str, Any]] = []
-        while i < n:
-            b = bt_blk[i]
-            if b in b" \t\r\n\x0c":
-                i += 1
-                continue
-            if b == 0x25:  # % comment
-                nl = bt_blk.find(b"\n", i)
-                i = n if nl < 0 else nl + 1
-                continue
-            if b == 0x28:  # ( literal string )
-                depth = 1
-                j = i + 1
-                while j < n and depth > 0:
-                    if bt_blk[j] == 0x5C:
-                        j += 2
+        def _apply_gfx(raw_gfx: bytes) -> None:
+            pre = _strip_pdf_comments(raw_gfx)
+            for g_m in _GFX_OP_RE.finditer(pre):
+                if g_m.group(1) == b"q":
+                    ctm_stack.append(ctm_stack[-1])
+                elif g_m.group(1) == b"Q" and len(ctm_stack) > 1:
+                    ctm_stack.pop()
+                elif g_m.group(2) is not None:
+                    m_new = (
+                        float(g_m.group(2)),
+                        float(g_m.group(3)),
+                        float(g_m.group(4)),
+                        float(g_m.group(5)),
+                        float(g_m.group(6)),
+                        float(g_m.group(7)),
+                    )
+                    ctm_stack[-1] = _ctm_mul(ctm_stack[-1], m_new)
+                elif g_m.group(8) is not None and form_registry is not None:
+                    xname = g_m.group(8).decode("latin-1", errors="ignore")
+                    f_oid = cur_xobjs.get(xname)
+                    if (
+                        f_oid is None
+                        or f_oid not in form_registry
+                        or f_oid in active_forms
+                        or depth >= MAX_FORM_DEPTH
+                        or expansions[0] >= MAX_FORM_EXPANSIONS
+                        or eff_budget[0] <= 0
+                    ):
                         continue
-                    if bt_blk[j] == 0x28:
-                        depth += 1
-                    elif bt_blk[j] == 0x29:
-                        depth -= 1
-                    j += 1
-                tokens.append(("str", _unescape_pdf_string(bt_blk[i + 1 : j - 1])))
-                i = j
-            elif b == 0x3C and i + 1 < n and bt_blk[i + 1] != 0x3C:  # <hex string>
-                end = bt_blk.find(b">", i + 1)
-                if end < 0:
-                    break
-                hx = re.sub(rb"[^0-9A-Fa-f]", b"", bt_blk[i + 1 : end])
-                if len(hx) % 2 == 1:
-                    hx += b"0"
-                try:
-                    tokens.append(("str", bytes.fromhex(hx.decode("ascii"))))
-                except ValueError:
-                    tokens.append(("str", b""))
-                i = end + 1
-            elif b == 0x5B:  # [ TJ array ]
-                j = i + 1
-                arr_items: list[tuple[str, Any]] = []
-                while j < n and bt_blk[j] != 0x5D:
-                    c = bt_blk[j]
-                    if c in b" \t\r\n\x0c":
-                        j += 1
-                    elif c == 0x28:
-                        depth = 1
-                        k = j + 1
-                        while k < n and depth > 0:
-                            if bt_blk[k] == 0x5C:
-                                k += 2
-                                continue
-                            if bt_blk[k] == 0x28:
-                                depth += 1
-                            elif bt_blk[k] == 0x29:
-                                depth -= 1
-                            k += 1
-                        arr_items.append(("str", _unescape_pdf_string(bt_blk[j + 1 : k - 1])))
-                        j = k
-                    elif c == 0x3C:
-                        end = bt_blk.find(b">", j + 1)
-                        if end < 0:
-                            j = n
-                            break
-                        hx = re.sub(rb"[^0-9A-Fa-f]", b"", bt_blk[j + 1 : end])
-                        if len(hx) % 2 == 1:
-                            hx += b"0"
-                        try:
-                            arr_items.append(("str", bytes.fromhex(hx.decode("ascii"))))
-                        except ValueError:
-                            pass
-                        j = end + 1
-                    else:
-                        m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", bt_blk[j:])
-                        if m_num:
-                            arr_items.append(("num", float(m_num.group(0))))
-                            j += m_num.end()
-                        else:
-                            j += 1
-                tokens.append(("arr", arr_items))
-                i = min(n, j + 1)
-            elif b == 0x2F:  # /Name
-                m_nm = re.match(rb"/([A-Za-z0-9._+-]+)", bt_blk[i:])
-                if m_nm:
-                    tokens.append(("name", m_nm.group(1).decode("latin-1", errors="ignore")))
-                    i += m_nm.end()
-                else:
+                    f_hdr, f_raw, f_mat, f_fonts, f_xobjs = form_registry[f_oid]
+                    expansions[0] += 1
+                    f_dec = _decode_pdf_stream(f_hdr, f_raw, eff_budget)
+                    if not f_dec:
+                        continue
+                    merged_form_fonts = dict(cur_fonts)
+                    merged_form_fonts.update(f_fonts)
+                    merged_form_xobjs = dict(cur_xobjs)
+                    merged_form_xobjs.update(f_xobjs)
+                    form_ctm = _ctm_mul(ctm_stack[-1], f_mat)
+                    _walk_stream(
+                        f_dec,
+                        merged_form_fonts,
+                        merged_form_xobjs,
+                        form_ctm,
+                        active_forms | {f_oid},
+                        depth + 1,
+                    )
+
+        bt_blocks, trailing_gfx = _split_stream_bt_blocks(cur_stream)
+        for gfx_before, bt_blk in bt_blocks:
+            if gfx_before:
+                _apply_gfx(gfx_before)
+            cur_ctm = ctm_stack[-1]
+            ctm_translated = cur_ctm != (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            i = 0
+            n = len(bt_blk)
+            tokens: list[tuple[str, Any]] = []
+            while i < n:
+                b = bt_blk[i]
+                if b in b" \t\r\n\x0c":
                     i += 1
-            else:
-                m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])", bt_blk[i:])
-                if m_num:
-                    tokens.append(("num", float(m_num.group(0))))
-                    i += m_num.end()
-                else:
-                    m_op = re.match(rb"[A-Za-z*'\"0-9]+", bt_blk[i:])
-                    if m_op:
-                        tokens.append(("op", m_op.group(0).decode("latin-1", errors="ignore")))
-                        i += m_op.end()
+                    continue
+                if b == 0x25:  # % comment
+                    nl = bt_blk.find(b"\n", i)
+                    i = n if nl < 0 else nl + 1
+                    continue
+                if b == 0x28:  # ( literal string )
+                    depth_p = 1
+                    j = i + 1
+                    while j < n and depth_p > 0:
+                        if bt_blk[j] == 0x5C:
+                            j += 2
+                            continue
+                        if bt_blk[j] == 0x28:
+                            depth_p += 1
+                        elif bt_blk[j] == 0x29:
+                            depth_p -= 1
+                        j += 1
+                    tokens.append(("str", _unescape_pdf_string(bt_blk[i + 1 : j - 1])))
+                    i = j
+                elif b == 0x3C and i + 1 < n and bt_blk[i + 1] != 0x3C:  # <hex string>
+                    end = bt_blk.find(b">", i + 1)
+                    if end < 0:
+                        break
+                    hx = re.sub(rb"[^0-9A-Fa-f]", b"", bt_blk[i + 1 : end])
+                    if len(hx) % 2 == 1:
+                        hx += b"0"
+                    try:
+                        tokens.append(("str", bytes.fromhex(hx.decode("ascii"))))
+                    except ValueError:
+                        tokens.append(("str", b""))
+                    i = end + 1
+                elif b == 0x5B:  # [ TJ array ]
+                    j = i + 1
+                    arr_items: list[tuple[str, Any]] = []
+                    while j < n and bt_blk[j] != 0x5D:
+                        c = bt_blk[j]
+                        if c in b" \t\r\n\x0c":
+                            j += 1
+                        elif c == 0x28:
+                            depth_p = 1
+                            k = j + 1
+                            while k < n and depth_p > 0:
+                                if bt_blk[k] == 0x5C:
+                                    k += 2
+                                    continue
+                                if bt_blk[k] == 0x28:
+                                    depth_p += 1
+                                elif bt_blk[k] == 0x29:
+                                    depth_p -= 1
+                                k += 1
+                            arr_items.append(("str", _unescape_pdf_string(bt_blk[j + 1 : k - 1])))
+                            j = k
+                        elif c == 0x3C:
+                            end = bt_blk.find(b">", j + 1)
+                            if end < 0:
+                                j = n
+                                break
+                            hx = re.sub(rb"[^0-9A-Fa-f]", b"", bt_blk[j + 1 : end])
+                            if len(hx) % 2 == 1:
+                                hx += b"0"
+                            try:
+                                arr_items.append(("str", bytes.fromhex(hx.decode("ascii"))))
+                            except ValueError:
+                                pass
+                            j = end + 1
+                        else:
+                            m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", bt_blk[j:])
+                            if m_num:
+                                arr_items.append(("num", float(m_num.group(0))))
+                                j += m_num.end()
+                            else:
+                                j += 1
+                    tokens.append(("arr", arr_items))
+                    i = min(n, j + 1)
+                elif b == 0x2F:  # /Name
+                    m_nm = re.match(rb"/([A-Za-z0-9._+-]+)", bt_blk[i:])
+                    if m_nm:
+                        tokens.append(("name", m_nm.group(1).decode("latin-1", errors="ignore")))
+                        i += m_nm.end()
                     else:
                         i += 1
+                else:
+                    m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])", bt_blk[i:])
+                    if m_num:
+                        tokens.append(("num", float(m_num.group(0))))
+                        i += m_num.end()
+                    else:
+                        m_op = re.match(rb"[A-Za-z*'\"0-9]+", bt_blk[i:])
+                        if m_op:
+                            tokens.append(("op", m_op.group(0).decode("latin-1", errors="ignore")))
+                            i += m_op.end()
+                        else:
+                            i += 1
 
-        # Text state within this BT..ET block
-        tx, ty = 0.0, 0.0
-        leading = 12.0
-        blk_has_pos = False
-        cur_buf: list[str] = []
-        buf_x, buf_y = 0.0, seq_y
+            # Text state within this BT..ET block
+            tx, ty = 0.0, 0.0
+            leading = 12.0
+            blk_has_pos = ctm_translated
+            cur_buf: list[str] = []
+            buf_x, buf_y = 0.0, (0.0 if ctm_translated else seq_y)
 
-        stack: list[tuple[str, Any]] = []
-        for kind, val in tokens:
-            if kind != "op":
-                stack.append((kind, val))
-                continue
-            cmap, diffs = font_cmaps.get(cur_font, (fallback_cmap, {}))
-            if val == "Tf" and len(stack) >= 2:
-                if stack[-2][0] == "name":
-                    cur_font = str(stack[-2][1])
-                if stack[-1][0] == "num":
-                    cur_size = max(4.0, abs(float(stack[-1][1])))
-            elif val == "TL" and stack and stack[-1][0] == "num":
-                leading = abs(float(stack[-1][1])) or 12.0
-            elif val == "Tm" and len(stack) >= 6:
-                _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                tx = float(stack[-2][1]) if stack[-2][0] == "num" else tx
-                ty = float(stack[-1][1]) if stack[-1][0] == "num" else ty
-                blk_has_pos = True
-                buf_x, buf_y = tx, ty
-            elif val in ("Td", "TD") and len(stack) >= 2:
-                dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
-                dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
-                if val == "TD":
-                    leading = abs(dy) or leading
-                if abs(dy) > 0.35 * cur_size or abs(dx) > 4.0 * cur_size:
+            stack: list[tuple[str, Any]] = []
+            for kind, val in tokens:
+                if kind != "op":
+                    stack.append((kind, val))
+                    continue
+                cmap, diffs = cur_fonts.get(cur_font, (fallback_cmap, {}))
+                if val == "Tf" and len(stack) >= 2:
+                    if stack[-2][0] == "name":
+                        cur_font = str(stack[-2][1])
+                    if stack[-1][0] == "num":
+                        cur_size = max(4.0, abs(float(stack[-1][1])))
+                elif val == "TL" and stack and stack[-1][0] == "num":
+                    leading = abs(float(stack[-1][1])) or 12.0
+                elif val == "Tm" and len(stack) >= 6:
                     _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                    tx += dx
-                    ty += dy
+                    tx = float(stack[-2][1]) if stack[-2][0] == "num" else tx
+                    ty = float(stack[-1][1]) if stack[-1][0] == "num" else ty
                     blk_has_pos = True
                     buf_x, buf_y = tx, ty
-                else:
-                    if abs(dx) > 0.25 * cur_size and cur_buf:
-                        cur_buf.append(" ")
-                    tx += dx
-                    ty += dy
-            elif val in ("T*", "'", '"'):
-                _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                ty -= leading
-                buf_x, buf_y = tx, ty
-                if val in ("'", '"') and stack and stack[-1][0] == "str":
+                elif val in ("Td", "TD") and len(stack) >= 2:
+                    dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
+                    dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
+                    if val == "TD":
+                        leading = abs(dy) or leading
+                    if abs(dy) > 0.35 * cur_size or abs(dx) > 4.0 * cur_size:
+                        _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+                        tx += dx
+                        ty += dy
+                        blk_has_pos = True
+                        buf_x, buf_y = tx, ty
+                    else:
+                        if abs(dx) > 0.25 * cur_size and cur_buf:
+                            cur_buf.append(" ")
+                        tx += dx
+                        ty += dy
+                elif val in ("T*", "'", '"'):
+                    _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+                    ty -= leading
+                    buf_x, buf_y = tx, ty
+                    if val in ("'", '"') and stack and stack[-1][0] == "str":
+                        cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
+                elif val == "Tj" and stack and stack[-1][0] == "str":
+                    if not cur_buf:
+                        buf_x, buf_y = tx, ty
                     cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-            elif val == "Tj" and stack and stack[-1][0] == "str":
-                if not cur_buf:
-                    buf_x, buf_y = tx, ty
-                cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-            elif val == "TJ" and stack and stack[-1][0] == "arr":
-                if not cur_buf:
-                    buf_x, buf_y = tx, ty
-                for ak, av in stack[-1][1]:
-                    if ak == "str":
-                        cur_buf.append(_decode_pdf_literal(av, cmap, diffs))
-                    elif ak == "num" and float(av) < -120.0:
-                        cur_buf.append(" ")
-            stack.clear()
-        _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+                elif val == "TJ" and stack and stack[-1][0] == "arr":
+                    if not cur_buf:
+                        buf_x, buf_y = tx, ty
+                    for ak, av in stack[-1][1]:
+                        if ak == "str":
+                            cur_buf.append(_decode_pdf_literal(av, cmap, diffs))
+                        elif ak == "num" and float(av) < -120.0:
+                            cur_buf.append(" ")
+                stack.clear()
+            _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+
+        # Always process trailing graphics ops after the final BT..ET (handles pages whose text lives strictly inside `/Fm Do`!)
+        if trailing_gfx:
+            _apply_gfx(trailing_gfx)
+
+    _walk_stream(stream, font_cmaps, xobject_map or {}, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), frozenset(), 0)
 
     # Only invoke 2D coordinate reordering when ALL spans have explicit coordinates (never mix unpositioned x=0 spans!)
     raw_txt = _reorder_multicolumn_spans(spans) if (positioned_count > 0 and unpositioned_count == 0) else "\n".join(s[3] for s in spans)
@@ -693,18 +855,24 @@ def _extract_text_from_content_stream(
 
 _OBJ_START_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+\d+\s+obj(?=[\s<\[\(/])")
 _LENGTH_INT_RE = re.compile(rb"/Length\s+(\d+)\b")
+_LENGTH_REF_RE = re.compile(rb"/Length\s+(\d+)\s+\d+\s+R\b")
+_INT_OBJ_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+\d+\s+obj\s+(\d+)\s+endobj\b")
+_ENDSTREAM_OBJ_RE = re.compile(rb"endstream[\r\n\s]+endobj\b")
 
 
 def _scan_pdf_objects(pdf_bytes: bytes) -> tuple[dict[int, bytes], dict[int, tuple[bytes, bytes]], bool]:
-    """Stream-aware PDF indirect object scanner.
+    """Stream-aware PDF indirect object scanner supporting both direct and indirect `/Length N 0 R` hints.
 
-    Skips past `stream ... endstream` payloads using integer `/Length` hints (or balanced endstream)
-    so literal strings containing `endobj` or `/Encrypt` inside content streams NEVER truncate parsing
-    or falsely trigger the encrypted-PDF guard.
+    Skips past `stream ... endstream` payloads using integer or resolved indirect `/Length` hints (or `endstream\\nendobj`
+    anchors) so literal strings containing `endstream`, `endobj`, or `/Encrypt` NEVER truncate parsing or trigger false guards.
     """
     objects: dict[int, bytes] = {}
     streams: dict[int, tuple[bytes, bytes]] = {}
     non_stream_chunks: list[bytes] = []
+    # Pre-index standalone scalar integer objects so `/Length N 0 R` can jump over embedded `endstream` payloads safely
+    int_objects: dict[int, int] = {
+        int(im.group(1)): int(im.group(2)) for im in _INT_OBJ_RE.finditer(pdf_bytes)
+    }
     pos = 0
     n = len(pdf_bytes)
 
@@ -726,14 +894,21 @@ def _scan_pdf_objects(pdf_bytes: bytes) -> tuple[dict[int, bytes], dict[int, tup
             non_stream_chunks.append(hdr)
             st_data_start = body_start + stream_m.end()
 
-            # Prefer explicit integer /Length to jump directly over arbitrary binary / embedded-keyword payloads
+            # Resolve either direct `/Length 123` OR indirect `/Length 20 0 R`
+            decl_len: int | None = None
+            ref_m = _LENGTH_REF_RE.search(hdr)
+            if ref_m:
+                decl_len = int_objects.get(int(ref_m.group(1)))
+            else:
+                len_m = _LENGTH_INT_RE.search(hdr)
+                if len_m:
+                    decl_len = int(len_m.group(1))
+
             st_data_end = -1
-            len_m = _LENGTH_INT_RE.search(hdr)
-            if len_m and not re.search(rb"/Length\s+\d+\s+\d+\s+R", hdr):
-                decl_len = int(len_m.group(1))
+            if decl_len is not None and 0 <= decl_len <= MAX_PDF_BYTES:
                 cand = st_data_start + decl_len
-                if 0 <= decl_len <= MAX_PDF_BYTES and cand <= n:
-                    after = pdf_bytes[cand : cand + 20]
+                if cand <= n:
+                    after = pdf_bytes[cand : cand + 24]
                     es_rel = after.find(b"endstream")
                     if es_rel != -1:
                         st_data_end = cand
@@ -741,12 +916,17 @@ def _scan_pdf_objects(pdf_bytes: bytes) -> tuple[dict[int, bytes], dict[int, tup
                         next_endobj = pdf_bytes.find(b"endobj", after_es)
                         pos = (next_endobj + len(b"endobj")) if next_endobj != -1 else after_es
             if st_data_end == -1:
-                es_idx = pdf_bytes.find(b"endstream", st_data_start)
-                if es_idx == -1:
-                    break
-                st_data_end = es_idx
-                next_endobj = pdf_bytes.find(b"endobj", es_idx + len(b"endstream"))
-                pos = (next_endobj + len(b"endobj")) if next_endobj != -1 else (es_idx + len(b"endstream"))
+                es_obj_m = _ENDSTREAM_OBJ_RE.search(pdf_bytes, st_data_start)
+                if es_obj_m:
+                    st_data_end = es_obj_m.start()
+                    pos = es_obj_m.end()
+                else:
+                    es_idx = pdf_bytes.find(b"endstream", st_data_start)
+                    if es_idx == -1:
+                        break
+                    st_data_end = es_idx
+                    next_endobj = pdf_bytes.find(b"endobj", es_idx + len(b"endstream"))
+                    pos = (next_endobj + len(b"endobj")) if next_endobj != -1 else (es_idx + len(b"endstream"))
 
             raw_st = pdf_bytes[st_data_start:st_data_end]
             objects[obj_num] = hdr
@@ -844,68 +1024,141 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             diffs.update(_parse_differences_encoding(objects[int(enc_m.group(1))]))
         font_obj_map[oid] = (cmap, diffs)
 
-    def _collect_font_names(body: bytes, seen_refs: set[int] | None = None) -> dict[str, tuple[dict[bytes, str], dict[int, str]]]:
-        """Recursively resolve indirect `/Resources` -> `/Font` dictionaries (with cycle guard)."""
+    def _collect_font_names(root_body: bytes) -> dict[str, tuple[dict[bytes, str], dict[int, str]]]:
+        """Iteratively resolve indirect `/Resources` -> `/Font` dictionaries with strict depth & ref budgets (immune to RecursionError)."""
         res: dict[str, tuple[dict[bytes, str], dict[int, str]]] = {}
-        seen = seen_refs if seen_refs is not None else set()
-        # Expand indirect /Resources first so nested `/Font N 0 R` inside the resolved Resources object is also found!
-        for r_ref in re.findall(rb"/Resources\s+(\d+)\s+\d+\s+R", body):
-            rid = int(r_ref)
-            if rid not in seen and rid in objects:
-                seen.add(rid)
-                res.update(_collect_font_names(objects[rid], seen))
-        for f_ref in re.findall(rb"/Font\s+(\d+)\s+\d+\s+R", body):
-            fid = int(f_ref)
-            if fid not in seen and fid in objects:
-                seen.add(fid)
-                res.update(_collect_font_names(objects[fid], seen))
-        for fn_b, foid_b in re.findall(rb"/([A-Za-z0-9._+-]+)\s+(\d+)\s+\d+\s+R", body):
-            foid = int(foid_b)
-            if foid in font_obj_map:
-                res[fn_b.decode("latin-1", errors="ignore")] = font_obj_map[foid]
+        seen: set[int] = set()
+        stack: list[tuple[bytes, int]] = [(root_body, 0)]
+        steps = 0
+        while stack and steps < MAX_RESOURCE_REFS:
+            cur_body, depth = stack.pop()
+            steps += 1
+            for fn_b, foid_b in re.findall(rb"/([A-Za-z0-9._+-]+)\s+(\d+)\s+\d+\s+R", cur_body):
+                foid = int(foid_b)
+                if foid in font_obj_map:
+                    res[fn_b.decode("latin-1", errors="ignore")] = font_obj_map[foid]
+            if depth >= MAX_RESOURCE_DEPTH:
+                continue
+            for r_ref in re.findall(rb"/Resources\s+(\d+)\s+\d+\s+R", cur_body):
+                rid = int(r_ref)
+                if rid not in seen and rid in objects:
+                    seen.add(rid)
+                    stack.append((objects[rid], depth + 1))
+            for f_ref in re.findall(rb"/Font\s+(\d+)\s+\d+\s+R", cur_body):
+                fid = int(f_ref)
+                if fid not in seen and fid in objects:
+                    seen.add(fid)
+                    stack.append((objects[fid], depth + 1))
         return res
 
-    # Collect ordered /Page objects via /Pages tree (resolves indirect `/Kids N 0 R` arrays & inherited `/Resources`!)
-    page_entries: list[tuple[int, dict[str, tuple[dict[bytes, str], dict[int, str]]]]] = []
+    def _collect_xobject_names(root_body: bytes) -> dict[str, int]:
+        """Iteratively resolve indirect `/Resources` -> `/XObject` name maps with balanced `<<...>>` parsing & bounded depth."""
+        res: dict[str, int] = {}
+        seen: set[int] = set()
+        stack: list[tuple[bytes, int, bool]] = [(root_body, 0, False)]
+        steps = 0
+        while stack and steps < MAX_RESOURCE_REFS:
+            cur_body, depth, is_xobj_dict = stack.pop()
+            steps += 1
+            xo_inner = _extract_balanced_pdf_dict(cur_body, b"/XObject")
+            scan_target = xo_inner if xo_inner is not None else (cur_body if is_xobj_dict else b"")
+            if scan_target:
+                for xn_b, xoid_b in re.findall(rb"/([A-Za-z0-9._+-]+)\s+(\d+)\s+\d+\s+R", scan_target):
+                    xoid = int(xoid_b)
+                    if xoid in streams:
+                        res[xn_b.decode("latin-1", errors="ignore")] = xoid
+            if depth >= MAX_RESOURCE_DEPTH:
+                continue
+            for r_ref in re.findall(rb"/Resources\s+(\d+)\s+\d+\s+R", cur_body):
+                rid = int(r_ref)
+                if rid not in seen and rid in objects:
+                    seen.add(rid)
+                    stack.append((objects[rid], depth + 1, False))
+            for x_ref in re.findall(rb"/XObject\s+(\d+)\s+\d+\s+R", cur_body):
+                xid = int(x_ref)
+                if xid not in seen and xid in objects:
+                    seen.add(xid)
+                    stack.append((objects[xid], depth + 1, True))
+        return res
+
+    # Build Form XObject registry (`/Subtype /Form`) with local `/Matrix`, `/Font`, and nested `/XObject` maps
+    form_registry: dict[
+        int,
+        tuple[
+            bytes,
+            bytes,
+            tuple[float, float, float, float, float, float],
+            dict[str, tuple[dict[bytes, str], dict[int, str]]],
+            dict[str, int],
+        ],
+    ] = {}
+    for oid, (hdr, raw_st) in streams.items():
+        if re.search(rb"/Subtype\s*/Form\b", hdr):
+            mm = _MATRIX_RE.search(hdr)
+            f_mat = (
+                (float(mm.group(1)), float(mm.group(2)), float(mm.group(3)), float(mm.group(4)), float(mm.group(5)), float(mm.group(6)))
+                if mm
+                else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            )
+            form_registry[oid] = (hdr, raw_st, f_mat, _collect_font_names(hdr), _collect_xobject_names(hdr))
+
+    # Iteratively collect ordered /Page objects via /Pages tree (immune to deep-tree RecursionError!)
+    page_entries: list[tuple[int, dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] = []
     visited: set[int] = set()
 
-    def _walk_pages(oid: int, inherited_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]]) -> None:
-        if oid in visited or oid not in objects:
-            return
-        visited.add(oid)
-        b = objects[oid]
-        merged_f = dict(inherited_fonts)
-        merged_f.update(_collect_font_names(b))
-        if re.search(rb"/Type\s*/Pages\b", b):
-            kids_bytes: bytes | None = None
-            km = re.search(rb"/Kids\s*\[(.*?)\]", b, re.DOTALL)
-            if km:
-                kids_bytes = km.group(1)
-            else:
-                km_ref = re.search(rb"/Kids\s+(\d+)\s+\d+\s+R", b)
-                if km_ref and int(km_ref.group(1)) in objects:
-                    kids_bytes = objects[int(km_ref.group(1))]
-            if kids_bytes is not None:
-                for kid in re.findall(rb"(\d+)\s+\d+\s+R", kids_bytes):
-                    _walk_pages(int(kid), merged_f)
-        elif re.search(rb"/Type\s*/Page\b", b):
-            page_entries.append((oid, merged_f))
+    def _walk_pages_iter(root_oid: int) -> None:
+        stack: list[
+            tuple[
+                int,
+                dict[str, tuple[dict[bytes, str], dict[int, str]]],
+                dict[str, int],
+                int,
+            ]
+        ] = [(root_oid, {}, {}, 0)]
+        nodes_seen = 0
+        while stack and nodes_seen < MAX_PAGE_TREE_NODES:
+            oid, inherited_fonts, inherited_xobjs, depth = stack.pop()
+            if oid in visited or oid not in objects or depth > MAX_RESOURCE_DEPTH:
+                continue
+            visited.add(oid)
+            nodes_seen += 1
+            b = objects[oid]
+            merged_f = dict(inherited_fonts)
+            merged_f.update(_collect_font_names(b))
+            merged_x = dict(inherited_xobjs)
+            merged_x.update(_collect_xobject_names(b))
+            if re.search(rb"/Type\s*/Pages\b", b):
+                kids_bytes: bytes | None = None
+                km = re.search(rb"/Kids\s*\[(.*?)\]", b, re.DOTALL)
+                if km:
+                    kids_bytes = km.group(1)
+                else:
+                    km_ref = re.search(rb"/Kids\s+(\d+)\s+\d+\s+R", b)
+                    if km_ref and int(km_ref.group(1)) in objects:
+                        kids_bytes = objects[int(km_ref.group(1))]
+                if kids_bytes is not None:
+                    kids = [int(kid) for kid in re.findall(rb"(\d+)\s+\d+\s+R", kids_bytes)]
+                    # Push in reverse so leftmost page is visited first!
+                    for kid in reversed(kids):
+                        stack.append((kid, merged_f, merged_x, depth + 1))
+            elif re.search(rb"/Type\s*/Page\b", b):
+                page_entries.append((oid, merged_f, merged_x))
 
     for _oid, b in objects.items():
         if re.search(rb"/Type\s*/Catalog\b", b):
             pm = re.search(rb"/Pages\s+(\d+)\s+\d+\s+R", b)
             if pm:
-                _walk_pages(int(pm.group(1)), {})
+                _walk_pages_iter(int(pm.group(1)))
                 break
     if not page_entries:
         page_entries = [
-            (oid, _collect_font_names(b))
+            (oid, _collect_font_names(b), _collect_xobject_names(b))
             for oid, b in sorted(objects.items())
             if re.search(rb"/Type\s*/Page\b", b) and not re.search(rb"/Type\s*/Pages\b", b)
         ]
 
     pages_text: list[str] = []
-    for poid, p_fonts in page_entries:
+    for poid, p_fonts, p_xobjs in page_entries:
         pb = objects[poid]
         content_ids: list[int] = []
         cm_arr = re.search(rb"/Contents\s*\[(.*?)\]", pb, re.DOTALL)
@@ -932,8 +1185,17 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             if dec:
                 decoded_chunks.append(dec)
         merged_stream = b"\n".join(decoded_chunks)
-        if merged_stream and b"BT" in merged_stream:
-            pages_text.append(_extract_text_from_content_stream(merged_stream, p_fonts, merged_cmap))
+        if merged_stream and (b"BT" in merged_stream or (b"Do" in merged_stream and form_registry)):
+            pages_text.append(
+                _extract_text_from_content_stream(
+                    merged_stream,
+                    p_fonts,
+                    merged_cmap,
+                    xobject_map=p_xobjs,
+                    form_registry=form_registry,
+                    budget=budget,
+                )
+            )
         else:
             pages_text.append("")
 

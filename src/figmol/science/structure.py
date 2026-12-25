@@ -395,8 +395,22 @@ def _detect_sidecar_confidence(path: Path) -> tuple[dict[str, Any], list[list[fl
         if isinstance(data, dict):
             for k in (
                 "iptm", "ptm", "ipsae", "ranking_score", "confidence_score",
-                "fraction_disordered", "has_clash", "chain_iptm", "chain_ptm", "model_name",
+                "fraction_disordered",
             ):
+                if k in data and not isinstance(data[k], bool):
+                    try:
+                        fv = float(data[k])
+                        if np.isfinite(fv):
+                            metrics[k] = fv
+                    except Exception:
+                        pass
+            if "has_clash" in data:
+                hc = data["has_clash"]
+                if isinstance(hc, bool):
+                    metrics["has_clash"] = hc
+                elif isinstance(hc, (int, float)) and np.isfinite(float(hc)) and float(hc) in (0.0, 1.0):
+                    metrics["has_clash"] = bool(int(hc))
+            for k in ("chain_iptm", "chain_ptm", "model_name"):
                 if k in data:
                     metrics[k] = data[k]
             if "pae" in data and isinstance(data["pae"], list):

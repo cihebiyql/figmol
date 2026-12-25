@@ -124,6 +124,43 @@ export interface TriageCandidate {
   ptm?: number | null;
   confidence_score?: number | null;
   affinity_pred_value?: number | null;
+  affinity_probability_binary?: number | null;
+  vina_kcal_mol?: number | null;
+  vinardo_kcal_mol?: number | null;
+  pb_valid?: boolean | null;
+  pb_status?: string | null;
+  pb_pass_ratio?: number | null;
+  pb_failed_checks?: string[];
+  figdock_consensus_rank_score?: number | null;
+  dual_paradigm_consensus?: boolean;
+  assay_feedback?: {
+    kd_nm?: number | null;
+    kd_nm_upper_bound?: number | null;
+    ic50_nm?: number | null;
+    ec50_nm?: number | null;
+    ki_nm?: number | null;
+    affinity_metric?: string | null;
+    affinity_censored?: boolean;
+    tm_c?: number | null;
+    monomer_pct?: number | null;
+    plate?: string | null;
+    well?: string | null;
+    spr_model?: string | null;
+    assay_status?: string | null;
+    qc_status?: string | null;
+    qc_pass?: boolean | null;
+    fdr_pass?: boolean | null;
+    qc_alarms?: string[];
+    assay_note?: string | null;
+  } | null;
+  dry_wet_concordance?:
+    | 'concordant_hit'
+    | 'dry_false_positive'
+    | 'wet_surprise'
+    | 'concordant_inactive'
+    | 'dry_pose_fail'
+    | 'assay_qc_fail'
+    | 'unpaired';
   ipsae?: number | null;
   pdockq2?: number | null;
   lis?: number | null;
@@ -147,6 +184,8 @@ export interface TriageResponse {
   succeeded_count: number;
   error_count: number;
   errors: Array<{ file: string; error: string }>;
+  sidecar_warning_count?: number;
+  sidecar_warnings?: Array<{ file: string; error: string }>;
   model_families?: Record<string, number>;
   sequence_clustering?: { method: string; min_seq_id: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; representative: string }> };
   epitope_clustering?: { method: string; threshold: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; signature_residues: string[] }> };
