@@ -164,6 +164,102 @@ export interface HistoryItem {
   active: boolean;
 }
 
+export interface CuratedPaperItem {
+  paper_id: string;
+  pdb_id: string;
+  default_template: string;
+  title: string;
+  citation: string;
+  doi: string;
+  tag: string;
+  is_local: boolean;
+  is_active: boolean;
+}
+
+export interface PaperResidueMention {
+  key: string;
+  raw_text: string;
+  resname_3?: string | null;
+  seq_num: number;
+  is_mutation: boolean;
+  mut_to_aa1?: string | null;
+  mention_count: number;
+  pages: number[];
+  status: 'verified_contact' | 'in_interface' | 'matched_non_interface' | 'mismatch_resname' | 'not_in_structure';
+  chain?: string | null;
+  auth_seq_id?: number | null;
+  icode?: string;
+  structure_resname?: string | null;
+  offset_delta?: number | null;
+  coord?: [number, number, number] | null;
+  buried_sasa_a2?: number | null;
+  min_distance?: number | null;
+  contacts: Array<{
+    id: string;
+    kind: string;
+    partner_label: string;
+    partner_atom: string;
+    receptor_label: string;
+    receptor_atom: string;
+    distance: number;
+    badge: string;
+  }>;
+  note?: string | null;
+}
+
+export interface PaperClaimCard {
+  id: string;
+  page: number;
+  sentence: string;
+  claimed_kinds: string[];
+  claimed_distances: number[];
+  verdict: 'confirmed' | 'partial' | 'context_only' | 'unverified';
+  verdict_badge: string;
+  distance_check?: { claimed_a: number; measured_a: number; delta_a: number } | null;
+  inline_spans: Array<{ start: number; end: number; raw: string; residue_key: string }>;
+  residue_keys: string[];
+  matched_contacts: Array<{ id: string; kind: string; pair_label: string; distance: number }>;
+}
+
+export interface PaperAnalysisResult {
+  source_kind: 'pdf' | 'text' | 'curated';
+  paper_id?: string | null;
+  title: string;
+  citation?: string | null;
+  doi?: string | null;
+  filename?: string | null;
+  extraction_status: 'ok' | 'encrypted' | 'scanned_or_custom_encoding' | 'curated';
+  extraction_notice?: string | null;
+  page_count: number;
+  word_count: number;
+  active_structure_name?: string | null;
+  active_numbering: 'auth' | 'label';
+  detected_offset?: { delta: number; matched_count: number; note: string } | null;
+  pdb_ids: Array<{
+    pdb_id: string;
+    mentions: number;
+    high_confidence: boolean;
+    pages: number[];
+    context_snippet: string;
+    is_bundled: boolean;
+    is_cached?: boolean;
+    is_active: boolean;
+  }>;
+  summary: {
+    total_residues: number;
+    verified_contact: number;
+    in_interface: number;
+    matched_non_interface: number;
+    mismatch_resname: number;
+    not_in_structure: number;
+    claims_total: number;
+    claims_confirmed: number;
+    claims_partial: number;
+  };
+  residues: PaperResidueMention[];
+  claims: PaperClaimCard[];
+}
+
 export interface StudioStatePayload {
   loaded: boolean;
   spec: {

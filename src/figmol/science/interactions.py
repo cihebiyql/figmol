@@ -449,6 +449,8 @@ def _assign_chemistry_and_roles(
                     a["is_positive_center"] = True
                 if rname in NEG_GROUPS and aname in NEG_GROUPS[rname]:
                     a["is_negative_center"] = True
+                if rname in AROMATIC_RES and aname in AROMATIC_RES[rname]:
+                    a["in_aromatic_ring"] = True
                 if el == "C" and aname not in {"C", "CA"} and not any(ne in {"N", "O"} for ne in nbr_els):
                     # Strict PLIP/ProLIF apolar carbon rule: carbon bonded ONLY to C / S (never bonded to N/O!)
                     a["is_apolar_carbon"] = True
@@ -813,8 +815,9 @@ class InteractionEngine:
             partner_icode = cpx.default_partner_icode
 
         cache_key = (
-            f"v4:{cpx.sha256}:{cpx.active_assembly_mode}:{','.join(rec_chs)}:{','.join(par_chs)}:{par_res}:{partner_auth_seq}{partner_icode}:{numbering}:"
+            f"v5:{cpx.sha256}:{cpx.active_assembly_mode}:{','.join(rec_chs)}:{','.join(par_chs)}:{par_res}:{partner_auth_seq}{partner_icode}:{numbering}:"
             f"{rules.hbond_cutoff}:{rules.salt_bridge_cutoff}:{rules.pi_stacking_cutoff}:"
+            f"{rules.cation_pi_cutoff}:{rules.halogen_cutoff}:"
             f"{rules.hydrophobic_cutoff}:{rules.show_imhb}:{rules.protonate_his}:{rules.include_weak_pi}"
         )
         if cache_key in self._cache:
@@ -1442,6 +1445,7 @@ class InteractionEngine:
                                             receptor_coord=[round(float(x), 3) for x in (ra_d["coord"] if "coord" in ra_d else ra_d["center"])],
                                             distance=d,
                                             evidence_level="heavy_atom",
+                                            plddt_min=_min_plddt(pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"]),
                                         )
                                     )
                                     cid_counter += 1
@@ -1473,6 +1477,7 @@ class InteractionEngine:
                                             receptor_coord=[round(float(x), 3) for x in (ra_d["coord"] if "coord" in ra_d else ra_d["center"])],
                                             distance=d,
                                             evidence_level="heavy_atom",
+                                            plddt_min=_min_plddt(pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"]),
                                         )
                                     )
                                     cid_counter += 1
@@ -1516,6 +1521,7 @@ class InteractionEngine:
                                             distance=d,
                                             angle_deg=ang,
                                             evidence_level="heavy_atom",
+                                            plddt_min=_min_plddt(pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"]),
                                         )
                                     )
                                     cid_counter += 1
@@ -1597,16 +1603,20 @@ class InteractionEngine:
                         )
                         cid_counter += 1
 
-        # 7. Smart Intramolecular H-Bonds (IMHB) on peptides/cyclic peptides (preserves beta-hairpin dual H-bonds!)
+        # 7. Smart Intramolecular H-Bonds (IMHB) on peptides/cyclic peptides (circular gap prevents N(1)-C(N) false positives!)
         partner_poly_len = next((c.polymer_length for c in cpx.chains if c.auth_asym_id == par_ch), 0)
+        is_cyclic_partner_chain = any(c.auth_asym_id == par_ch and c.is_cyclic for c in cpx.chains)
         if rules.show_imhb and not is_ligand_mode and cpx.partner_kind in ("cyclic_peptide", "peptide") and 4 <= partner_poly_len <= 40:
             p_hb_atoms = [a for a in active_partner_atoms if a.get("is_donor") or a.get("is_acceptor")]
-            seen_imhb_atoms: set[tuple[int, str, int, str]] = set()
+            seen_imhb_atoms: set[tuple[int, str, str, int, str, str]] = set()
             for i in range(len(p_hb_atoms)):
                 a1 = p_hb_atoms[i]
                 for j in range(i + 1, len(p_hb_atoms)):
                     a2 = p_hb_atoms[j]
-                    if abs(a1["auth_seq"] - a2["auth_seq"]) < 3:
+                    d_seq = abs(a1["label_seq"] - a2["label_seq"])
+                    if is_cyclic_partner_chain and partner_poly_len >= 4:
+                        d_seq = min(d_seq, max(0, partner_poly_len - d_seq))
+                    if d_seq < 3:
                         continue
                     if not ((a1["is_donor"] and a2["is_acceptor"]) or (a2["is_donor"] and a1["is_acceptor"])):
                         continue
@@ -1622,12 +1632,9 @@ class InteractionEngine:
                                 break
                     if best_im is None:
                         continue
-                    k_im = (
-                        min(a1["auth_seq"], a2["auth_seq"]),
-                        a1["atom_name"] if a1["auth_seq"] <= a2["auth_seq"] else a2["atom_name"],
-                        max(a1["auth_seq"], a2["auth_seq"]),
-                        a2["atom_name"] if a1["auth_seq"] <= a2["auth_seq"] else a1["atom_name"],
-                    )
+                    p1_ord = (a1["auth_seq"], a1["icode"], a1["atom_name"])
+                    p2_ord = (a2["auth_seq"], a2["icode"], a2["atom_name"])
+                    k_im = (*p1_ord, *p2_ord) if p1_ord <= p2_ord else (*p2_ord, *p1_ord)
                     if k_im in seen_imhb_atoms:
                         continue
                     seen_imhb_atoms.add(k_im)

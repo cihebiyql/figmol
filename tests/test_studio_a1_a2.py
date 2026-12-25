@@ -442,7 +442,7 @@ def test_p0_cli_render_options_and_equivalent_cli_parity(tmp_path: Path, monkeyp
             captured["partner_resname"] = engine.spec.partner_resname
             captured["assembly_mode"] = engine.active_complex.active_assembly_mode if engine.active_complex else None
 
-        def render_figure_bundle(self, out_dir: Path, stem: str, dpi_override: int | None = None, include_escape_hatches: bool = False) -> dict[str, object]:
+        def render_figure_bundle(self, out_dir: Path, stem: str, dpi_override: int | None = None, include_escape_hatches: bool = False, **kwargs: object) -> dict[str, object]:
             return {
                 "render_ms": 1,
                 "width_px": 100,

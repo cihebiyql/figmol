@@ -131,6 +131,22 @@ class ExportPptxRequest(BaseModel):
     stem: str = "figmol_slides"
 
 
+class ExportPdfRequest(BaseModel):
+    layer_3d_png_base64: str
+    svg: str
+    stem: str = "figmol_figure"
+    include_sheet: bool = False
+
+
+class PaperTextRequest(BaseModel):
+    text: str
+    title: str = "Paper Excerpt"
+
+
+class CuratedPaperOpenRequest(BaseModel):
+    open_structure: bool = True
+
+
 class Layout2DOverrideRequest(BaseModel):
     node_id: str
     x: float
@@ -657,6 +673,116 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/export-pdf")
+    async def export_pdf(
+        req: ExportPdfRequest, x_figmol_token: str | None = Header(default=None)
+    ) -> Response:
+        """Compile a zero-GPL native vector Publication PDF (or A4 Manuscript Review Sheet PDF)."""
+        import base64
+
+        _verify_token(x_figmol_token)
+        try:
+            b64 = req.layer_3d_png_base64.strip()
+            if "," in b64 and b64.lower().startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            if len(b64) > 35_000_000:
+                raise ValueError("3D image payload exceeds 25 MB limit.")
+            if len(req.svg) > 8_000_000:
+                raise ValueError("SVG overlay payload exceeds 8 MB limit.")
+            png_bytes = base64.b64decode(b64, validate=True)
+            if len(png_bytes) > 25 * 1024 * 1024:
+                raise ValueError("3D image exceeds 25 MB limit.")
+            safe_stem = validate_safe_stem(req.stem)
+            pdf_bytes = eng.export_publication_pdf(png_bytes, req.svg, include_sheet=req.include_sheet)
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pdf"'},
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/paper/curated")
+    async def paper_curated_list(x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """List curated classic structural biology paper digests for instant offline companion demo."""
+        _verify_token(x_figmol_token)
+        return {"papers": eng.list_curated_papers()}
+
+    @app.post("/api/paper/curated/{paper_id}")
+    async def paper_curated_open(
+        paper_id: str,
+        req: CuratedPaperOpenRequest,
+        x_figmol_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Open a curated classic paper digest and optionally load its bundled CC0 benchmark complex."""
+        _verify_token(x_figmol_token)
+        try:
+            paper = eng.open_curated_paper(paper_id, open_structure=req.open_structure)
+            payload = _view_payload() if req.open_structure else None
+            if payload is not None:
+                await _broadcast_state(payload)
+            return {"paper": paper, "state": payload}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/paper/analyze-pdf")
+    async def paper_analyze_pdf(
+        request: Request,
+        x_figmol_token: str | None = Header(default=None),
+        x_figmol_filename: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Extract text & structural claims from an uploaded PDF strictly in memory (never written to disk)."""
+        from urllib.parse import unquote
+
+        from figmol.science.paper_companion import MAX_PDF_BYTES
+
+        _verify_token(x_figmol_token)
+        ctype = (request.headers.get("content-type") or "").lower()
+        filename = "paper.pdf"
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            up = form.get("file")
+            if up is None or isinstance(up, str):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart upload.")
+            raw = await up.read(MAX_PDF_BYTES + 1)
+            if len(raw) > MAX_PDF_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded PDF exceeds 30 MB limit.")
+            filename = Path(str(getattr(up, "filename", None) or "paper.pdf")).name
+        else:
+            buf = bytearray()
+            async for chunk in request.stream():
+                buf.extend(chunk)
+                if len(buf) > MAX_PDF_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded PDF exceeds 30 MB limit.")
+            raw = bytes(buf)
+            if x_figmol_filename:
+                filename = Path(unquote(x_figmol_filename)).name or "paper.pdf"
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty PDF upload.")
+        try:
+            return eng.analyze_paper_pdf(raw, filename=filename)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/paper/analyze-text")
+    async def paper_analyze_text(
+        req: PaperTextRequest,
+        x_figmol_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Extract PDB IDs, residues, mutations & claimed interactions from pasted paper text and ground in 3D."""
+        _verify_token(x_figmol_token)
+        try:
+            return eng.analyze_paper_text(req.text, title=req.title)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/paper/reground")
+    async def paper_reground(x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Re-ground the currently open paper document on the active 3D complex after structure/chain changes."""
+        _verify_token(x_figmol_token)
+        paper = eng.reground_active_paper()
+        return {"active": paper is not None, "paper": paper}
 
     @app.post("/api/layout2d-override")
     async def layout2d_override(

@@ -278,13 +278,15 @@ def compute_ipsae_and_pdockq2(
     if len(poly_res) < 2:
         return {}
 
-    # Map chain ranges along PAE axis (handle exact match or proportional chain lengths)
+    # Map chain ranges along PAE axis (handle exact match, AF3/Boltz trailing ligand tokens, or proportional fallback)
     chain_spans: dict[str, list[int]] = {}
-    if len(poly_res) == n_pae:
+    if len(poly_res) == n_pae or n_pae > len(poly_res):
+        # In AF3/Boltz protein+ligand models, polymer tokens occupy the exact prefix 0..len(poly_res)-1
+        # while small-molecule heavy atoms occupy trailing tokens (never smear ligand tokens into polymer chains!).
         for i, r in enumerate(poly_res):
-            chain_spans.setdefault(r.chain_auth, []).append(i)
+            if i < n_pae:
+                chain_spans.setdefault(r.chain_auth, []).append(i)
     else:
-        # Proportional mapping if ligands/tokens change PAE length slightly
         total_poly = len(poly_res)
         cursor = 0
         for ch in cpx.chains:
@@ -335,27 +337,34 @@ def compute_ipsae_and_pdockq2(
     lis_ba = float(np.mean((12.0 - low_ba) / 12.0)) if len(low_ba) > 0 else 0.0
     lis_val = 0.5 * (lis_ab + lis_ba)
 
-    # pDockQ2 (Zhu et al. 2023): interface contact residues (< 8 Å CA) mean pLDDT * mean(1 / (1 + (PAE/10)^2))
-    ca_a = [r for r in poly_res if r.chain_auth == rec_ch and r.ca_coord is not None]
-    ca_b = [r for r in poly_res if r.chain_auth == par_ch and r.ca_coord is not None]
+    # pDockQ2 (Zhu et al. 2023): unique interface residues (< 8 Å CA) mean pLDDT * mean(1 / (1 + (PAE/10)^2))
+    # Keep (pae_token_idx, residue) paired so residues lacking CA never shift PAE indexing, and deduplicate
+    # Chain-A & Chain-B interface sets so high-degree Chain-B residues are never overweighted 5-10x!
+    rec_poly = [r for r in poly_res if r.chain_auth == rec_ch]
+    par_poly = [r for r in poly_res if r.chain_auth == par_ch]
+    ca_a = [(int(idx_a[k]), r) for k, r in enumerate(rec_poly) if k < len(idx_a) and r.ca_coord is not None]
+    ca_b = [(int(idx_b[k]), r) for k, r in enumerate(par_poly) if k < len(idx_b) and r.ca_coord is not None]
     pdockq2_val = 0.0
     if ca_a and ca_b:
-        pts_a = np.array([r.ca_coord for r in ca_a], dtype=float)
-        pts_b = np.array([r.ca_coord for r in ca_b], dtype=float)
+        pts_a = np.array([r.ca_coord for _, r in ca_a], dtype=float)
+        pts_b = np.array([r.ca_coord for _, r in ca_b], dtype=float)
         tree_b = cKDTree(pts_b)
         hits = tree_b.query_ball_point(pts_a, r=8.0)
-        iface_plddt: list[float] = []
+        seen_a: set[int] = set()
+        seen_b: set[int] = set()
         iface_pae_scores: list[float] = []
         scale = 1.0 if cpx.plddt_scale_100 else 100.0
         for i_a, bs in enumerate(hits):
             if not bs:
                 continue
-            iface_plddt.append(ca_a[i_a].b_factor_mean * scale)
+            seen_a.add(i_a)
+            pae_i = ca_a[i_a][0]
             for i_b in bs:
-                iface_plddt.append(ca_b[i_b].b_factor_mean * scale)
-                if i_a < len(idx_a) and i_b < len(idx_b):
-                    p_ij = 0.5 * (pae[idx_a[i_a], idx_b[i_b]] + pae[idx_b[i_b], idx_a[i_a]])
-                    iface_pae_scores.append(1.0 / (1.0 + (p_ij / 10.0) ** 2))
+                seen_b.add(int(i_b))
+                pae_j = ca_b[int(i_b)][0]
+                p_ij = 0.5 * (pae[pae_i, pae_j] + pae[pae_j, pae_i])
+                iface_pae_scores.append(1.0 / (1.0 + (p_ij / 10.0) ** 2))
+        iface_plddt = [ca_a[i][1].b_factor_mean * scale for i in seen_a] + [ca_b[j][1].b_factor_mean * scale for j in seen_b]
         if iface_plddt and iface_pae_scores:
             x = float(np.mean(iface_plddt)) * float(np.mean(iface_pae_scores))
             # Zhu et al. (2023) fitted sigmoid for pDockQ2

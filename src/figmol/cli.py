@@ -82,6 +82,8 @@ def render(
     escape_hatches: bool = typer.Option(False, "--escape-hatches", help="Also emit PyMOL (.pml) and ChimeraX (.cxc) scripts"),
     html: bool = typer.Option(False, "--html", help="Also emit a single-file offline interactive HTML share page"),
     pptx: bool = typer.Option(False, "--pptx", help="Also emit an editable native PowerPoint (.pptx) presentation deck"),
+    pdf: bool = typer.Option(False, "--pdf", help="Also emit an exact physical-size native vector Publication PDF (.pdf)"),
+    pdf_sheet: bool = typer.Option(False, "--pdf-sheet", help="Also emit a 2+-page A4 Manuscript Figure & Table S1 Review Sheet PDF"),
 ) -> None:
     """Headlessly render a publication figure bundle (composite PNG + transparent 3D PNG + editable SVG + YAML + Methods)."""
     if offline:
@@ -109,7 +111,12 @@ def render(
     renderer = HeadlessRenderer(engine)
     try:
         res = renderer.render_figure_bundle(
-            out_dir=out_dir, stem=stem, dpi_override=effective_dpi, include_escape_hatches=escape_hatches
+            out_dir=out_dir,
+            stem=stem,
+            dpi_override=effective_dpi,
+            include_escape_hatches=escape_hatches,
+            include_pdf=pdf,
+            include_sheet_pdf=pdf_sheet,
         )
     finally:
         renderer.close()
@@ -118,6 +125,10 @@ def render(
     console.print(f"  Composite PNG : {res['composite_png']}")
     console.print(f"  3D Layer PNG  : {res['transparent_3d_png']}")
     console.print(f"  Editable SVG  : {res['annotations_svg']}")
+    if res.get("publication_pdf"):
+        console.print(f"  Vector PDF    : {res['publication_pdf']}")
+    if res.get("manuscript_sheet_pdf"):
+        console.print(f"  A4 Sheet PDF  : {res['manuscript_sheet_pdf']}")
     console.print(f"  Recipe YAML   : {res['recipe_yaml']}")
     console.print(f"  Methods Text  : {res['methods_txt']}")
     if html:

@@ -1,4 +1,4 @@
-"""Standard MCP Server (stdio / streamable-http) with 18 high-semantic tools, session isolation, and WorkBuddy installer."""
+"""Standard MCP Server (stdio / streamable-http) with 19 high-semantic tools, per-session isolation, and WorkBuddy installer."""
 
 from __future__ import annotations
 
@@ -20,29 +20,38 @@ from figmol.engine import StudioEngine, safe_child_path, validate_safe_out_dir, 
 
 
 class _SessionPool:
-    """Thread-safe per-session StudioEngine + HeadlessRenderer registry (prevents concurrent Agent collisions)."""
+    """Thread-safe per-session StudioEngine + HeadlessRenderer registry with per-session RLocks (zero cross-session blocking)."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._pool_lock = threading.Lock()
+        self._session_locks: dict[str, threading.RLock] = {}
         self._engines: dict[str, StudioEngine] = {}
         self._renderers: dict[str, HeadlessRenderer] = {}
 
+    def lock(self, session_id: str = "default") -> threading.RLock:
+        with self._pool_lock:
+            lk = self._session_locks.get(session_id)
+            if lk is None:
+                lk = threading.RLock()
+                self._session_locks[session_id] = lk
+            return lk
+
     def engine(self, session_id: str = "default") -> StudioEngine:
-        with self._lock:
+        with self._pool_lock:
             if session_id not in self._engines:
                 self._engines[session_id] = StudioEngine()
             return self._engines[session_id]
 
     def renderer(self, session_id: str = "default") -> HeadlessRenderer:
-        with self._lock:
-            eng = self.engine(session_id)
+        with self._pool_lock:
+            eng = self._engines.setdefault(session_id, StudioEngine())
             if session_id not in self._renderers:
                 self._renderers[session_id] = HeadlessRenderer(eng)
             return self._renderers[session_id]
 
 
 def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
-    """Create the FigMOL MCPServer exposing 18 thread-safe, session-isolated, schema-validated tools."""
+    """Create the FigMOL MCPServer exposing 19 thread-safe, per-session-isolated, schema-validated tools."""
     pool = _SessionPool()
     if default_engine is not None:
         pool._engines["default"] = default_engine
@@ -52,14 +61,14 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
     @mcp.tool()
     def inspect_structure(path_or_id: str, session_id: str = "default") -> dict[str, Any]:
         """Inspect a local PDB/mmCIF structure or 4-char PDB ID before drawing (strictly read-only)."""
-        with pool._lock:
+        with pool.lock(session_id):
             cpx = pool.engine(session_id).store.load(path_or_id)
             return cpx.to_inspect_dict()
 
     @mcp.tool()
     def list_templates(session_id: str = "default") -> list[dict[str, Any]]:
         """List all built-in T1–T8 publication figure templates and user-saved custom YAML recipes."""
-        with pool._lock:
+        with pool.lock(session_id):
             return [
                 {
                     "id": r.id,
@@ -77,7 +86,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
     @mcp.tool()
     def get_state(session_id: str = "default") -> dict[str, Any]:
         """Inspect the active session's FigureSpec state, loaded structure, undo depth, and equivalent CLI."""
-        with pool._lock:
+        with pool.lock(session_id):
             p = pool.engine(session_id).build_view_payload()
             return {
                 "session_id": session_id,
@@ -94,7 +103,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
     @mcp.tool()
     def undo(session_id: str = "default") -> dict[str, Any]:
         """Undo the most recent edit in the active session (O(1) immutable FigureSpec rollback)."""
-        with pool._lock:
+        with pool.lock(session_id):
             p = pool.engine(session_id).undo()
             return {
                 "session_id": session_id,
@@ -115,7 +124,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Load a structure (and optional comparison structure for T4 superposition) and apply a publication template."""
-        with pool._lock:
+        with pool.lock(session_id):
             payload = pool.engine(session_id).open_structure(
                 path_or_id=path_or_id,
                 template_id=template_id,
@@ -145,7 +154,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Create and persist a reusable YAML publication template from the active state or a base template + updates."""
-        with pool._lock:
+        with pool.lock(session_id):
             return pool.engine(session_id).write_template(
                 recipe_id=recipe_id,
                 name=name,
@@ -164,7 +173,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Pure read-only contact analysis (never mutates session state). Computes donor-acceptor H-bonds, salt bridges, pi-pi, cation-pi, water bridges, IMHB, cyclic bridges."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             cpx = eng.store.load(path_or_id)
             # STRICTLY copy InteractionRuleSpec so this read-only tool NEVER mutates session state!
@@ -195,7 +204,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Export all detected interface contacts of the active session as a Supplementary Table (csv / tsv / markdown)."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             text = eng.export_contacts_table(fmt=fmt)
             written: str | None = None
@@ -212,7 +221,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
     @mcp.tool()
     def natural_language_edit(instruction: str, session_id: str = "default") -> dict[str, Any]:
         """Apply a spoken Chinese or English visual edit with Schema validation and Undo support."""
-        with pool._lock:
+        with pool.lock(session_id):
             payload = pool.engine(session_id).apply_nl_command(instruction)
             return {
                 "session_id": session_id,
@@ -233,7 +242,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Check 3D interface risk for a residue and query the read-only local verified peptide modification database."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             res = eng.query_modifications(chain=chain, auth_seq_id=auth_seq_id, goal=goal)
             if export_boltz2_ccd:
@@ -253,7 +262,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         """Render publication-grade composite PNG + transparent 3D PNG + editable vector SVG + YAML + provenance + Methods."""
         safe_dir = validate_safe_out_dir(out_dir)
         safe_stem = validate_safe_stem(stem)
-        with pool._lock:
+        with pool.lock(session_id):
             r = pool.renderer(session_id)
             return r.render_figure_bundle(
                 out_dir=safe_dir,
@@ -276,7 +285,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         from figmol.science.batch_triage import triage_folder as _triage_folder
 
         safe_in = validate_safe_out_dir(folder)
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             res = _triage_folder(
                 safe_in,
@@ -314,7 +323,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
 
         safe_dir = validate_safe_out_dir(out_dir)
         safe_stem = validate_safe_stem(stem)
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             html_path = export_standalone_interactive_html(eng, safe_child_path(safe_dir, f"{safe_stem}.html"))
         return {"html_path": str(html_path), "size_bytes": html_path.stat().st_size}
@@ -326,7 +335,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Run zero-GPL StructLint structural checkup (clashes, Ramachandran, chirality, breaks, SARIF)."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             if path_or_id:
                 eng.open_structure(path_or_id)
@@ -350,12 +359,14 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Compute 3D/2D Δ-Difference interactions (gained/lost/strengthened/weakened + ΔΔSASA) between two complexes."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             eng.open_structure(reference_path_or_id)
-            res = eng.compare_with_variant(variant_path_or_id)
             if overlay_3d:
-                eng._active_diff = res
+                eng.apply_diff_3d_overlay(variant_path_or_id)
+                res = eng._active_diff or eng.compare_with_variant(variant_path_or_id)
+            else:
+                res = eng.compare_with_variant(variant_path_or_id)
         svg_path = None
         if svg_out_dir:
             safe_dir = validate_safe_out_dir(svg_out_dir)
@@ -379,7 +390,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         session_id: str = "default",
     ) -> dict[str, Any]:
         """Run green-light developability check (PTM hotspots, SASA, TAP patches, 3D risk map; SAP US9922164B2 avoided)."""
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             if path_or_id:
                 eng.open_structure(path_or_id)
@@ -429,7 +440,7 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         """Render the active figure and export an editable native 16:9 PowerPoint (.pptx) deck with Table S1 & Methods."""
         safe_dir = validate_safe_out_dir(out_dir)
         safe_stem = validate_safe_stem(stem)
-        with pool._lock:
+        with pool.lock(session_id):
             eng = pool.engine(session_id)
             if eng.active_complex is None:
                 raise RuntimeError("No structure loaded in this session. Call apply_template first.")
@@ -449,6 +460,41 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             "size_bytes": pptx_path.stat().st_size,
             "composite_png": rendered["composite_png"],
             "has_diff_slide": eng._active_diff is not None,
+        }
+
+    @mcp.tool()
+    def export_publication_pdf(
+        out_dir: str,
+        stem: str = "figmol_figure",
+        dpi: int | None = None,
+        include_sheet: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """Render the active figure and export an exact-size native vector Publication PDF (or 2+-page A4 Review Sheet PDF)."""
+        safe_dir = validate_safe_out_dir(out_dir)
+        safe_stem = validate_safe_stem(stem)
+        with pool.lock(session_id):
+            eng = pool.engine(session_id)
+            if eng.active_complex is None:
+                raise RuntimeError("No structure loaded in this session. Call apply_template first.")
+            r = pool.renderer(session_id)
+            rendered = r.render_figure_bundle(
+                out_dir=safe_dir,
+                stem=safe_stem,
+                dpi_override=dpi or eng.spec.layout.dpi,
+                include_escape_hatches=False,
+                generate_preview=False,
+                include_pdf=not include_sheet,
+                include_sheet_pdf=include_sheet,
+            )
+        pdf_path = Path(rendered["manuscript_sheet_pdf"] if include_sheet else rendered["publication_pdf"])
+        return {
+            "pdf_path": str(pdf_path),
+            "size_bytes": pdf_path.stat().st_size,
+            "include_sheet": include_sheet,
+            "width_px": rendered["width_px"],
+            "height_px": rendered["height_px"],
+            "dpi": rendered["dpi"],
         }
 
     return mcp

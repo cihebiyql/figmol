@@ -15,9 +15,8 @@ const PIP_W = 224;
 const PIP_H = 148;
 
 /**
- * Live collapsible T1 Overview (a) Picture-in-Picture preview card.
- * Renders `state.mvs_overview` in a lightweight secondary MolstarCore with an exact
- * projected dashed Zoom (b) rectangle so researchers see Panel (a) live before exporting!
+ * Live collapsible T1 Overview (a) Picture-in-Picture preview card with frosted glass frame
+ * and crisp haloed Zoom (b) callout backdrop.
  */
 export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Props) {
   const [collapsed, setCollapsed] = useState(false);
@@ -107,13 +106,9 @@ export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Prop
       <button
         data-testid="overview-pip-collapsed"
         onClick={() => setCollapsed(false)}
-        className={`absolute top-3 right-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold shadow-sm backdrop-blur-md cursor-pointer transition figmol-fade-in ${
-          darkCanvas
-            ? 'bg-slate-900/80 border-white/15 text-slate-100 hover:border-sky-400'
-            : 'bg-white/92 border-slate-200 text-slate-700 hover:border-sky-400'
-        }`}
+        className="fm-glass absolute top-3 right-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold text-[var(--fm-ink-primary)] hover:border-[var(--fm-accent)] cursor-pointer transition figmol-fade-in"
       >
-        <Maximize2 className="w-3 h-3 text-sky-600" />
+        <Maximize2 className="w-3 h-3 text-[var(--fm-accent-ink)]" />
         {lang === 'zh' ? '全景 (a) 预览' : 'Overview (a)'}
         <ChevronDown className="w-3 h-3 opacity-70" />
       </button>
@@ -123,18 +118,12 @@ export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Prop
   return (
     <div
       data-testid="overview-pip-card"
-      className={`absolute top-3 right-3 z-20 rounded-xl border shadow-lg overflow-hidden backdrop-blur-md figmol-fade-in ${
-        darkCanvas ? 'bg-slate-900/90 border-white/15' : 'bg-white/95 border-slate-200'
-      }`}
+      className="fm-glass absolute top-3 right-3 z-20 rounded-xl overflow-hidden figmol-fade-in group"
       style={{ width: PIP_W + 2 }}
     >
-      <div
-        className={`flex items-center justify-between px-2.5 py-1 border-b text-[10.5px] font-semibold ${
-          darkCanvas ? 'border-white/10 text-slate-200' : 'border-slate-100 text-slate-700'
-        }`}
-      >
+      <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[var(--fm-border-hairline)] text-[10.5px] font-semibold text-[var(--fm-ink-secondary)]">
         <span className="flex items-center gap-1.5">
-          <span className="inline-flex items-center justify-center w-4 h-4 rounded bg-sky-600 text-white text-[9.5px] font-black">
+          <span className="inline-flex items-center justify-center w-4 h-4 rounded-md bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] border border-[var(--fm-accent)]/25 text-[9.5px] font-bold">
             a
           </span>
           {lang === 'zh' ? '全景总览 · 虚线=图 (b)' : 'Overview · Dashed = (b)'}
@@ -143,9 +132,7 @@ export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Prop
           data-testid="btn-collapse-pip"
           onClick={() => setCollapsed(true)}
           title={lang === 'zh' ? '折叠全景画中画' : 'Collapse Overview PiP'}
-          className={`p-0.5 rounded cursor-pointer ${
-            darkCanvas ? 'text-slate-400 hover:text-white' : 'text-slate-400 hover:text-slate-800'
-          }`}
+          className="p-0.5 rounded text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer transition"
         >
           <ChevronUp className="w-3.5 h-3.5" />
         </button>
@@ -170,23 +157,37 @@ export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Prop
               width={insetBox[2]}
               height={insetBox[3]}
               rx={3}
-              fill="rgba(2,132,199,0.08)"
-              stroke="#0284C7"
+              fill="rgba(11,107,203,0.08)"
+              stroke="#0B6BCB"
               strokeWidth={1.6}
               strokeDasharray="4,3"
             />
+            <rect
+              x={Math.min(PIP_W - 48, Math.max(4, insetBox[0]))}
+              y={Math.max(2, insetBox[1] - 14)}
+              width={44}
+              height={12}
+              rx={3}
+              fill={darkCanvas ? 'rgba(13,20,34,0.88)' : 'rgba(255,255,255,0.92)'}
+              stroke={darkCanvas ? 'rgba(125,211,252,0.4)' : 'rgba(11,107,203,0.35)'}
+              strokeWidth={0.8}
+            />
             <text
-              x={insetBox[0] + 4}
-              y={Math.max(11, insetBox[1] - 3)}
-              fontFamily="Arial, sans-serif"
-              fontSize={9}
+              x={Math.min(PIP_W - 26, Math.max(26, insetBox[0] + 22))}
+              y={Math.max(10.5, insetBox[1] - 5.5)}
+              textAnchor="middle"
+              fontFamily="Inter, -apple-system, sans-serif"
+              fontSize={8.2}
               fontWeight={700}
-              fill="#0369A1"
+              fill={darkCanvas ? '#7DD3FC' : '#084E96'}
             >
               Zoom (b)
             </text>
           </svg>
         )}
+        <div className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-[var(--fm-bg-glass)] border border-[var(--fm-border-hairline)] text-[9.5px] font-semibold text-[var(--fm-ink-secondary)] opacity-0 group-hover:opacity-100 transition pointer-events-none">
+          {lang === 'zh' ? '点击聚焦 (b)' : 'Focus (b)'}
+        </div>
       </div>
     </div>
   );

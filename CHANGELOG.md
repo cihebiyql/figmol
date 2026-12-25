@@ -3,6 +3,18 @@
 All notable changes to **FigMOL** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Zero-GPL Pure-Python Publication Vector PDF & A4 Manuscript Review Sheet (`pdf_exporter.py`)**: compiles exact physical journal-width (`85 mm` / `175 mm`) Vector PDFs and multi-page A4 Manuscript Review Sheets (hero vector figure + auto-generated caption + paginated vector Supplementary Table S1 + full word-wrapped Methods + portable CLI footer) with `/Helvetica` + `/Symbol` `/ToUnicode` CMap support (`Å`, `Δ`, `π`, `≤`, `≥`, `°`, `H₂O`, `–`) and zero external dependencies. Wired across Web Export Drawer (`/api/export-pdf`), `HeadlessRenderer`, CLI (`figmol render --pdf --pdf-sheet`), and the **19th MCP tool** (`export_publication_pdf`).
+- **Zero-GPL Paper PDF ↔ 3D Structure Companion & Live Fact-Checker (`paper_companion.py` + `PaperCompanionPane.tsx`)**: in-memory raw-streaming PDF text/CMap/`ObjStm` extractor (never touches disk) paired with a native browser PDF left split, collapsible 3D grounding strip, editorial fact-check cards with clickable inline residue chips, automatic consensus clinical numbering-offset detection (e.g. EGFR `T790M → Thr766`, `L858R → Leu834` at `Δ = −24`), and 5 offline classic structural biology paper digests (`1M17`, `6M0J`, `5O45`, `1CWA`, `7C8V`).
+- **Dual-Theme Editorial UI Redesign (*Archival Laboratory Porcelain* × *Luminous Obsidian Studio*)**: unified `data-theme="light|dark"` CSS token layer, 1-click Sun/Moon theme toggle in the top header, molecular-hex `F` monogram & SVG favicon, tonal header mode tabs, detoxed Export Drawer with single Cobalt primary CTA and bespoke artifact cards, integrated floating AI Command Dock, Archival Drafting Plate welcome screen, precision 1D Sequence Ruler, frosted glass HUDs, and dark-adaptive template cards.
+
+### Fixed
+- **StructLint (`SL009`) Metal Coordination & Polar H-Bond Clash Calibration**: added physical ionic/vdW metal radii (`_METAL_VDW`) and relaxed expected polar H-bond / metal-coordination contact distances (`6M0J` rises to Grade A `96.8/100` with 0 false catalytic Zn²⁺ clashes; `1M17` drops false polar H-bond clashes to ≤3).
+- **Scientific & Concurrency Hardening**: deduplicated `pDockQ2` interface pairs & added AF3 ligand PAE prefix slicing (`metrics.py`); prevented aromatic carbon double-counting in `CHPi`, added circular `IMHB` detection & `plddt_min` weak-π gating with `v5` cache key (`interactions.py`); fixed Kabat `icode` residue lookup & VH–VL mate SASA masking (`developability.py`); persisted `assembly_mode` & `diff_variant_path` inside `FigureSpec` with full `undo()`/`redo()` rollback (`engine.py` & MCP `compare_interactions`); added per-session `RLock`s across all 19 MCP tools (`mcp_server/server.py`); guarded pure-Python PDF parser against crafted `/Columns` OOM and uncompressed `/Contents` amplification attacks.
+- **Exporter Polish**: portable filename-only CLI footers & word-boundary wrapping in `pdf_exporter.py` and `pptx_exporter.py`; auto-scaled camera zoom & `r = 2.18` bonds in offline HTML (`html_exporter.py`).
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

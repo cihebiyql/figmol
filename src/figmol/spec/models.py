@@ -340,6 +340,8 @@ class FigureSpec(BaseModel):
     partner_resname: str | None = None
     partner_auth_seq: int | None = None
     partner_icode: str = ""
+    assembly_mode: Literal["asu", "bioassembly"] = "asu"
+    diff_variant_path: str | None = None
     numbering: Literal["auth", "label"] = "auth"
     postprocessing: PostprocessingSpec = Field(default_factory=PostprocessingSpec)
     layers: LayerStyleSpec = Field(default_factory=LayerStyleSpec)

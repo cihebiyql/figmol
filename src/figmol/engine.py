@@ -199,6 +199,7 @@ class StudioEngine:
         self._active_complex: CanonicalComplex | None = None
         self._active_superposition: dict[str, Any] | None = None
         self._active_diff: dict[str, Any] | None = None
+        self._active_paper_doc: dict[str, Any] | None = None
 
     @property
     def spec(self) -> FigureSpec:
@@ -272,6 +273,8 @@ class StudioEngine:
             partner_resname=eff_par_res,
             partner_auth_seq=eff_par_seq,
             partner_icode=eff_par_ic,
+            assembly_mode="bioassembly" if cpx.active_assembly_mode == "bioassembly" else "asu",
+            diff_variant_path=None,
             numbering="auth",
         )
         new_spec = recipe.apply_to(base, preserve_camera=False)
@@ -345,27 +348,37 @@ class StudioEngine:
         }
 
     def apply_patch(self, patch: SpecPatch) -> dict[str, Any]:
-        # Validate requested chain names against loaded complex to prevent silent AI hallucination
+        # Validate requested chain names against loaded complex without mutating caller's dict in place
+        updates = dict(patch.updates)
         if self._active_complex is not None:
             valid_chains = {c.auth_asym_id for c in self._active_complex.chains}
             for field in ("receptor_chain", "partner_chain"):
-                val = patch.updates.get(field)
+                val = updates.get(field)
                 if val is not None and val not in valid_chains:
                     raise ValueError(
                         f"Chain '{val}' does not exist in {self._active_complex.source_path.name}. "
                         f"Available chains: {sorted(valid_chains)}"
                     )
+            for list_field in ("receptor_chains", "partner_chains"):
+                lval = updates.get(list_field)
+                if isinstance(lval, list):
+                    bad = [c for c in lval if c not in valid_chains]
+                    if bad:
+                        raise ValueError(
+                            f"Chain(s) {bad} do not exist in {self._active_complex.source_path.name}. "
+                            f"Available chains: {sorted(valid_chains)}"
+                        )
             # Keep multi-chain lists in sync when user switches receptor/partner chain in the UI
-            if "receptor_chain" in patch.updates and "receptor_chains" not in patch.updates:
-                rc = patch.updates["receptor_chain"]
-                patch.updates["receptor_chains"] = [rc] if rc else []
-            if "partner_chain" in patch.updates and "partner_chains" not in patch.updates:
-                pc = patch.updates["partner_chain"]
-                patch.updates["partner_chains"] = [pc] if pc else []
-            if "partner_resname" in patch.updates and "partner_auth_seq" not in patch.updates:
-                patch.updates["partner_auth_seq"] = None
-                patch.updates["partner_icode"] = ""
-        self.history.apply_patch(patch)
+            if "receptor_chain" in updates and "receptor_chains" not in updates:
+                rc = updates["receptor_chain"]
+                updates["receptor_chains"] = [rc] if rc else []
+            if "partner_chain" in updates and "partner_chains" not in updates:
+                pc = updates["partner_chain"]
+                updates["partner_chains"] = [pc] if pc else []
+            if "partner_resname" in updates and "partner_auth_seq" not in updates:
+                updates["partner_auth_seq"] = None
+                updates["partner_icode"] = ""
+        self.history.apply_patch(SpecPatch(reason=patch.reason, updates=updates))
         return self.build_view_payload()
 
     def apply_nl_command(self, text: str) -> dict[str, Any]:
@@ -509,14 +522,20 @@ class StudioEngine:
         return res
 
     def apply_diff_3d_overlay(self, variant_path_or_id: str) -> dict[str, Any]:
-        """Compute Δ-Diff vs variant and activate 3D red-lost/green-gained tubes + ΔΔSASA surface heatmap."""
+        """Compute Δ-Diff vs variant, push to history, and activate 3D red-lost/green-gained tubes + ΔΔSASA heatmap."""
         diff_res = self.compare_with_variant(variant_path_or_id)
         self._active_diff = diff_res
+        updated = self.spec.model_copy(deep=True)
+        updated.diff_variant_path = str(diff_res.get("variant_path") or variant_path_or_id)
+        self.history.push(updated, f"Δ-Diff 3D vs {Path(updated.diff_variant_path).stem}")
         return self.build_view_payload()
 
     def clear_diff_3d_overlay(self) -> dict[str, Any]:
-        """Disable 3D Δ-Diff overlay and restore normal contact + surface coloring."""
+        """Disable 3D Δ-Diff overlay cleanly in history and restore normal contact + surface coloring."""
         self._active_diff = None
+        updated = self.spec.model_copy(deep=True)
+        updated.diff_variant_path = None
+        self.history.push(updated, "Clear Δ-Diff 3D")
         return self.build_view_payload()
 
     def switch_assembly_mode(self, mode: str) -> dict[str, Any]:
@@ -531,6 +550,8 @@ class StudioEngine:
         self._active_diff = None
         self._active_superposition = None
         updated = self.spec.model_copy(deep=True)
+        updated.assembly_mode = "bioassembly" if cpx.active_assembly_mode == "bioassembly" else "asu"
+        updated.diff_variant_path = None
         updated.receptor_chain = cpx.default_receptor_chain
         updated.receptor_chains = list(cpx.default_receptor_chains)
         updated.partner_chain = cpx.default_partner_chain
@@ -561,6 +582,106 @@ class StudioEngine:
         from figmol.compiler.pptx_exporter import export_pptx_from_engine
 
         return export_pptx_from_engine(self, figure_png_bytes=figure_png_bytes, out_path=out_path)
+
+    def export_publication_pdf(
+        self,
+        layer_3d_png: bytes | Any,
+        svg_text: str,
+        *,
+        include_sheet: bool = False,
+        out_path: Path | None = None,
+    ) -> bytes:
+        """Compile a zero-GPL native vector Publication PDF (or A4 Manuscript Review Sheet PDF)."""
+        from figmol.compiler.pdf_exporter import export_publication_pdf_from_engine
+
+        return export_publication_pdf_from_engine(
+            self, layer_3d_png=layer_3d_png, svg_text=svg_text, include_sheet=include_sheet, out_path=out_path
+        )
+
+    def list_curated_papers(self) -> list[dict[str, Any]]:
+        """Return metadata for the 5 built-in classic structural biology paper digests."""
+        from figmol.science.paper_companion import list_curated_papers_meta
+
+        active_stem = self._active_complex.source_path.stem if self._active_complex is not None else ""
+        return list_curated_papers_meta(active_stem=active_stem, cache_dir=self.store.cache_dir)
+
+    def _ground_paper_doc(self, doc: dict[str, Any]) -> dict[str, Any]:
+        from figmol.science.paper_companion import ground_paper_on_complex
+
+        cpx = self._active_complex
+        report = self._compute_interactions(self.spec, cpx) if cpx is not None else None
+        return ground_paper_on_complex(
+            pages=doc["pages"],
+            title=doc["title"],
+            source_kind=doc["source_kind"],
+            extraction_status=doc["extraction_status"],
+            extraction_notice=doc.get("extraction_notice"),
+            filename=doc.get("filename"),
+            paper_id=doc.get("paper_id"),
+            citation=doc.get("citation"),
+            doi=doc.get("doi"),
+            cpx=cpx,
+            report=report,
+            numbering=self.spec.numbering,
+            cache_dir=self.store.cache_dir,
+        )
+
+    def analyze_paper_pdf(self, pdf_bytes: bytes, filename: str = "paper.pdf") -> dict[str, Any]:
+        """Extract text from an uploaded PDF strictly in memory and ground entities/claims onto the active 3D complex."""
+        from figmol.science.paper_companion import extract_pdf_text
+
+        ext = extract_pdf_text(pdf_bytes, fallback_title=Path(filename).stem)
+        doc = {
+            "source_kind": "pdf",
+            "title": ext.title,
+            "filename": filename,
+            "extraction_status": ext.status,
+            "extraction_notice": ext.notice,
+            "pages": ext.pages,
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def analyze_paper_text(self, text: str, title: str = "Paper Excerpt") -> dict[str, Any]:
+        """Extract PDB IDs, residues, mutations, and interaction claims from pasted text and ground on 3D complex."""
+        clean = text.strip()
+        if not clean:
+            raise ValueError("Paper text is empty.")
+        if len(clean) > 2_000_000:
+            raise ValueError("Paper text exceeds 2 MB limit.")
+        doc = {
+            "source_kind": "text",
+            "title": title.strip() or "Paper Excerpt",
+            "extraction_status": "ok",
+            "pages": [clean],
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def open_curated_paper(self, paper_id: str, open_structure: bool = True) -> dict[str, Any]:
+        """Load one of the curated classic papers and (optionally) open its bundled CC0 PDB structure."""
+        from figmol.science.paper_companion import get_curated_paper
+
+        p = get_curated_paper(paper_id)
+        if open_structure:
+            self.open_structure(p["pdb_id"], template_id=p.get("default_template"))
+        doc = {
+            "source_kind": "curated",
+            "paper_id": p["paper_id"],
+            "title": p["title"],
+            "citation": p["citation"],
+            "doi": p["doi"],
+            "extraction_status": "curated",
+            "pages": p["pages"],
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def reground_active_paper(self) -> dict[str, Any] | None:
+        """Re-ground the currently open paper document against the latest active structure/chains/numbering."""
+        if self._active_paper_doc is None:
+            return None
+        return self._ground_paper_doc(self._active_paper_doc)
 
     def lint_active_structure(self, clash_overlap_threshold: float = 0.40) -> dict[str, Any]:
         """Run zero-GPL StructLint checkup (SARIF + JSON) on the currently loaded structure."""
@@ -636,13 +757,41 @@ class StudioEngine:
     def _sync_active_complex_to_spec(self) -> None:
         spec = self.spec
         if not spec.structures:
+            self._active_complex = None
+            self._active_diff = None
+            self._active_superposition = None
             return
         target_path = spec.structures[0].path
-        if self._active_complex is None or str(self._active_complex.source_path) != target_path:
+        target_asm = getattr(spec, "assembly_mode", "asu") or "asu"
+        if (
+            self._active_complex is None
+            or str(self._active_complex.source_path) != target_path
+            or self._active_complex.active_assembly_mode != target_asm
+        ):
             try:
-                self._active_complex = self.store.load(target_path)
+                self._active_complex = self.store.load(target_path, assembly_mode=target_asm)
             except Exception:
                 pass
+        # Sync Δ-Diff state cleanly with spec history
+        diff_var = getattr(spec, "diff_variant_path", None)
+        if not diff_var:
+            self._active_diff = None
+        elif self._active_diff is None or self._active_diff.get("variant_path") != diff_var:
+            try:
+                self._active_diff = self.compare_with_variant(diff_var)
+            except Exception:
+                self._active_diff = None
+        # Sync superposition state cleanly with spec.structures (never poison cached store objects)
+        mob_binding = next((b for b in spec.structures if b.role == "comparison"), None)
+        if mob_binding is None:
+            self._active_superposition = None
+        elif self._active_complex is not None and (
+            self._active_superposition is None or self._active_superposition.get("mobile_name") != Path(mob_binding.path).stem
+        ):
+            try:
+                self._active_superposition = self.store.superpose_onto_primary(self._active_complex, mob_binding.path)
+            except Exception:
+                self._active_superposition = None
 
     def undo(self) -> dict[str, Any]:
         self.history.undo()
@@ -1010,8 +1159,34 @@ class StudioEngine:
             raise RuntimeError("Open a reference structure before superposing a second structure.")
         sup = self.store.superpose_onto_primary(self._active_complex, mobile_path_or_id)
         self._active_superposition = sup
-        self._active_complex.superposition_info = sup
-        return self.apply_template("T4_epitope_superposition", preserve_camera=False)
+        # Record comparison binding in FigureSpec (NEVER mutate cached CanonicalComplex in StructureStore!)
+        mob_resolved = str(self.store.resolve_source(mobile_path_or_id))
+        base = self.spec.model_copy(deep=True)
+        base.structures = [b for b in base.structures if b.role != "comparison"] + [
+            StructureBinding(
+                id="mobile",
+                path=mob_resolved,
+                role="comparison",
+                label=Path(mob_resolved).stem,
+                align_chain=sup.get("mobile_chain"),
+            )
+        ]
+        recipe = self.templates.get("T4_epitope_superposition")
+        updated = recipe.apply_to(base, preserve_camera=False)
+        report = self._compute_interactions(updated, self._active_complex)
+        inset_cam, overview_cam = compute_optimal_cameras(
+            self._active_complex,
+            report,
+            receptor_chain=updated.receptor_chain,
+            partner_chain=updated.partner_chain,
+            partner_resname=updated.partner_resname,
+            receptor_chains=updated.receptor_chains or None,
+            partner_chains=updated.partner_chains or None,
+        )
+        updated.camera = inset_cam
+        updated.overview_camera = overview_cam
+        self.history.push(updated, f"Superpose {Path(mob_resolved).stem}")
+        return self.build_view_payload()
 
     def write_reproducibility_assets(
         self,

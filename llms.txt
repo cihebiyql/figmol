@@ -1,6 +1,6 @@
 # FigMOL
 
-> Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, 3D red-lost/green-gained `Δ-Diff` + `ΔΔSASA` overlays, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), zero-GPL Studio workbench (StructLint, Developability, Peptide-to-CoFold), editable PowerPoint (`.pptx`) & 360° turntable video (`.webm`) export, and an 18-tool Model Context Protocol (MCP) server.
+> Open-source (MIT), local-first PyMOL alternative for publication-grade protein, peptide, and ligand structure visualization, co-registered 3D+2D editable vector interaction diagrams, zero-GPL journal Vector PDF & A4 Manuscript Review Sheet export, an integrated Paper PDF ↔ 3D Structure Companion & Live Fact-Checker, 3D red-lost/green-gained `Δ-Diff` + `ΔΔSASA` overlays, AlphaFold 3 / Boltz-2 batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), zero-GPL Studio workbench (StructLint, Developability, Peptide-to-CoFold), editable PowerPoint (`.pptx`) & 360° turntable video (`.webm`) export, and a 19-tool Model Context Protocol (MCP) server.
 
 - Repository: https://github.com/cihebiyql/figmol
 - PyPI package: https://pypi.org/project/figmol/ (`pip install figmol` / `uvx figmol`)
@@ -12,11 +12,12 @@
 - **Direct Surface, Biological Assembly & PyMOL/ChimeraX Controls**: 8 receptor representations (`cartoon`, `cartoon_surface`, `surface`, `surface_esp`, `surface_hydrophobicity`, `surface_interface` (buried ΔSASA binding footprint), `surface_bfactor` (B-factor / pLDDT), `spacefill`), `ASU` vs `BioAssembly 1` crystallographic oligomer toggle (`gemmi.make_assembly`), `molecular` vs `gaussian` surface toggle, ChimeraX 4-preset lighting (`Soft AO / Studio / Flat / Goodsell`), live 60fps opacity/slab/fog/outline sliders, orthographic/perspective camera, cohesive dark/light 3D+2D mode, automatic multi-chain Fab H+L antibody / PROTAC ternary / protein–DNA/RNA pairing with clickable CDR1/2/3 loop focus, live 3D atom hover HUD, weightless residue micro-action capsule, 3D free 2-point distance measurement, `within R Å` selection manager, 2-structure Cα `align` superposition, manual camera pose preservation, visual thumbnail scene bookmarks persisted in YAML, 100% EN/ZH bilingual UI, and one-click 2× HD screenshot to clipboard.
 - **3D `Δ-Diff` & Zero-GPL Studio Workbench**: 3D red-lost / green-gained differential contact tubes + diverging `ΔΔSASA` surface heatmap, SARIF v2.1.0 `StructLint` & `StructFixer` (right-handed CORN-rule L/D chirality verified), green-light Developability (Static SASA + TAP PSH/PPC/PNC; patented SAP avoided), and Peptide-to-CoFold compiler (Boltz-2 YAML, Protenix-v1 JSON, AF3 JSON, HELM, BILN, CRO CSV).
 - **Interaction & Quantification Engine**: Stress-tested 121/121 PASS across real RCSB PDB complexes. Altloc-deduplicated, antibody `icode`-aware, embedded mmCIF `_chem_comp_bond` / optional CCD chemistry, hybridization lone-pair cone geometry (or Baker–Hubbard explicit-H when H present), minimum heavy-atom pair salt bridges, multi-chain metal coordination, asymmetric halogen σ-hole (`≥140°`), bifurcated water bridges (`72°–155°`), π–π / cation–π / CH–π / S–π / amide–π, vectorized Shrake–Rupley `ΔSASA`, Dunbrack 2025 `ipSAE`, `LIS`, `pDockQ2`, Fab/VHH/scFv CDR1/2/3, and cyclic peptide exposed-NH permeability radar.
-- **Outputs**: Native editable 16:9 PowerPoint (`.pptx`, zero external deps, with Table S1 + Methods speaker notes + optional Δ-Diff slide), local 360° turntable video (`.webm`), Supplementary Table S1 (CSV / TSV / Markdown), 300/600 DPI composite PNG + transparent 3D PNG + co-registered editable vector SVG + declarative YAML recipe + MolViewSpec v1.8 JSON + synced paper Methods text + 44 KB zero-CDN standalone offline interactive HTML + PyMOL (`.pml`) / ChimeraX (`.cxc`) escape hatches.
+- **Paper PDF ↔ 3D Companion**: In-memory pure-Python PDF text/CMap extractor + native browser PDF split view + structural claim & mutation verification with automatic consensus numbering-offset detection (e.g. EGFR `T790M → Thr766 Δ-24`) + 5 bundled classic structural biology paper digests (`1M17`, `6M0J`, `5O45`, `1CWA`, `7C8V`).
+- **Outputs**: Exact physical `mm → pt` Vector PDF & multi-page A4 Manuscript Review Sheet PDF (pure-Python zero-GPL PDF 1.4 with `/ToUnicode` Symbol CMap, selectable vector Table S1 & Methods), native editable 16:9 PowerPoint (`.pptx`, zero external deps, with Table S1 + Methods speaker notes + optional Δ-Diff slide), local 360° turntable video (`.webm`), Supplementary Table S1 (CSV / TSV / Markdown), 300/600 DPI composite PNG + transparent 3D PNG + co-registered editable vector SVG + declarative YAML recipe + MolViewSpec v1.8 JSON + synced paper Methods text + 44 KB zero-CDN standalone offline interactive HTML + PyMOL (`.pml`) / ChimeraX (`.cxc`) escape hatches.
 
 ## CLI Commands
 - `figmol open [structure] [--template ID] [--compare 2nd] [--assembly asu|bioassembly] [--app] [--offline]`
-- `figmol render <structure> [--template ID] [--assembly asu|bioassembly] [--dpi 300|600] [--ask "..."] [--html] [--pptx] [--escape-hatches] -o <dir>`
+- `figmol render <structure> [--template ID] [--assembly asu|bioassembly] [--dpi 300|600] [--ask "..."] [--pdf] [--pdf-sheet] [--html] [--pptx] [--escape-hatches] -o <dir>`
 - `figmol triage <folder> [--anchors Tyr56,Met769] [-o <dir>]`
 - `figmol contacts <structure> [--fmt markdown|csv|tsv] [-o <file>]`
 - `figmol lint <structure> [--sarif <file>]`
@@ -29,8 +30,8 @@
 - `figmol mcp serve [--transport stdio|streamable-http]`
 - `figmol mcp install <workbuddy|claude-desktop|claude-code|cursor>`
 
-## 18 MCP Tools (`figmol-mcp`)
-`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `export_contacts_table`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`, `lint_structure`, `compare_interactions`, `assess_developability`, `compile_peptide_cofold`, `export_pptx_slide`.
+## 19 MCP Tools (`figmol-mcp`)
+`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `export_contacts_table`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`, `lint_structure`, `compare_interactions`, `assess_developability`, `compile_peptide_cofold`, `export_pptx_slide`, `export_publication_pdf`.
 
 ## Key Documentation
 - [README.md](https://github.com/cihebiyql/figmol/blob/main/README.md)

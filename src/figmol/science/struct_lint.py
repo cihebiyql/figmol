@@ -20,6 +20,7 @@ from scipy.spatial import cKDTree
 
 from figmol.science.ccd_chemistry import build_rdkit_mol_with_ccd
 from figmol.science.structure import (
+    METALS,
     SOLVENT_AND_BUFFERS,
     STANDARD_AA,
     VDW_RADII,
@@ -27,6 +28,12 @@ from figmol.science.structure import (
     StructureStore,
     select_primary_atoms,
 )
+
+_METAL_VDW: dict[str, float] = {
+    "ZN": 1.39, "MG": 1.30, "CA": 1.40, "FE": 1.32, "MN": 1.35, "CU": 1.40, "NI": 1.35, "CO": 1.35,
+}
+for _m in METALS:
+    _METAL_VDW.setdefault(_m, 1.40)
 
 # Expected heavy atom counts for canonical 20 L-amino acids (excluding terminal OXT)
 EXPECTED_HEAVY_ATOMS: dict[str, set[str]] = {
@@ -186,7 +193,7 @@ def lint_structure(
     # Collect heavy atoms for clash detection & walk polymer chains for backbone/dihedral/missing-atom audits
     atom_coords: list[list[float]] = []
     atom_radii: list[float] = []
-    atom_meta: list[tuple[str, int, str, str, str, int]] = []  # (chain, seq, icode, resname, atom_name, poly_index)
+    atom_meta: list[tuple[str, int, str, str, str, str, int]] = []  # (chain, seq, icode, resname, atom_name, element, poly_index)
 
     for ch in model:
         poly = list(ch.get_polymer())
@@ -353,8 +360,8 @@ def lint_structure(
             for a in prim:
                 el = a.element.name.upper()
                 atom_coords.append([a.pos.x, a.pos.y, a.pos.z])
-                atom_radii.append(VDW_RADII.get(el, 1.70))
-                atom_meta.append((ch.name, int(r.seqid.num), ic_r, r.name, a.name, pidx))
+                atom_radii.append(_METAL_VDW.get(el, VDW_RADII.get(el, 1.70)))
+                atom_meta.append((ch.name, int(r.seqid.num), ic_r, r.name, a.name, el, pidx))
 
             # PoseBusters-style ligand sanitization & valence check
             if pidx == -100 and r.name not in SOLVENT_AND_BUFFERS and len(prim) >= 5:
@@ -424,8 +431,8 @@ def lint_structure(
         clash_list: list[tuple[float, int, int, float]] = []
         for i_idx, j_idx in pairs:
             i, j = int(i_idx), int(j_idx)
-            ci, si, ici, ri, ai, pi = atom_meta[i]
-            cj, sj, icj, rj, aj, pj = atom_meta[j]
+            ci, si, ici, ri, ai, eli, pi = atom_meta[i]
+            cj, sj, icj, rj, aj, elj, pj = atom_meta[j]
             # Include insertion code (ici == icj) so antibody CDR-H3 H100 vs H100A clashes are NEVER silently dropped!
             if ci == cj and si == sj and ici == icj:
                 continue
@@ -437,19 +444,26 @@ def lint_structure(
             if ai == "SG" and aj == "SG" and ri == "CYS" and rj == "CYS":
                 continue
             d = float(np.linalg.norm(pts[i] - pts[j]))
+            # Exclude physical catalytic/structural metal coordination bonds (Zn2+/Mg2+/Fe2+...N/O/S >= 1.65 A)
+            if (eli in METALS and elj in {"N", "O", "S"} and d >= 1.65) or (
+                elj in METALS and eli in {"N", "O", "S"} and d >= 1.65
+            ):
+                continue
+            # Polar H-bond / salt-bridge tolerance: valid N/O...N/O H-bonds at 2.45-2.70 A are NOT steric clashes!
+            eff_thresh = max(clash_overlap_threshold, 0.75) if (eli in {"N", "O"} and elj in {"N", "O"} and d >= 2.25) else clash_overlap_threshold
             overlap = float(rads[i] + rads[j] - d)
-            if overlap >= clash_overlap_threshold:
+            if overlap >= eff_thresh:
                 clash_list.append((overlap, i, j, d))
 
         clash_list.sort(key=lambda t: -t[0])
         stats["steric_clashes"] = len(clash_list)
         stats["heavy_atom_clash_per_1k"] = round((len(clash_list) / max(1, len(atom_coords))) * 1000.0, 2)
         stats["clashscore"] = stats["heavy_atom_clash_per_1k"]  # Heavy-atom clash/1k (note: without Reduce explicit H)
-        stats["clashscore_note"] = "Heavy-atom Bondi vdW clashes per 1,000 heavy atoms (not full all-atom MolProbity Reduce clashscore)"
+        stats["clashscore_note"] = "Heavy-atom Bondi vdW clashes per 1,000 heavy atoms (polar H-bonds & metal coordination excluded)"
         stats["ramachandran_note"] = "Coarse Richardson-inspired rectangular zone classifier"
         for ov, i, j, d in clash_list[:35]:
-            ci, si, ici, ri, ai, _ = atom_meta[i]
-            cj, sj, icj, rj, aj, _ = atom_meta[j]
+            ci, si, ici, ri, ai, _, _ = atom_meta[i]
+            cj, sj, icj, rj, aj, _, _ = atom_meta[j]
             mid = [round(float(0.5 * (pts[i][k] + pts[j][k])), 3) for k in range(3)]
             diags.append(
                 LintDiagnostic(

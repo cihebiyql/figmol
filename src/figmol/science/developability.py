@@ -218,9 +218,15 @@ def assess_developability(
             if r["chain"] == chain_id:
                 interface_seqs.add((int(r["auth_seq_id"]), str(r.get("icode") or "").strip()))
 
-    # Compute per-residue SASA strictly in THERAPEUTIC ENTITY context (target chain + its own glycans/ligands,
-    # EXCLUDING antigen/receptor partner!) so paratope PTM hotspots (e.g. CDR deamidation) are NEVER masked by bound antigen!
-    # Also compute bound-complex SASA as a separate informational field (`complex_sasa_a2`).
+    # Compute per-residue SASA strictly in THERAPEUTIC ENTITY context (target chain + paired Fab VH/VL mate if antibody,
+    # EXCLUDING antigen/receptor partner!) so paratope PTM hotspots aren't masked by antigen while buried VH-VL interfaces
+    # don't produce false-positive exposed hydrophobic patches!
+    entity_chain_ids: set[str] = {chain_id}
+    if chosen_ch_summary is not None and chosen_ch_summary.role in ("antibody_vh", "antibody_vl"):
+        mate_role = "antibody_vl" if chosen_ch_summary.role == "antibody_vh" else "antibody_vh"
+        for ch_s in cpx.chains:
+            if ch_s.role == mate_role:
+                entity_chain_ids.add(ch_s.auth_asym_id)
     entity_coords_list: list[list[float]] = []
     entity_radii_list: list[float] = []
     complex_coords_list: list[list[float]] = []
@@ -234,7 +240,7 @@ def assess_developability(
                 rad = VDW_RADII.get(a_all.element.name.upper(), 1.70)
                 complex_coords_list.append(pt)
                 complex_radii_list.append(rad)
-                if ch_all.name == chain_id:
+                if ch_all.name in entity_chain_ids:
                     entity_coords_list.append(pt)
                     entity_radii_list.append(rad)
 
@@ -294,9 +300,9 @@ def assess_developability(
     is_cyc_chain = bool(chosen_ch_summary and chosen_ch_summary.is_cyclic)
     phys = compute_sequence_physicochem(seq_str, disulfide_cys_count=len(disulf_cys_seqs), is_cyclic=is_cyc_chain)
 
-    # 1. Chemical Liability / PTM Hotspot Scan cross-referenced with 3D SASA & Interface status
+    # 1. Chemical Liability / PTM Hotspot Scan cross-referenced with 3D SASA & Interface status (icode-safe!)
     liabilities: list[dict[str, Any]] = []
-    res_liability_sev: dict[int, float] = {}
+    res_liability_sev: dict[tuple[int, str], float] = {}
 
     def _add_liab(idx: int, kind: str, motif: str, base_sev: str, note: str, key_sub: str) -> None:
         e = res_entries[idx]
@@ -304,7 +310,8 @@ def assess_developability(
         # Buried chemical liabilities are downgraded to low risk; exposed ones stay high/medium
         sev = base_sev if exposed else "low"
         sev_num = {"high": 0.9, "medium": 0.55, "low": 0.25}[sev]
-        res_liability_sev[e["auth_seq_id"]] = max(res_liability_sev.get(e["auth_seq_id"], 0.0), sev_num)
+        rk_l = (int(e["auth_seq_id"]), str(e.get("icode") or "").strip())
+        res_liability_sev[rk_l] = max(res_liability_sev.get(rk_l, 0.0), sev_num)
         liabilities.append(
             {
                 "kind": kind,
@@ -373,7 +380,7 @@ def assess_developability(
     psh_total = 0.0
     ppc_total = 0.0
     pnc_total = 0.0
-    per_res_patch: dict[int, tuple[float, float]] = {}
+    per_res_patch: dict[tuple[int, str], tuple[float, float]] = {}
 
     if len(exposed_entries) >= 2:
         pts = np.array([e["coord"] for e in exposed_entries], dtype=float)
@@ -403,18 +410,19 @@ def assess_developability(
                     cneg = (abs(qi) * abs(qj)) / d
                     local_q -= cneg
                     pnc_total += 0.5 * cneg
-            per_res_patch[ei["auth_seq_id"]] = (round(local_h, 2), round(local_q, 2))
+            per_res_patch[(int(ei["auth_seq_id"]), str(ei.get("icode") or "").strip())] = (round(local_h, 2), round(local_q, 2))
 
     # Charge symmetry product proxy
     net_pos = sum(1 for e in exposed_entries if e["charge"] > 0)
     net_neg = sum(1 for e in exposed_entries if e["charge"] < 0)
     sfvcsp_proxy = round(float((net_pos - net_neg) * (net_pos + net_neg)) / max(1, len(exposed_entries)), 2)
 
-    # 3. 3D Surface Risk Heatmap payload (for Mol* color projection)
+    # 3. 3D Surface Risk Heatmap payload (for Mol* color projection, Kabat icode-safe!)
     heatmap_residues: list[dict[str, Any]] = []
     for e in res_entries:
-        lh, lq = per_res_patch.get(e["auth_seq_id"], (0.0, 0.0))
-        lsev = res_liability_sev.get(e["auth_seq_id"], 0.0)
+        rk_e = (int(e["auth_seq_id"]), str(e.get("icode") or "").strip())
+        lh, lq = per_res_patch.get(rk_e, (0.0, 0.0))
+        lsev = res_liability_sev.get(rk_e, 0.0)
         h_norm = min(1.0, lh / 8.0)
         q_norm = min(1.0, abs(lq) / 2.0)
         risk = round(max(lsev, 0.7 * h_norm + 0.3 * q_norm), 2)
@@ -422,6 +430,7 @@ def assess_developability(
             {
                 "chain": e["chain"],
                 "auth_seq_id": e["auth_seq_id"],
+                "icode": rk_e[1],
                 "resname": e["resname"],
                 "sasa_a2": e["sasa_a2"],
                 "in_interface": e["in_interface"],
@@ -434,7 +443,7 @@ def assess_developability(
         )
 
     high_risk_residues = [
-        f"{r['chain']}:{r['auth_seq_id']}" for r in heatmap_residues if r["risk_score"] >= 0.55
+        f"{r['chain']}:{r['auth_seq_id']}{r['icode']}" for r in heatmap_residues if r["risk_score"] >= 0.55
     ][:30]
 
     # 4. Small-molecule / ligand ADMET descriptors via RDKit if partner is a ligand

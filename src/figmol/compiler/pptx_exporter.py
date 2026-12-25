@@ -317,7 +317,26 @@ def build_editable_pptx_bytes(
         ),
     ]
     tbl_headers = ["Type", "Partner", "Atom", "Receptor", "Atom", "Dist (Å)", "Angles (°)", "ΔSASA (Å²)", "Evidence"]
-    tbl_rows = contacts_rows[:14] if contacts_rows else [["—", "No interface contacts detected", "—", "—", "—", "—", "—", "—", "—"]]
+    shown_rows = contacts_rows[:12] if contacts_rows else [["—", "No interface contacts detected", "—", "—", "—", "—", "—", "—", "—"]]
+    trunc_note = (
+        f"Showing top {len(shown_rows)} of {len(contacts_rows)} contacts · Full table available via CSV / Markdown / A4 PDF Sheet."
+        if len(contacts_rows) > len(shown_rows)
+        else "Native editable PowerPoint table synchronized with FigMOL detection thresholds."
+    )
+    s2_shapes[1] = _textbox_xml(
+        3,
+        "TableTitle",
+        _in(0.45),
+        _in(0.18),
+        _in(12.4),
+        _in(0.55),
+        [
+            (f"Supplementary Table S1 — Interface Contacts ({title})", 1700, True, "0F172A"),
+            (trunc_note, 950, False, "475569"),
+        ],
+        pad_lr=0,
+        pad_tb=0,
+    )
     s2_shapes.append(
         _table_xml(
             4,
@@ -325,23 +344,28 @@ def build_editable_pptx_bytes(
             _in(0.45),
             _in(0.84),
             _in(12.43),
-            _in(4.55),
+            _in(4.35),
             tbl_headers,
-            tbl_rows,
+            shown_rows,
             [1.1, 1.3, 0.9, 1.3, 0.9, 0.85, 1.25, 0.95, 1.15],
         )
     )
+    # Trim Methods on a clean word boundary so sentences never cut mid-word
+    m_clip = methods_text
+    if len(m_clip) > 520:
+        cut = m_clip[:520].rsplit(" ", 1)[0]
+        m_clip = cut + "… (full Methods in Slide 1 Speaker Notes)"
     s2_shapes.append(
         _textbox_xml(
             5,
             "MethodsBox",
             _in(0.45),
-            _in(5.52),
+            _in(5.45),
             _in(12.43),
-            _in(1.68),
+            _in(1.75),
             [
                 ("Publication Methods & Reproducibility", 1000, True, "0F172A"),
-                (methods_text[:540] + ("…" if len(methods_text) > 540 else ""), 850, False, "334155"),
+                (m_clip, 840, False, "334155"),
                 (f"CLI: {equivalent_cli}", 800, False, "0284C7"),
             ],
             fill_hex="F8FAFC",
@@ -675,7 +699,7 @@ def export_pptx_from_engine(
     methods = generate_methods_snippet(
         spec, cpx, report, superposition_info=engine._active_superposition, active_diff=active_diff
     )
-    cli_cmd = engine.build_equivalent_cli()
+    cli_cmd = engine.build_equivalent_cli().replace(str(cpx.source_path), cpx.source_path.name)
     bg_hex = (spec.postprocessing.background or "#FFFFFF").lstrip("#")
     dark_mode = False
     if len(bg_hex) == 6:
@@ -697,7 +721,9 @@ def export_pptx_from_engine(
     elif isinstance(cm.get("iptm"), (int, float)):
         kpis.append(("ipTM", f"{float(cm['iptm']):.2f}"))
     else:
-        kpis.append(("Partner", f"{report.partner_chain or '?'}:{report.partner_resname or cpx.partner_kind}"))
+        short_kind = {"cyclic_peptide": "Cyclic", "peptide": "Peptide", "protein": "PPI", "nucleic": "NA", "ligand": "Lig"}.get(cpx.partner_kind, cpx.partner_kind[:7])
+        short_par = report.partner_resname[:6] if report.partner_resname else short_kind
+        kpis.append(("Partner", f"{report.partner_chain or '?'}:{short_par}"))
 
     contacts_rows: list[list[str]] = []
     for c in report.contacts[:14]:

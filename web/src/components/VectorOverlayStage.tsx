@@ -263,19 +263,19 @@ export const InteractiveLabelOverlay = React.memo(function InteractiveLabelOverl
                 y={ly - p.bh / 2}
                 width={p.bw}
                 height={p.bh}
-                rx={5}
-                fill={darkCanvas ? 'rgba(15,23,42,0.90)' : 'rgba(255,255,255,0.95)'}
+                rx={6}
+                fill={darkCanvas ? 'rgba(13,20,34,0.92)' : 'rgba(255,255,255,0.95)'}
                 stroke={p.accent}
-                strokeWidth={1.25}
+                strokeWidth={1.15}
               />
               <text
                 x={lx}
                 y={ly + 4}
                 textAnchor="middle"
-                fontFamily="Arial, Helvetica, sans-serif"
+                fontFamily="Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
                 fontSize={11.5}
                 fontWeight={700}
-                fill={darkCanvas ? '#F1F5F9' : '#0F172A'}
+                fill={darkCanvas ? '#EDF2F9' : '#141518'}
               >
                 {p.text}
               </text>
@@ -288,7 +288,7 @@ export const InteractiveLabelOverlay = React.memo(function InteractiveLabelOverl
                     onHideLabel(p.id);
                   }}
                 >
-                  <circle cx={lx + p.bw / 2} cy={ly - p.bh / 2} r={7} fill="#0F172A" stroke="#FFFFFF" strokeWidth={1} />
+                  <circle cx={lx + p.bw / 2} cy={ly - p.bh / 2} r={7} fill="#141518" stroke="#FFFFFF" strokeWidth={1} />
                   <text x={lx + p.bw / 2} y={ly - p.bh / 2 + 3.2} textAnchor="middle" fontSize={9.5} fontWeight={700} fill="#FFFFFF">
                     ×
                   </text>
@@ -312,19 +312,20 @@ export const InteractiveLabelOverlay = React.memo(function InteractiveLabelOverl
               y={my - 10}
               width={bw}
               height={20}
-              rx={4}
-              fill={darkCanvas ? 'rgba(15,23,42,0.9)' : '#FFF1F2'}
-              stroke={m.color || '#E11D48'}
-              strokeWidth={1.3}
+              rx={5}
+              fill={darkCanvas ? 'rgba(13,20,34,0.92)' : '#FFF1F4'}
+              stroke={m.color || '#C21E43'}
+              strokeWidth={1.2}
             />
             <text
               x={mx}
               y={my + 3.5}
               textAnchor="middle"
-              fontFamily="Arial, Helvetica, sans-serif"
+              fontFamily="Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+              style={{ fontVariantNumeric: 'tabular-nums' }}
               fontSize={11}
               fontWeight={700}
-              fill={darkCanvas ? '#FDA4AF' : m.color || '#E11D48'}
+              fill={darkCanvas ? '#FB7185' : m.color || '#C21E43'}
             >
               {txt}
             </text>
@@ -338,18 +339,19 @@ export const InteractiveLabelOverlay = React.memo(function InteractiveLabelOverl
             y1={canvasHeight - 16}
             x2={canvasWidth - 16}
             y2={canvasHeight - 16}
-            stroke={darkCanvas ? '#E2E8F0' : '#0F172A'}
-            strokeWidth={2.2}
+            stroke={darkCanvas ? '#EDF2F9' : '#141518'}
+            strokeWidth={2}
             strokeLinecap="round"
           />
           <text
             x={canvasWidth - 16 - scaleLenPx / 2}
             y={canvasHeight - 22}
             textAnchor="middle"
-            fontFamily="Arial, Helvetica, sans-serif"
+            fontFamily="Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+            style={{ fontVariantNumeric: 'tabular-nums' }}
             fontSize={10.5}
             fontWeight={700}
-            fill={darkCanvas ? '#E2E8F0' : '#0F172A'}
+            fill={darkCanvas ? '#EDF2F9' : '#141518'}
           >
             {scaleAng} Å
           </text>

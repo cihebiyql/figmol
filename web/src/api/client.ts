@@ -1,4 +1,4 @@
-import { StudioStatePayload, TriageResponse } from '../types/studio';
+import { CuratedPaperItem, PaperAnalysisResult, StudioStatePayload, TriageResponse } from '../types/studio';
 
 function getSessionToken(): string {
   const meta = document.querySelector('meta[name="figmol-token"]');
@@ -200,6 +200,46 @@ export const studioApi = {
     if (!resp.ok) throw new Error(await resp.text());
     return await resp.blob();
   },
+  exportPdf: async (body: {
+    layer_3d_png_base64: string;
+    svg: string;
+    stem?: string;
+    include_sheet?: boolean;
+  }): Promise<Blob> => {
+    const resp = await fetch('/api/export-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.blob();
+  },
+  listCuratedPapers: () => apiJson<{ papers: CuratedPaperItem[] }>('/api/paper/curated'),
+  openCuratedPaper: (paper_id: string, open_structure = true) =>
+    apiJson<{ paper: PaperAnalysisResult; state?: StudioStatePayload | null }>(
+      `/api/paper/curated/${encodeURIComponent(paper_id)}`,
+      { method: 'POST', body: JSON.stringify({ open_structure }) },
+    ),
+  analyzePaperPdf: async (file: File): Promise<PaperAnalysisResult> => {
+    const resp = await fetch('/api/paper/analyze-pdf', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-FigMOL-Filename': encodeURIComponent(file.name || 'paper.pdf'),
+        ...authHeaders(),
+      },
+      body: file,
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return (await resp.json()) as PaperAnalysisResult;
+  },
+  analyzePaperText: (text: string, title = 'Paper Excerpt') =>
+    apiJson<PaperAnalysisResult>('/api/paper/analyze-text', {
+      method: 'POST',
+      body: JSON.stringify({ text, title }),
+    }),
+  regroundPaper: () =>
+    apiJson<{ active: boolean; paper?: PaperAnalysisResult | null }>('/api/paper/reground', { method: 'POST' }),
   updateLayout2dOverride: (node_id: string, x: number, y: number) =>
     apiJson<StudioStatePayload>('/api/layout2d-override', { method: 'POST', body: JSON.stringify({ node_id, x, y }) }),
   importLayout2dOverrides: (overrides: Record<string, { x: number; y: number }>) =>

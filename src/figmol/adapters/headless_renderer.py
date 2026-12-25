@@ -164,6 +164,8 @@ class HeadlessRenderer:
         dpi_override: int | None = None,
         include_escape_hatches: bool = False,
         generate_preview: bool = True,
+        include_pdf: bool = False,
+        include_sheet_pdf: bool = False,
     ) -> dict[str, Any]:
         """Render publication 4-piece bundle: composite PNG, transparent 3D PNG, editable SVG, YAML/MVSJ/Methods."""
         if self.engine.active_complex is None:
@@ -296,6 +298,19 @@ class HeadlessRenderer:
         repro = self.engine.write_reproducibility_assets(
             safe_dir, stem=safe_stem, dpi_override=dpi, include_escape_hatches=include_escape_hatches
         )
+
+        # 6. Optional zero-GPL native vector Publication PDF & A4 Manuscript Sheet PDF (0 extra WebGL frames!)
+        pdf_paths: dict[str, str] = {}
+        if include_pdf or include_sheet_pdf:
+            if include_pdf:
+                pdf_p = safe_child_path(safe_dir, f"{safe_stem}.pdf")
+                self.engine.export_publication_pdf(layer_3d, svg_text, include_sheet=False, out_path=pdf_p)
+                pdf_paths["publication_pdf"] = str(pdf_p)
+            if include_sheet_pdf:
+                sheet_p = safe_child_path(safe_dir, f"{safe_stem}_sheet.pdf")
+                self.engine.export_publication_pdf(layer_3d, svg_text, include_sheet=True, out_path=sheet_p)
+                pdf_paths["manuscript_sheet_pdf"] = str(sheet_p)
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
@@ -303,6 +318,7 @@ class HeadlessRenderer:
             "transparent_3d_png": str(path_3d),
             "annotations_svg": str(path_svg),
             "preview_png": preview_path,
+            **pdf_paths,
             **repro,
             "width_px": total_w,
             "height_px": total_h,
