@@ -24,6 +24,7 @@ from figmol.engine import StudioEngine
 from figmol.science.batch_triage import (
     _composite_triage_score,
     _safe_bool,
+    _SidecarLayerIndex,
     export_triage_csv,
     sanitize_csv_cell,
     triage_folder,
@@ -273,6 +274,17 @@ def test_adversarial_sidecar_collisions_overlay_merge_qc_fdr_and_csv_exporters(t
     # Conflicting duplicate `dup_pose` MUST be dropped rather than silently attaching wrong Kd!
     c_dup = by_rel["dup_pose.cif"]
     assert c_dup["assay_feedback"] is None
+
+    # Claude Final Sign-Off P1-A: identical sidecar rows carrying NaN floats MUST NOT trigger false ambiguity drops!
+    nan_warnings: list[dict[str, str]] = []
+    nan_idx = _SidecarLayerIndex("assay_base", nan_warnings)
+    nan_rec_1 = {"candidate_id": "nan_hit", "kd_nm": float("nan"), "ic50_nm": 14.2}
+    nan_rec_2 = {"candidate_id": "nan_hit", "kd_nm": float("nan"), "ic50_nm": 14.2}
+    nan_idx.add_record("nan_hit", nan_rec_1, tmp_path, tmp_path, "a.json")
+    nan_idx.add_record("nan_hit", nan_rec_2, tmp_path, tmp_path, "b.json")
+    assert nan_idx.ambiguous_rel == set() and nan_idx.ambiguous_dir == set() and nan_idx.ambiguous_stem == set()
+    assert not nan_warnings
+    assert nan_idx.rel_map["nan_hit"]["ic50_nm"] == 14.2
 
     # Finite-safe scoring & boolean coercion (Codex #13)
     assert _safe_bool(float("nan")) is None

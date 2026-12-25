@@ -210,6 +210,8 @@ export function StudioApp() {
   const mvsLoadingRef = useRef<boolean>(false);
   const camSyncTimerRef = useRef<number | null>(null);
   const visibleTriageRef = useRef<TriageCandidate[] | null>(null);
+  const activeCandPathRef = useRef<string | null>(null);
+  activeCandPathRef.current = activeCandPath;
 
   const t = STRINGS[lang];
 
@@ -496,15 +498,15 @@ export function StudioApp() {
         } else if ((e.key.toLowerCase() === 'j' || e.key.toLowerCase() === 'k') && triageData?.candidates.length) {
           const list = visibleTriageRef.current !== null ? visibleTriageRef.current : triageData.candidates;
           if (!list.length) return;
-          const curIdx = list.findIndex((c) => c.path === activeCandPath);
-          const nextIdx =
-            e.key.toLowerCase() === 'j'
-              ? (curIdx + 1) % list.length
-              : (curIdx - 1 + list.length) % list.length;
+          const key = e.key.toLowerCase();
+          const curIdx = list.findIndex((c) => c.path === activeCandPathRef.current);
+          const base = curIdx < 0 ? (key === 'j' ? -1 : 0) : curIdx;
+          const nextIdx = key === 'j' ? (base + 1) % list.length : (base - 1 + list.length) % list.length;
           const cand = list[nextIdx];
           if (cand) {
             reframeRef.current = true;
             liveCameraRef.current = null;
+            activeCandPathRef.current = cand.path;
             setActiveCandPath(cand.path);
             studioApi
               .openStructure({ path_or_id: cand.path })
@@ -2006,6 +2008,19 @@ export function StudioApp() {
               </div>
             )}
 
+            {/* Non-Blocking Frosted Status Toast anchored top-center inside the 3D viewport (100% clear of 2D legend bar, 1D sequence strip & right drawer!) */}
+            {toast && state?.loaded && (
+              <div
+                data-testid="studio-toast"
+                className={`fm-glass absolute left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-24px)] px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap truncate flex items-center gap-2 ${
+                  webglLost ? 'top-12' : 'top-3'
+                }`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-accent)] shrink-0" />
+                <span className="truncate">{toast}</span>
+              </div>
+            )}
+
             {/* Live 3D Δ-Diff Red-Lost / Green-Gained Active Status Pill */}
             {state?.loaded && state.active_diff && (
               <div
@@ -3180,15 +3195,14 @@ export function StudioApp() {
         )}
       </footer>
 
-      {/* Non-Blocking Frosted Status Toast (lifts above 1D Sequence Ruler and shifts clear of docked right drawers!) */}
-      {toast && (
+      {/* Fallback Frosted Status Toast when Welcome Screen or 2D-only Paper subview is active (3D canvas hidden) */}
+      {toast && (!state?.loaded || (paperMode && hasSplit2DLayout && paperRightView === '2d')) && (
         <div
-          className={`fm-glass fixed z-40 px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap flex items-center gap-2 ${
-            drawer ? 'right-[372px]' : 'right-4'
-          } ${state?.loaded && showSeqStrip ? 'bottom-[154px]' : 'bottom-14'}`}
+          data-testid="studio-toast"
+          className="fm-glass fixed top-[60px] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-48px)] px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap truncate flex items-center gap-2"
         >
           <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-accent)] shrink-0" />
-          <span>{toast}</span>
+          <span className="truncate">{toast}</span>
         </div>
       )}
     </div>

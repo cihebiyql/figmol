@@ -332,10 +332,25 @@ export function BatchTriageDrawer({
     const plotH = H - padT - padB;
     const pts = cands.map((c) => ({
       cand: c,
+      sasa: c.buried_area_a2 || 0,
+      score: c.composite_score || 0,
       x: padL + ((c.buried_area_a2 || 0) / maxSasa) * plotW,
       y: padT + plotH - ((c.composite_score || 0) / maxScore) * plotH,
     }));
-    const frontier = pts.filter((p) => p.cand.is_pareto_optimal).sort((a, b) => a.x - b.x);
+    // Recompute non-dominated Pareto front dynamically over active visibleCandidates (strictly monotonic under filters!)
+    const frontier = pts
+      .filter((p) => {
+        if (p.cand.decision === 'veto') return false;
+        return !pts.some(
+          (o) =>
+            o !== p &&
+            o.cand.decision !== 'veto' &&
+            o.sasa >= p.sasa &&
+            o.score >= p.score &&
+            (o.sasa > p.sasa || o.score > p.score),
+        );
+      })
+      .sort((a, b) => a.x - b.x || a.y - b.y);
     return { W, H, padL, padT, plotW, plotH, maxSasa, maxScore, pts, frontier };
   }, [triageData, visibleCandidates]);
 

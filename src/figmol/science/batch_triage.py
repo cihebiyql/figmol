@@ -248,6 +248,23 @@ def _normalize_safe_sidecar_id(
     return scoped_rel, parent_rel, stem or None, None
 
 
+def _canonical_rec_signature(rec: dict[str, Any]) -> str:
+    """Canonical NaN-safe record signature so identical sidecar rows containing NaN/Inf never falsely conflict."""
+
+    def _norm(v: Any) -> Any:
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {str(k): _norm(val) for k, val in sorted(v.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(v, (list, tuple)):
+            return [_norm(item) for item in v]
+        if isinstance(v, (set, frozenset)):
+            return sorted((_norm(item) for item in v), key=lambda x: str(x))
+        return v
+
+    return json.dumps(_norm(rec), sort_keys=True, default=str, separators=(",", ":"))
+
+
 class _SidecarLayerIndex:
     """Collision-safe single-layer sidecar index (never silently overwrites conflicting duplicate records)."""
 
@@ -269,7 +286,7 @@ class _SidecarLayerIndex:
         if key in self.ambiguous_rel:
             return
         prev = self.rel_map.get(key)
-        if prev is not None and prev != rec:
+        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
             self.ambiguous_rel.add(key)
             self.rel_map.pop(key, None)
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate record for '{key}' (skipped)")
@@ -280,7 +297,7 @@ class _SidecarLayerIndex:
         if key in self.ambiguous_dir:
             return
         prev = self.dir_map.get(key)
-        if prev is not None and prev != rec:
+        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
             self.ambiguous_dir.add(key)
             self.dir_map.pop(key, None)
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate stem '{key[1]}' in '{key[0] or '.'}' (skipped)")
@@ -291,7 +308,7 @@ class _SidecarLayerIndex:
         if stem in self.ambiguous_stem:
             return
         prev = self.stem_map.get(stem)
-        if prev is not None and prev != rec:
+        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
             self.ambiguous_stem.add(stem)
             self.stem_map.pop(stem, None)
             return

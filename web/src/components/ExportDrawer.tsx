@@ -163,8 +163,8 @@ export function ExportDrawer({
             <label className="flex items-center justify-between gap-2 px-1 text-[10.5px] text-[var(--fm-ink-secondary)] cursor-pointer select-none">
               <span>
                 {lang === 'zh'
-                  ? '3D 透明底导出（适合贴入彩色排版底图）'
-                  : 'Transparent 3D background (for layered slides)'}
+                  ? '3D 透明底导出（仅矢量论文图，适合贴入彩色底图）'
+                  : 'Transparent 3D background (vector figure only)'}
               </span>
               <input
                 type="checkbox"

@@ -1065,7 +1065,7 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
 
       {/* Clickable Interactive Legend Filter Bar (synced with 3D when onSync3dTypes provided!) */}
       {legendEntries.length > 0 && (
-        <div className={`flex flex-wrap items-center gap-1.5 pt-2 border-t ${C.divider}`}>
+        <div data-testid="legend-2d-bar" className={`flex flex-wrap items-center gap-1.5 pt-2 border-t ${C.divider}`}>
           {legendEntries.map(([kind, count]) => {
             const off = hiddenKinds.has(kind);
             const col = typeColor[kind] ?? '#64748B';
