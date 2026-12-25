@@ -40,7 +40,7 @@ jobs:
       - name: Install Python deps for full-stack license gate
         run: |
           python -m pip install --upgrade pip
-          pip install -e "."
+          pip install -e "." packaging
       - name: Install and build web studio
         working-directory: web
         run: |
