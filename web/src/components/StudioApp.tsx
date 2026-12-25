@@ -168,6 +168,7 @@ export function StudioApp() {
   // Never leave the other language's default goal text behind when the user flips zh/en.
   useEffect(() => {
     setModGoal((cur) => (cur === DEFAULT_MOD_GOAL.zh || cur === DEFAULT_MOD_GOAL.en ? DEFAULT_MOD_GOAL[lang] : cur));
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   }, [lang]);
 
   useEffect(() => {
@@ -777,7 +778,7 @@ export function StudioApp() {
           name: label,
           residues: [token],
           representation: 'ball_and_stick',
-          color: '#F59E0B',
+          color: '#7C3AED',
           opacity: 1.0,
           visible: true,
         },
@@ -976,11 +977,11 @@ export function StudioApp() {
     return { dataUrl: off.toDataURL('image/png'), layer3dDataUrl, svg };
   };
 
-  const handleDownloadPdf = async (includeSheet: boolean) => {
+  const handleDownloadPdf = async (includeSheet: boolean, transparentBg?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { layer3dDataUrl, svg } = await captureCompositeFigure(includeSheet ? 240 : exportDpi);
+      const { layer3dDataUrl, svg } = await captureCompositeFigure(exportDpi);
       const base = state.inspect?.sha256.slice(0, 8) ?? 'figmol';
       const stem = includeSheet ? `${base}_manuscript_sheet` : `${base}_vector_${exportDpi}dpi`;
       const pdfBlob = await studioApi.exportPdf({
@@ -988,6 +989,7 @@ export function StudioApp() {
         svg,
         stem,
         include_sheet: includeSheet,
+        transparent_bg: transparentBg,
       });
       const url = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
@@ -998,11 +1000,11 @@ export function StudioApp() {
       flash(
         includeSheet
           ? lang === 'zh'
-            ? `已导出 A4 论文审稿附页 PDF（含高清矢量图 + 分页附表 S1 + Methods）`
-            : `Exported A4 Manuscript Review Sheet PDF (${stem}.pdf)`
+            ? `已导出 A4 论文审稿单 PDF（${exportDpi} DPI 物理尺寸主图 + 分页附表 S1 + 完整 Methods）`
+            : `Exported A4 Manuscript Review Sheet PDF (${stem}.pdf · ${exportDpi} DPI)`
           : lang === 'zh'
-            ? `已导出顶刊纯矢量 PDF (${exportDpi} DPI · 可在 Illustrator 中直接编辑文字与线条)`
-            : `Exported Publication Vector PDF (${stem}.pdf)`,
+            ? `已导出期刊矢量叠加 PDF (${exportDpi} DPI · Illustrator 分层可编辑)`
+            : `Exported Publication Vector PDF (${stem}.pdf · ${exportDpi} DPI)`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -1482,7 +1484,6 @@ export function StudioApp() {
                 onClick={() => {
                   const next = active ? null : key;
                   setDrawer(next);
-                  if (next && window.innerWidth < 1360) setPaperMode(false);
                 }}
                 className={`px-2 py-1.5 rounded-lg text-[12px] flex items-center gap-1 transition cursor-pointer shrink-0 ${
                   active
@@ -1778,7 +1779,6 @@ export function StudioApp() {
             onClick={() => {
               const next = drawer === 'export' ? null : 'export';
               setDrawer(next);
-              if (next && window.innerWidth < 1360) setPaperMode(false);
             }}
             className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white shadow-[var(--fm-shadow-xs)]"
           >
@@ -1793,7 +1793,7 @@ export function StudioApp() {
         {paperMode && (
           <>
             <div className="h-full min-w-0 shrink-0" style={{ width: `${paperSplitPct}%` }}>
-              <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">Loading Paper Companion…</div>}>
+              <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入论文伴读…' : 'Loading Paper Companion…'}</div>}>
                 <PaperCompanionPane
                   lang={lang}
                   paper={paperData}
@@ -1817,7 +1817,7 @@ export function StudioApp() {
                         name: label,
                         residues,
                         representation: 'ball_and_stick',
-                        color: '#F59E0B',
+                        color: '#7C3AED',
                         opacity: 1.0,
                         visible: true,
                       },
@@ -1843,11 +1843,19 @@ export function StudioApp() {
               </Suspense>
             </div>
             <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={lang === 'zh' ? '调节论文伴读栏宽度' : 'Resize Paper Companion pane'}
+              tabIndex={0}
               onPointerDown={() => {
                 resizingPaperRef.current = true;
               }}
-              title={lang === 'zh' ? '拖拽调节论文伴读栏宽度' : 'Drag to resize Paper Companion pane'}
-              className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 relative shrink-0 z-20 transition-colors"
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') setPaperSplitPct((v) => Math.max(24, v - 2));
+                if (e.key === 'ArrowRight') setPaperSplitPct((v) => Math.min(62, v + 2));
+              }}
+              title={lang === 'zh' ? '拖拽或按左右键调节论文伴读栏宽度' : 'Drag or press Left/Right arrows to resize Paper pane'}
+              className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 focus-visible:outline-none focus-visible:bg-[var(--fm-accent)]/35 relative shrink-0 z-20 transition-colors"
             >
               <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-[var(--fm-border-hairline)]" />
             </div>
@@ -2179,11 +2187,19 @@ export function StudioApp() {
             <>
               {showSplit2D && (
                 <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={lang === 'zh' ? '调节 3D/2D 分屏宽度' : 'Resize 3D/2D split'}
+                  tabIndex={0}
                   onPointerDown={() => {
                     resizingSplitRef.current = true;
                   }}
-                  title={lang === 'zh' ? '拖拽调节 3D/2D 分屏宽度' : 'Drag to resize 3D/2D split'}
-                  className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 relative shrink-0 z-20 transition-colors"
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowLeft') setSplitPct((v) => Math.max(32, v - 2));
+                    if (e.key === 'ArrowRight') setSplitPct((v) => Math.min(76, v + 2));
+                  }}
+                  title={lang === 'zh' ? '拖拽或按左右键调节 3D/2D 分屏宽度' : 'Drag or press Left/Right arrows to resize 3D/2D split'}
+                  className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 focus-visible:outline-none focus-visible:bg-[var(--fm-accent)]/35 relative shrink-0 z-20 transition-colors"
                 >
                   <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-[var(--fm-border-hairline)]" />
                 </div>
@@ -2225,12 +2241,18 @@ export function StudioApp() {
           )}
         </div>
 
-        {/* Flush-Docked Contextual Side Panel (aligned crisply between header & bottom bar!) */}
+        {/* Contextual Side Panel: docks flush on wide screens, overlays cleanly when Paper Companion is open so reading context is NEVER discarded! */}
         {drawer && (
-          <aside className="w-[356px] max-w-[34vw] shrink-0 h-full border-l border-slate-200 bg-white z-20 flex flex-col overflow-hidden">
+          <aside
+            className={
+              paperMode
+                ? 'fixed right-0 top-12 bottom-12 w-[356px] max-w-[85vw] border-l border-[var(--fm-border-hairline)] bg-[var(--fm-bg-chrome)] shadow-[var(--fm-shadow-popover)] z-40 flex flex-col overflow-hidden'
+                : 'w-[356px] max-w-[34vw] shrink-0 h-full border-l border-[var(--fm-border-hairline)] bg-[var(--fm-bg-chrome)] z-20 flex flex-col overflow-hidden'
+            }
+          >
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {drawer === 'triage' ? (
-            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Batch Triage…</div>}>
+            <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入批量选片台…' : 'Loading Batch Triage…'}</div>}>
               <BatchTriageDrawer
                 lang={lang}
                 triageData={triageData}
@@ -2256,7 +2278,7 @@ export function StudioApp() {
               />
             </Suspense>
           ) : drawer === 'studio' && state ? (
-            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Studio Tools…</div>}>
+            <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入科学工具箱…' : 'Loading Studio Tools…'}</div>}>
               <StudioToolsDrawer
                 state={state}
                 lang={lang}
@@ -2313,7 +2335,7 @@ export function StudioApp() {
               {drawer === 'science' && t.titleScience}
               {drawer === 'export' && t.titleExport}
             </h2>
-            <button onClick={() => setDrawer(null)} className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
+            <button onClick={() => setDrawer(null)} className="p-1 rounded-lg hover:bg-[var(--fm-bg-hover)] text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -2479,8 +2501,8 @@ export function StudioApp() {
                         }}
                         className={`group text-left p-2 rounded-xl border transition cursor-pointer ${
                           active
-                            ? 'bg-sky-50/70 border-sky-500 ring-1 ring-sky-500/25'
-                            : 'bg-white border-slate-200 hover:border-sky-300 hover:-translate-y-px hover:shadow-2xs'
+                            ? 'bg-[var(--fm-bg-active-soft)] border-[var(--fm-accent)] ring-1 ring-[var(--fm-accent)]/25'
+                            : 'bg-[var(--fm-bg-surface)] border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)]/60 hover:-translate-y-px hover:shadow-[var(--fm-shadow-xs)]'
                         }`}
                       >
                         <div className="relative rounded-lg overflow-hidden bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] mb-1.5">
@@ -2846,7 +2868,7 @@ export function StudioApp() {
                             onClick={() => handleFocusResidue(cand.chain, cand.auth_seq_id)}
                             className="px-2 py-0.5 rounded-full bg-white border border-amber-300 hover:border-amber-500 text-[10px] font-semibold text-amber-900 cursor-pointer"
                           >
-                            N-Me 候选: {cand.resname}{cand.auth_seq_id} ({cand.free_nh_sasa_a2} Å²)
+                            {lang === 'zh' ? 'N-Me 候选' : 'N-Me site'}: {cand.resname}{cand.auth_seq_id} ({cand.free_nh_sasa_a2} Å²)
                           </button>
                         ))}
                       </div>
@@ -2929,7 +2951,7 @@ export function StudioApp() {
                         <div className="font-semibold flex items-center gap-1 mb-0.5">
                           <AlertTriangle className="w-3.5 h-3.5" />
                           {modResult.residue.chain}:{modResult.residue.resname}
-                          {modResult.residue.auth_seq_id}（{t.modRisk(modResult.risk_level)}）
+                          {modResult.residue.auth_seq_id} ({t.modRisk(modResult.risk_level)})
                         </div>
                         {modResult.interface_warning}
                       </div>
@@ -2937,7 +2959,9 @@ export function StudioApp() {
                         {(modResult.recommendations ?? []).slice(0, 4).map((m: any) => (
                           <div key={m.mod_id} className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-slate-900">{m.method_name_zh}</span>
+                              <span className="font-semibold text-slate-900">
+                                {lang === 'zh' ? m.method_name_zh : m.method_name_en || m.method_name_zh}
+                              </span>
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 shrink-0">
                                 {m.validation_level}
                               </span>
@@ -2989,7 +3013,7 @@ export function StudioApp() {
                   }
                 }}
                 onDownload3DAndSvg={handleDownload3DAndSvg}
-                onDownloadPdf={(sheet) => void handleDownloadPdf(sheet)}
+                onDownloadPdf={(sheet, transparentBg) => void handleDownloadPdf(sheet, transparentBg)}
                 onDownloadPptx={handleDownloadPptx}
                 onRecordTurntable={handleRecordTurntable}
                 onDownloadStandaloneHtml={handleDownloadStandaloneHtml}
@@ -3095,12 +3119,12 @@ export function StudioApp() {
         )}
       </footer>
 
-      {/* Non-Blocking Frosted Status Toast (lifts cleanly above the 1D Sequence Ruler when open!) */}
+      {/* Non-Blocking Frosted Status Toast (lifts above 1D Sequence Ruler and shifts clear of docked right drawers!) */}
       {toast && (
         <div
-          className={`fm-glass fixed right-4 z-40 px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap flex items-center gap-2 ${
-            state?.loaded && showSeqStrip ? 'bottom-[110px]' : 'bottom-14'
-          }`}
+          className={`fm-glass fixed z-40 px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap flex items-center gap-2 ${
+            drawer ? 'right-[372px]' : 'right-4'
+          } ${state?.loaded && showSeqStrip ? 'bottom-[154px]' : 'bottom-14'}`}
         >
           <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-accent)] shrink-0" />
           <span>{toast}</span>

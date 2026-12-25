@@ -157,8 +157,8 @@ export function OverviewPipCard({ state, lang, darkCanvas, onFocusPocket }: Prop
               width={insetBox[2]}
               height={insetBox[3]}
               rx={3}
-              fill="rgba(11,107,203,0.08)"
-              stroke="#0B6BCB"
+              fill={darkCanvas ? 'rgba(125,211,252,0.12)' : 'rgba(11,107,203,0.08)'}
+              stroke={darkCanvas ? '#7DD3FC' : '#0B6BCB'}
               strokeWidth={1.6}
               strokeDasharray="4,3"
             />

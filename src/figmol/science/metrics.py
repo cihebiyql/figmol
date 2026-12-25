@@ -273,6 +273,8 @@ def compute_ipsae_and_pdockq2(
     if cpx.pae_matrix is None:
         return {}
     pae = np.array(cpx.pae_matrix, dtype=float)
+    if pae.ndim != 2 or pae.shape[0] != pae.shape[1] or pae.shape[0] < 2:
+        return {}
     n_pae = pae.shape[0]
     poly_res = [r for r in cpx.residues if r.is_polymer]
     if len(poly_res) < 2:
@@ -352,7 +354,8 @@ def compute_ipsae_and_pdockq2(
         hits = tree_b.query_ball_point(pts_a, r=8.0)
         seen_a: set[int] = set()
         seen_b: set[int] = set()
-        iface_pae_scores: list[float] = []
+        per_res_pae_a: dict[int, list[float]] = {}
+        per_res_pae_b: dict[int, list[float]] = {}
         scale = 1.0 if cpx.plddt_scale_100 else 100.0
         for i_a, bs in enumerate(hits):
             if not bs:
@@ -360,11 +363,18 @@ def compute_ipsae_and_pdockq2(
             seen_a.add(i_a)
             pae_i = ca_a[i_a][0]
             for i_b in bs:
-                seen_b.add(int(i_b))
-                pae_j = ca_b[int(i_b)][0]
+                jb = int(i_b)
+                seen_b.add(jb)
+                pae_j = ca_b[jb][0]
                 p_ij = 0.5 * (pae[pae_i, pae_j] + pae[pae_j, pae_i])
-                iface_pae_scores.append(1.0 / (1.0 + (p_ij / 10.0) ** 2))
+                s_ij = 1.0 / (1.0 + (p_ij / 10.0) ** 2)
+                per_res_pae_a.setdefault(i_a, []).append(s_ij)
+                per_res_pae_b.setdefault(jb, []).append(s_ij)
         iface_plddt = [ca_a[i][1].b_factor_mean * scale for i in seen_a] + [ca_b[j][1].b_factor_mean * scale for j in seen_b]
+        # Residue-level PAE aggregation so high-degree interface hub residues are never over-weighted
+        iface_pae_scores = [float(np.mean(vs)) for vs in per_res_pae_a.values()] + [
+            float(np.mean(vs)) for vs in per_res_pae_b.values()
+        ]
         if iface_plddt and iface_pae_scores:
             x = float(np.mean(iface_plddt)) * float(np.mean(iface_pae_scores))
             # Zhu et al. (2023) fitted sigmoid for pDockQ2

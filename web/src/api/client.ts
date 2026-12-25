@@ -205,6 +205,7 @@ export const studioApi = {
     svg: string;
     stem?: string;
     include_sheet?: boolean;
+    transparent_bg?: boolean;
   }): Promise<Blob> => {
     const resp = await fetch('/api/export-pdf', {
       method: 'POST',

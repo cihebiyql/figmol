@@ -162,6 +162,8 @@ class CovalentBondRecord:
     distance: float
     repaired: bool = False
     confidence: str = "annotated"  # annotated | high
+    icode1: str = ""
+    icode2: str = ""
 
 
 @dataclass
@@ -843,6 +845,8 @@ class StructureStore:
                     distance=dist,
                     repaired=False,
                     confidence="annotated",
+                    icode1=ic1,
+                    icode2=ic2,
                 )
             )
 

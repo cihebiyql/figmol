@@ -24,7 +24,7 @@ interface Props {
   recordingPct: number | null;
   onChangeDpi: (dpi: number) => void;
   onDownload3DAndSvg: () => void;
-  onDownloadPdf: (includeSheet: boolean) => void;
+  onDownloadPdf: (includeSheet: boolean, transparentBg?: boolean) => void;
   onDownloadPptx: () => void;
   onRecordTurntable: (durationSec: number) => void;
   onDownloadStandaloneHtml: () => void;
@@ -52,6 +52,9 @@ export function ExportDrawer({
   onCopyText,
 }: Props) {
   const [videoSec, setVideoSec] = useState<6 | 10>(6);
+  const bgHex = (state.spec.postprocessing.background || '#FFFFFF').toUpperCase();
+  const isDarkBg = bgHex === '#0F172A' || bgHex === '#0B1220' || bgHex === '#080D16' || bgHex === '#000000';
+  const [pdfTransparentBg, setPdfTransparentBg] = useState<boolean>(false);
   const isRecording = recordingPct !== null && recordingPct < 100;
 
   return (
@@ -99,28 +102,47 @@ export function ExportDrawer({
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-[11.5px] font-semibold text-[var(--fm-ink-primary)]">
-                {lang === 'zh' ? '顶刊纯矢量 PDF / A4 论文附页' : 'Publication Vector PDF & A4 Review Sheet'}
+                {lang === 'zh' ? '期刊矢量叠加 PDF / A4 审稿单' : 'Publication Vector PDF & A4 Review Sheet'}
               </div>
               <div className="text-[10.5px] text-[var(--fm-ink-muted)] leading-snug mt-0.5">
                 {lang === 'zh'
-                  ? '精确物理毫米尺寸 · 矢量文字可编辑 · 零乱码直投 Nature/JMC'
-                  : 'Exact physical mm size · editable vector labels & 2D map · zero mojibake'}
+                  ? `精确物理毫米尺寸 · 矢量标注与 2D 互作图 + ${exportDpi} DPI 3D 底图 (Illustrator 可编辑图层)`
+                  : `Exact physical mm size · vector labels & 2D map + ${exportDpi} DPI 3D image (layered PDF 1.4)`}
               </div>
             </div>
           </div>
+          <label className="flex items-center justify-between gap-2 px-1 text-[10.5px] text-[var(--fm-ink-secondary)] cursor-pointer select-none">
+            <span>
+              {lang === 'zh'
+                ? isDarkBg
+                  ? '保留暗色画布底色（防止浅色标尺在白纸上变淡）'
+                  : '3D 透明底导出（适合贴入彩色排版底图）'
+                : isDarkBg
+                  ? 'Keep dark page background (keeps light labels crisp)'
+                  : 'Transparent 3D background (for layered slides)'}
+            </span>
+            {!isDarkBg && (
+              <input
+                type="checkbox"
+                checked={pdfTransparentBg}
+                onChange={(e) => setPdfTransparentBg(e.target.checked)}
+                className="accent-[var(--fm-accent)] cursor-pointer"
+              />
+            )}
+          </label>
           <div className="grid grid-cols-2 gap-1.5">
             <button
               data-testid="btn-export-pdf"
               disabled={!state.loaded || busy || isRecording}
-              onClick={() => onDownloadPdf(false)}
+              onClick={() => onDownloadPdf(false, isDarkBg ? false : pdfTransparentBg)}
               className="py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold text-[var(--fm-ink-primary)] disabled:opacity-40 cursor-pointer transition"
             >
-              {lang === 'zh' ? '纯矢量论文图 .pdf' : 'Vector Figure .pdf'}
+              {lang === 'zh' ? '矢量论文图 .pdf' : 'Vector Figure .pdf'}
             </button>
             <button
               data-testid="btn-export-pdf-sheet"
               disabled={!state.loaded || busy || isRecording}
-              onClick={() => onDownloadPdf(true)}
+              onClick={() => onDownloadPdf(true, false)}
               className="py-1.5 px-2 rounded-lg bg-[var(--fm-bg-subtle)] hover:bg-[var(--fm-bg-active-soft)] hover:text-[var(--fm-accent-ink)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold text-[var(--fm-ink-primary)] disabled:opacity-40 cursor-pointer transition inline-flex items-center justify-center gap-1"
             >
               <FileSpreadsheet className="w-3 h-3" />

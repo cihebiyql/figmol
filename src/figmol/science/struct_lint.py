@@ -416,12 +416,32 @@ def lint_structure(
 
     # 2. Fast KD-Tree all-heavy-atom steric clashscore (skip intra-residue, adjacent polymer, and annotated covalent bonds)
     stats["total_heavy_atoms"] = len(atom_coords)
-    cov_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
+    cov_pairs: set[tuple[tuple[str, int, str], tuple[str, int, str]]] = set()
     for cb in cpx.covalent_bonds + cpx.repaired_cyclic_bonds:
-        k1 = (cb.chain1, cb.auth_seq1)
-        k2 = (cb.chain2, cb.auth_seq2)
+        k1 = (cb.chain1, cb.auth_seq1, cb.icode1.strip())
+        k2 = (cb.chain2, cb.auth_seq2, cb.icode2.strip())
         cov_pairs.add((k1, k2))
         cov_pairs.add((k2, k1))
+
+    # Chemically incompatible same-polarity atom sets (cannot form an H-bond -> never exempt from clash checks!)
+    _POS_DONOR_ONLY = {("LYS", "NZ"), ("ARG", "NE"), ("ARG", "NH1"), ("ARG", "NH2")}
+    _NEG_ACCEPTOR_ONLY = {("ASP", "OD1"), ("ASP", "OD2"), ("GLU", "OE1"), ("GLU", "OE2")}
+
+    def _is_plausible_hbond_pair(ri: str, ai: str, eli: str, rj: str, aj: str, elj: str, d_val: float) -> bool:
+        if eli not in {"N", "O"} or elj not in {"N", "O"} or d_val < 2.35:
+            return False
+        # Like-charged donor-only vs donor-only or acceptor-only vs acceptor-only cannot H-bond
+        if (ri, ai) in _POS_DONOR_ONLY and (rj, aj) in _POS_DONOR_ONLY:
+            return False
+        if (ri, ai) in _NEG_ACCEPTOR_ONLY and (rj, aj) in _NEG_ACCEPTOR_ONLY:
+            return False
+        # Two backbone carbonyl oxygens (O...O) or two backbone amide nitrogens (N...N) cannot H-bond
+        return not ((ai == "O" and aj == "O") or (ai == "N" and aj == "N"))
+
+    def _is_valid_metal_coord(eli: str, elj: str, d_val: float) -> bool:
+        if (eli in METALS and elj in {"N", "O", "S"}) or (elj in METALS and eli in {"N", "O", "S"}):
+            return 1.80 <= d_val <= 2.65
+        return False
 
     if len(atom_coords) >= 2:
         pts = np.array(atom_coords, dtype=float)
@@ -438,19 +458,17 @@ def lint_structure(
                 continue
             if ci == cj and pi >= 0 and pj >= 0 and abs(pi - pj) <= 1:
                 continue
-            if ((ci, si), (cj, sj)) in cov_pairs:
+            if ((ci, si, ici), (cj, sj, icj)) in cov_pairs:
                 continue
             # Disulfide S-S proximity check (already covalent even if unannotated)
             if ai == "SG" and aj == "SG" and ri == "CYS" and rj == "CYS":
                 continue
             d = float(np.linalg.norm(pts[i] - pts[j]))
-            # Exclude physical catalytic/structural metal coordination bonds (Zn2+/Mg2+/Fe2+...N/O/S >= 1.65 A)
-            if (eli in METALS and elj in {"N", "O", "S"} and d >= 1.65) or (
-                elj in METALS and eli in {"N", "O", "S"} and d >= 1.65
-            ):
+            # Exclude chemically valid inner-sphere metal coordination (metal...N/O/S in 1.80-2.65 A)
+            if _is_valid_metal_coord(eli, elj, d):
                 continue
-            # Polar H-bond / salt-bridge tolerance: valid N/O...N/O H-bonds at 2.45-2.70 A are NOT steric clashes!
-            eff_thresh = max(clash_overlap_threshold, 0.75) if (eli in {"N", "O"} and elj in {"N", "O"} and d >= 2.25) else clash_overlap_threshold
+            # Polar H-bond / salt-bridge tolerance: only relax for chemically compatible donor/acceptor pairs >= 2.35 A
+            eff_thresh = max(clash_overlap_threshold, 0.75) if _is_plausible_hbond_pair(ri, ai, eli, rj, aj, elj, d) else clash_overlap_threshold
             overlap = float(rads[i] + rads[j] - d)
             if overlap >= eff_thresh:
                 clash_list.append((overlap, i, j, d))

@@ -589,13 +589,19 @@ class StudioEngine:
         svg_text: str,
         *,
         include_sheet: bool = False,
+        transparent_bg: bool | None = None,
         out_path: Path | None = None,
     ) -> bytes:
         """Compile a zero-GPL native vector Publication PDF (or A4 Manuscript Review Sheet PDF)."""
         from figmol.compiler.pdf_exporter import export_publication_pdf_from_engine
 
         return export_publication_pdf_from_engine(
-            self, layer_3d_png=layer_3d_png, svg_text=svg_text, include_sheet=include_sheet, out_path=out_path
+            self,
+            layer_3d_png=layer_3d_png,
+            svg_text=svg_text,
+            include_sheet=include_sheet,
+            transparent_bg=transparent_bg,
+            out_path=out_path,
         )
 
     def list_curated_papers(self) -> list[dict[str, Any]]:
@@ -760,18 +766,28 @@ class StudioEngine:
             self._active_complex = None
             self._active_diff = None
             self._active_superposition = None
+            self._active_paper_doc = None
             return
+        prev_path = str(self._active_complex.source_path) if self._active_complex is not None else None
         target_path = spec.structures[0].path
         target_asm = getattr(spec, "assembly_mode", "asu") or "asu"
         if (
             self._active_complex is None
-            or str(self._active_complex.source_path) != target_path
+            or prev_path != target_path
             or self._active_complex.active_assembly_mode != target_asm
         ):
             try:
                 self._active_complex = self.store.load(target_path, assembly_mode=target_asm)
             except Exception:
                 pass
+            # If undo/redo switched to a different structure, clear stale curated paper bound to another PDB
+            if (
+                prev_path is not None
+                and prev_path != target_path
+                and self._active_paper_doc is not None
+                and self._active_paper_doc.get("source_kind") == "curated"
+            ):
+                self._active_paper_doc = None
         # Sync Δ-Diff state cleanly with spec history
         diff_var = getattr(spec, "diff_variant_path", None)
         if not diff_var:

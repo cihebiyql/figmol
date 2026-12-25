@@ -11,7 +11,6 @@ import base64
 import re
 import unicodedata
 import zlib
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -132,7 +131,10 @@ def _decode_pdf_stream(header: bytes, raw: bytes, budget: list[int]) -> bytes | 
                 return None
         elif flt == b"ASCII85Decode":
             try:
-                data = base64.a85decode(data.split(b"~>", 1)[0][: MAX_STREAM_BYTES * 2], adobe=False)[:MAX_STREAM_BYTES]
+                raw_a85 = data.strip()
+                if raw_a85.startswith(b"<~"):
+                    raw_a85 = raw_a85[2:]
+                data = base64.a85decode(raw_a85.split(b"~>", 1)[0][: MAX_STREAM_BYTES * 2], adobe=False)[:MAX_STREAM_BYTES]
             except Exception:
                 return None
         elif flt == b"FlateDecode":
@@ -451,13 +453,89 @@ def _extract_text_from_content_stream(
     return raw_txt.strip()
 
 
+_OBJ_START_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+\d+\s+obj(?=[\s<\[\(/])")
+_LENGTH_INT_RE = re.compile(rb"/Length\s+(\d+)\b")
+
+
+def _scan_pdf_objects(pdf_bytes: bytes) -> tuple[dict[int, bytes], dict[int, tuple[bytes, bytes]], bool]:
+    """Stream-aware PDF indirect object scanner.
+
+    Skips past `stream ... endstream` payloads using integer `/Length` hints (or balanced endstream)
+    so literal strings containing `endobj` or `/Encrypt` inside content streams NEVER truncate parsing
+    or falsely trigger the encrypted-PDF guard.
+    """
+    objects: dict[int, bytes] = {}
+    streams: dict[int, tuple[bytes, bytes]] = {}
+    non_stream_chunks: list[bytes] = []
+    pos = 0
+    n = len(pdf_bytes)
+
+    while pos < n:
+        m = _OBJ_START_RE.search(pdf_bytes, pos)
+        if not m:
+            non_stream_chunks.append(pdf_bytes[pos:])
+            break
+        non_stream_chunks.append(pdf_bytes[pos : m.start()])
+        obj_num = int(m.group(1))
+        body_start = m.end()
+
+        # Find earliest `stream` or `endobj` in object dictionary header
+        endobj_idx = pdf_bytes.find(b"endobj", body_start)
+        stream_m = re.search(rb"stream(?:\r\n|\n|\r)", pdf_bytes[body_start : body_start + 4096])
+        if stream_m and (endobj_idx == -1 or body_start + stream_m.start() < endobj_idx):
+            dict_end = body_start + stream_m.start()
+            hdr = pdf_bytes[body_start:dict_end]
+            non_stream_chunks.append(hdr)
+            st_data_start = body_start + stream_m.end()
+
+            # Prefer explicit integer /Length to jump directly over arbitrary binary / embedded-keyword payloads
+            st_data_end = -1
+            len_m = _LENGTH_INT_RE.search(hdr)
+            if len_m and not re.search(rb"/Length\s+\d+\s+\d+\s+R", hdr):
+                decl_len = int(len_m.group(1))
+                cand = st_data_start + decl_len
+                if 0 <= decl_len <= MAX_PDF_BYTES and cand <= n:
+                    after = pdf_bytes[cand : cand + 20]
+                    es_rel = after.find(b"endstream")
+                    if es_rel != -1:
+                        st_data_end = cand
+                        after_es = cand + es_rel + len(b"endstream")
+                        next_endobj = pdf_bytes.find(b"endobj", after_es)
+                        pos = (next_endobj + len(b"endobj")) if next_endobj != -1 else after_es
+            if st_data_end == -1:
+                es_idx = pdf_bytes.find(b"endstream", st_data_start)
+                if es_idx == -1:
+                    break
+                st_data_end = es_idx
+                next_endobj = pdf_bytes.find(b"endobj", es_idx + len(b"endstream"))
+                pos = (next_endobj + len(b"endobj")) if next_endobj != -1 else (es_idx + len(b"endstream"))
+
+            raw_st = pdf_bytes[st_data_start:st_data_end]
+            objects[obj_num] = hdr
+            streams[obj_num] = (hdr, raw_st)
+        else:
+            if endobj_idx == -1:
+                break
+            body = pdf_bytes[body_start:endobj_idx]
+            non_stream_chunks.append(body)
+            objects[obj_num] = body
+            pos = endobj_idx + len(b"endobj")
+
+    # Check /Encrypt strictly in structural trailer / XRef / non-stream dictionaries (NEVER inside text streams!)
+    struct_bytes = b"\n".join(non_stream_chunks)
+    is_encrypted = bool(re.search(rb"/Encrypt\s+\d+\s+\d+\s+R|/Encrypt\s*<<", struct_bytes))
+    return objects, streams, is_encrypted
+
+
 def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -> PdfExtractionResult:
     """Extract page-ordered text from a scientific PDF using pure Python stdlib."""
     if len(pdf_bytes) > MAX_PDF_BYTES:
         raise ValueError(f"PDF exceeds maximum allowed size ({MAX_PDF_BYTES // (1024 * 1024)} MB).")
     if b"%PDF-" not in pdf_bytes[:1024]:
         raise ValueError("File does not start with a valid %PDF- header.")
-    if re.search(rb"/Encrypt\s+\d+\s+\d+\s+R|/Encrypt\s*<<", pdf_bytes):
+
+    objects, streams, is_encrypted = _scan_pdf_objects(pdf_bytes)
+    if is_encrypted:
         return PdfExtractionResult(
             status="encrypted",
             notice="This PDF is encrypted; it can still be read in the viewer, or paste key paragraphs into the Paste tab for instant 3D verification.",
@@ -466,16 +544,6 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
         )
 
     budget = [MAX_TOTAL_DECOMPRESSED]
-    objects: dict[int, bytes] = {}
-    streams: dict[int, tuple[bytes, bytes]] = {}
-
-    for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)endobj", pdf_bytes, re.DOTALL):
-        obj_num = int(m.group(1))
-        body = m.group(2)
-        objects[obj_num] = body
-        sm = re.search(rb"stream\r?\n(.*?)\r?\n?endstream", body, re.DOTALL)
-        if sm:
-            streams[obj_num] = (body[: sm.start()], sm.group(1))
 
     # Unpack PDF 1.5+ /Type /ObjStm compressed object streams (used by Nature/Springer/Elsevier PDFs!)
     for _obj_num, (hdr, raw_st) in list(streams.items()):
@@ -499,10 +567,20 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             end_o = pairs[2 * (k + 1) + 1] if (k + 1) < n_objs else len(body_part)
             objects.setdefault(sub_id, body_part[start_o:end_o])
 
-    # Extract optional /Title metadata
+    # Extract optional /Title metadata (supports ASCII literal and UTF-16BE <FEFF...> hex strings)
     title = fallback_title
+    tm_hex = re.search(rb"/Title\s*<([0-9A-Fa-f]{8,720})>", pdf_bytes)
     tm = re.search(rb"/Title\s*\(([^)]{3,180})\)", pdf_bytes)
-    if tm:
+    if tm_hex:
+        try:
+            hb = bytes.fromhex(tm_hex.group(1).decode("ascii"))
+            if hb.startswith(b"\xfe\xff"):
+                cand_t = hb[2:].decode("utf-16-be", errors="ignore").strip()
+                if len(cand_t) >= 4:
+                    title = cand_t
+        except Exception:
+            pass
+    elif tm:
         cand_t = _unescape_pdf_string(tm.group(1)).decode("latin-1", errors="ignore").strip()
         if len(cand_t) >= 4 and sum(c.isalnum() for c in cand_t) / len(cand_t) > 0.5:
             title = cand_t
@@ -805,7 +883,7 @@ def ground_paper_on_complex(
             rec["pages"].append(page_num)
 
     for p_num, p_txt in enumerate(pages, start=1):
-        # First scan full page text so short Figure labels & Table cells (e.g. 'Met769', 'A:Thr766') are NEVER skipped!
+        # First scan full page text so short Figure labels & Table cells (e.g. 'Met769', 'A:Thr766', 'H:Tyr100A') are NEVER skipped!
         for m in _RES3_RE.finditer(p_txt):
             ch_h, aa3_raw, seq_s, trail = m.groups()
             aa3 = aa3_raw.upper()
@@ -818,7 +896,7 @@ def ground_paper_on_complex(
                     ch_h = trail.upper()
                 else:
                     ic = trail.upper()
-            key = f"{aa3.capitalize()}{seq}{ic}"
+            key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
             _register_res(key, m.group(0), aa3, seq, ch_h, ic, False, None, p_num)
 
         for m in _MUT1_RE.finditer(p_txt):
@@ -840,8 +918,9 @@ def ground_paper_on_complex(
                 key = f"{cc_code}{seq}"
                 _register_res(key, m.group(0), cc_code, seq, None, "", False, None, p_num)
 
-        # Then extract rich multi-word claim sentences with inline clickable spans
-        for sent in _split_sentences(p_txt):
+        # Then extract rich multi-word claim sentences with inline clickable spans (truncate BEFORE spans so indices always match!)
+        for raw_sent in _split_sentences(p_txt):
+            sent = raw_sent[:360]
             spans: list[dict[str, Any]] = []
             seen_span_pos: set[tuple[int, int]] = set()
 
@@ -857,7 +936,7 @@ def ground_paper_on_complex(
                         ch_h = trail.upper()
                     else:
                         ic = trail.upper()
-                key = f"{aa3.capitalize()}{seq}{ic}"
+                key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
                 spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
                 seen_span_pos.add((m.start(), m.end()))
 
@@ -894,7 +973,7 @@ def ground_paper_on_complex(
                 raw_claims.append(
                     {
                         "page": p_num,
-                        "sentence": sent[:360],
+                        "sentence": sent,
                         "claimed_kinds": cues,
                         "claimed_distances": dists,
                         "inline_spans": spans,
@@ -903,34 +982,47 @@ def ground_paper_on_complex(
                 )
 
     # 3. Consensus Precursor/Signal-Peptide Offset Detection (e.g. EGFR T790M/L858R -> 1M17 Thr766/Leu834 Δ=-24!)
-    offset_votes: Counter[int] = Counter()
+    # Vote strictly by unique (chain, delta) -> set of distinct paper residue keys so duplicated homodimer chains
+    # NEVER turn 1 residue mention into 2 fake consensus votes!
+    chain_delta_mentions: dict[tuple[str, int], set[str]] = {}
     if cpx is not None:
-        for rec in res_mentions.values():
+        for key, rec in res_mentions.items():
             aa3 = rec["resname_3"]
             seq = rec["seq_num"]
             ic = rec["icode_hint"]
+            ch_h = rec["chain_hint"]
             if not aa3 or (aa3, seq, ic) in auth_index or (aa3, seq) in label_index:
                 continue
             for r in cpx.residues:
                 if r.resname.upper() == aa3 and r.is_polymer:
+                    if ch_h and r.chain_auth != ch_h:
+                        continue
                     d = r.auth_seq_id - seq
                     if 0 < abs(d) <= 60:
-                        offset_votes[d] += 1
+                        chain_delta_mentions.setdefault((r.chain_auth, d), set()).add(key)
+
     detected_offset: dict[str, Any] | None = None
-    if offset_votes:
-        best_delta, cnt = offset_votes.most_common(1)[0]
-        if cnt >= 2:
+    if chain_delta_mentions:
+        best_pair, matched_keys = max(
+            chain_delta_mentions.items(),
+            key=lambda kv: (len(kv[1]), kv[0][0] in {cpx.default_receptor_chain, cpx.default_partner_chain} if cpx else False, -abs(kv[0][1])),
+        )
+        best_chain, best_delta = best_pair
+        if len(matched_keys) >= 2:
             detected_offset = {
                 "delta": best_delta,
-                "matched_count": cnt,
-                "note": f"Auto-aligned numbering offset Δ={best_delta:+d} across {cnt} paper residues",
+                "chain": best_chain,
+                "matched_count": len(matched_keys),
+                "note": f"Auto-aligned numbering offset Δ={best_delta:+d} on chain {best_chain} across {len(matched_keys)} paper residues",
             }
 
-    def _pick_best_residue(cands: list[Any], chain_hint: str | None) -> Any:
+    def _pick_best_residue(cands: list[Any], chain_hint: str | None) -> Any | None:
         if chain_hint:
             for r in cands:
                 if r.chain_auth == chain_hint:
                     return r
+            # Respect explicit chain qualification: do not silently pick a different chain when user/paper specified one!
+            return None
         # Prefer residues with active contacts or in interface
         def _score(r: Any) -> tuple[int, int, int]:
             rk = (r.chain_auth, r.auth_seq_id, r.icode.strip())
@@ -952,17 +1044,19 @@ def ground_paper_on_complex(
         offset_used: int | None = None
 
         if cpx is not None and aa3:
-            cands = auth_index.get((aa3, seq, ic)) or auth_index.get((aa3, seq, ""))
+            cands = auth_index.get((aa3, seq, ic)) or (auth_index.get((aa3, seq, "")) if not ic else None)
             if cands:
                 matched_r = _pick_best_residue(cands, ch_h)
-            elif (aa3, seq) in label_index:
+            elif not ic and (aa3, seq) in label_index:
                 matched_r = _pick_best_residue(label_index[(aa3, seq)], ch_h)
-            elif detected_offset is not None:
+            if matched_r is None and detected_offset is not None:
                 shifted = seq + int(detected_offset["delta"])
                 scands = auth_index.get((aa3, shifted, ""))
                 if scands:
-                    matched_r = _pick_best_residue(scands, ch_h)
-                    offset_used = int(detected_offset["delta"])
+                    eff_chain = ch_h or detected_offset.get("chain")
+                    matched_r = _pick_best_residue(scands, eff_chain)
+                    if matched_r is not None:
+                        offset_used = int(detected_offset["delta"])
 
         if matched_r is not None:
             rk = (matched_r.chain_auth, matched_r.auth_seq_id, matched_r.icode.strip())
@@ -1043,62 +1137,132 @@ def ground_paper_on_complex(
                 "note": None,
             }
 
-    # 5. Fact-check every extracted claim sentence against live contacts
+    # 5. Fact-check every extracted claim sentence against live contacts with strict pairwise & distance gating
+    _DIST_TOL: dict[str, float] = {
+        "HBond": 0.55,
+        "SaltBridge": 0.55,
+        "WaterBridge": 0.55,
+        "Metal": 0.55,
+        "Halogen": 0.55,
+        "CovalentBridge": 0.45,
+        "PiStacking": 0.85,
+        "CationPi": 0.85,
+        "CHPi": 0.85,
+        "SPi": 0.85,
+        "AmidePi": 0.85,
+        "Hydrophobic": 0.85,
+    }
+    _MUTUAL_PAIR_RE = re.compile(r"\b(?:to|with)\s+each\s+other\b|\bbetween\s+[A-Za-z0-9:]+\s+and\s+[A-Za-z0-9:]+\b", re.IGNORECASE)
+    lig_words = {"ligand", "inhibitor", "drug", "compound", "substrate", "cofactor", "quinazoline", "erlotinib", "gefitinib", "osimertinib", "atp", "adp", "amp", "gtp", "gdp", "heme", "warhead", "n1", "n3"}
+    if report is not None and report.partner_resname:
+        lig_words.add(report.partner_resname.lower())
+    is_ligand_complex = bool(cpx is not None and cpx.partner_kind == "ligand")
+
+    def _contact_entry(c: Any) -> dict[str, Any]:
+        legs: list[float] = []
+        if c.kind == "WaterBridge" and isinstance(c.via_water, dict):
+            d1 = c.via_water.get("d1")
+            d2 = c.via_water.get("d2")
+            if d1 is not None:
+                legs.append(round(float(d1), 2))
+            if d2 is not None:
+                legs.append(round(float(d2), 2))
+        if not legs:
+            legs.append(round(float(c.distance), 2))
+        return {
+            "id": c.id,
+            "kind": c.kind,
+            "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq, c.partner_icode)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode)}",
+            "distance": round(float(c.distance), 2),
+            "leg_distances": legs,
+        }
+
     verified_claims: list[dict[str, Any]] = []
     for idx, cl in enumerate(raw_claims[:36], start=1):
         r_objs = [grounded_by_key[k] for k in cl["residue_keys"] if k in grounded_by_key]
         matched_r_keys = {
             (r["chain"], r["auth_seq_id"], r["icode"]) for r in r_objs if r.get("chain") and r.get("auth_seq_id") is not None
         }
-        matched_contacts: list[dict[str, Any]] = []
+        sent_low = cl["sentence"].lower()
+        mentions_ligand = is_ligand_complex and any(re.search(rf"\b{re.escape(w)}\b", sent_low) for w in lig_words)
+        explicit_mutual = bool(_MUTUAL_PAIR_RE.search(cl["sentence"]))
+
+        pair_hits_raw: list[Any] = []
+        single_hits_raw: list[Any] = []
         if report is not None and matched_r_keys:
-            # Prefer pairwise contacts linking two residues in the same sentence, then single-residue contacts
-            pair_hits = []
-            single_hits = []
             for c in report.contacts:
                 rk = (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip())
                 pk = (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip())
                 if rk in matched_r_keys and pk in matched_r_keys:
-                    pair_hits.append(c)
+                    pair_hits_raw.append(c)
                 elif rk in matched_r_keys or pk in matched_r_keys:
-                    single_hits.append(c)
-            for c in (pair_hits + single_hits)[:5]:
-                matched_contacts.append(
-                    {
-                        "id": c.id,
-                        "kind": c.kind,
-                        "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq)}",
-                        "distance": round(c.distance, 2),
-                    }
-                )
+                    single_hits_raw.append(c)
+
+        # Strict pairwise gating: when a claim names >= 2 grounded residues, NEVER let unrelated single-residue
+        # contacts certify a claimed interaction between those two residues unless it's explicitly a ligand-complex
+        # sentence referencing the ligand/drug (and NOT a mutual "to each other" residue-residue claim)!
+        multi_residue_pair_required = len(matched_r_keys) >= 2 and (not mentions_ligand or explicit_mutual)
+        eligible_raw = pair_hits_raw if multi_residue_pair_required else (pair_hits_raw + single_hits_raw)
+        matched_contacts = [_contact_entry(c) for c in eligible_raw[:6]]
+        fallback_single = [_contact_entry(c) for c in single_hits_raw[:4]] if (multi_residue_pair_required and not pair_hits_raw) else []
 
         claim_cues = set(cl["claimed_kinds"])
-        exact_kind_hit = next(
-            (mc for mc in matched_contacts if not claim_cues or mc["kind"] in claim_cues or ("PiStacking" in claim_cues and mc["kind"] in ("PiStacking", "CHPi", "CationPi"))),
-            None,
-        )
-        if exact_kind_hit is not None:
+        exact_kind_hits = [
+            mc
+            for mc in matched_contacts
+            if not claim_cues
+            or mc["kind"] in claim_cues
+            or ("PiStacking" in claim_cues and mc["kind"] in ("PiStacking", "CHPi", "CationPi"))
+        ]
+        exact_kind_hit = exact_kind_hits[0] if exact_kind_hits else None
+
+        # Evaluate claimed distance(s) against nearest arm (supports both WaterBridge legs d1 & d2!)
+        dist_check = None
+        distance_ok = True
+        if cl["claimed_distances"] and matched_contacts:
+            pool_for_dist = exact_kind_hits if exact_kind_hits else matched_contacts
+            best_dist_match: tuple[float, float, float, dict[str, Any]] | None = None
+            for claimed_d in cl["claimed_distances"]:
+                for mc in pool_for_dist:
+                    for leg_d in mc["leg_distances"]:
+                        err = abs(leg_d - claimed_d)
+                        if best_dist_match is None or err < best_dist_match[0]:
+                            best_dist_match = (err, claimed_d, leg_d, mc)
+            if best_dist_match is not None:
+                err_a, claimed_d, meas_d, best_mc = best_dist_match
+                tol = _DIST_TOL.get(best_mc["kind"], 0.65)
+                distance_ok = err_a <= tol
+                dist_check = {
+                    "claimed_a": round(claimed_d, 2),
+                    "measured_a": round(meas_d, 2),
+                    "delta_a": round(meas_d - claimed_d, 2),
+                    "tolerance_a": tol,
+                    "within_tolerance": distance_ok,
+                    "water_legs": best_mc["leg_distances"] if best_mc["kind"] == "WaterBridge" and len(best_mc["leg_distances"]) == 2 else None,
+                }
+
+        if exact_kind_hit is not None and not distance_ok and dist_check is not None:
+            verdict = "distance_mismatch"
+            verdict_badge = f"≠ Dist {dist_check['measured_a']:.2f} Å (paper {dist_check['claimed_a']:.2f} Å)"
+        elif exact_kind_hit is not None:
             verdict = "confirmed"
-            verdict_badge = f"✓ {exact_kind_hit['kind']} {exact_kind_hit['distance']:.2f} Å"
-        elif matched_contacts or any(r["status"] == "in_interface" for r in r_objs):
+            disp_d = dist_check["measured_a"] if dist_check is not None else exact_kind_hit["distance"]
+            verdict_badge = f"✓ {exact_kind_hit['kind']} {disp_d:.2f} Å"
+        elif matched_contacts:
             verdict = "partial"
-            verdict_badge = f"◐ {matched_contacts[0]['kind']} {matched_contacts[0]['distance']:.2f} Å" if matched_contacts else "◐ Interface residue"
+            verdict_badge = f"◐ {matched_contacts[0]['kind']} {matched_contacts[0]['distance']:.2f} Å"
+        elif multi_residue_pair_required and (claim_cues or cl["claimed_distances"]):
+            verdict = "unverified"
+            verdict_badge = "✕ No direct pairwise contact"
+        elif any(r["status"] == "in_interface" for r in r_objs) and not multi_residue_pair_required:
+            verdict = "partial"
+            verdict_badge = "◐ Interface residue"
         elif matched_r_keys:
             verdict = "context_only"
             verdict_badge = "○ Mapped in 3D"
         else:
             verdict = "unverified"
             verdict_badge = "? Not in active structure"
-
-        dist_check = None
-        if cl["claimed_distances"] and matched_contacts:
-            claimed_d = cl["claimed_distances"][0]
-            best_c = min(matched_contacts, key=lambda mc: abs(mc["distance"] - claimed_d))
-            dist_check = {
-                "claimed_a": round(claimed_d, 2),
-                "measured_a": best_c["distance"],
-                "delta_a": round(best_c["distance"] - claimed_d, 2),
-            }
 
         verified_claims.append(
             {
@@ -1107,7 +1271,7 @@ def ground_paper_on_complex(
                 "verdict": verdict,
                 "verdict_badge": verdict_badge,
                 "distance_check": dist_check,
-                "matched_contacts": matched_contacts,
+                "matched_contacts": matched_contacts if matched_contacts else fallback_single,
             }
         )
 
@@ -1116,7 +1280,7 @@ def ground_paper_on_complex(
         grounded_by_key.values(),
         key=lambda r: (status_rank.get(r["status"], 9), -r["mention_count"], r["seq_num"]),
     )
-    verdict_rank = {"confirmed": 0, "partial": 1, "context_only": 2, "unverified": 3}
+    verdict_rank = {"confirmed": 0, "distance_mismatch": 1, "partial": 2, "context_only": 3, "unverified": 4}
     verified_claims.sort(key=lambda c: (verdict_rank.get(c["verdict"], 9), c["page"]))
 
     words = sum(len(p.split()) for p in pages)
@@ -1129,6 +1293,7 @@ def ground_paper_on_complex(
         "not_in_structure": sum(1 for r in sorted_residues if r["status"] == "not_in_structure"),
         "claims_total": len(verified_claims),
         "claims_confirmed": sum(1 for c in verified_claims if c["verdict"] == "confirmed"),
+        "claims_mismatch": sum(1 for c in verified_claims if c["verdict"] == "distance_mismatch"),
         "claims_partial": sum(1 for c in verified_claims if c["verdict"] == "partial"),
     }
 

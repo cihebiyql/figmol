@@ -306,3 +306,294 @@ def test_pdf_parser_adversarial_security_and_raw_streaming(tmp_path: Path):
     body = r_raw.json()
     assert body["extraction_status"] == "ok" and body["summary"]["verified_contact"] >= 3
     assert body["filename"] == "1m17 review sheet.pdf"
+
+
+def _assert_valid_pdf_binary(pdf_bytes: bytes) -> None:
+    """Strict ISO 32000-1 PDF 1.4 binary validator: exact 20-byte xref entries, matching object headers, exact /Length."""
+    assert pdf_bytes.startswith(b"%PDF-1.4\n")
+    m_sx = re.search(rb"startxref\r?\n(\d+)\r?\n%%EOF", pdf_bytes)
+    assert m_sx is not None, "Missing startxref / %%EOF"
+    xref_off = int(m_sx.group(1))
+    assert pdf_bytes[xref_off : xref_off + 4] == b"xref"
+    trailer_pos = pdf_bytes.index(b"trailer", xref_off)
+    xref_block = pdf_bytes[xref_off:trailer_pos].splitlines(keepends=True)
+    # Header: xref\n, 0 N\n, then N entries each strictly 20 bytes!
+    entries = xref_block[2:]
+    assert len(entries) >= 4
+    for idx, ent in enumerate(entries):
+        assert len(ent) == 20, f"xref entry {idx} has {len(ent)} bytes instead of 20: {ent!r}"
+        if idx == 0:
+            assert ent.startswith(b"0000000000 65535 f")
+        else:
+            off = int(ent[:10])
+            expected_hdr = f"{idx} 0 obj\n".encode("ascii")
+            assert pdf_bytes[off : off + len(expected_hdr)] == expected_hdr, f"Obj {idx} offset {off} mismatch"
+
+    # Verify every stream's /Length equals exact byte count between stream\n and \nendstream
+    for sm in re.finditer(rb"/Length\s+(\d+)\s*>>\nstream\n", pdf_bytes):
+        decl_len = int(sm.group(1))
+        st_start = sm.end()
+        assert pdf_bytes[st_start + decl_len : st_start + decl_len + 10] == b"\nendstream"
+
+
+def test_pdf_binary_validator_transforms_unicode_and_bombs(tmp_path: Path):
+    """Verify ISO xref offsets, OCG layers, SVG S/T/arcs/transforms/rx!=ry, dark-bg fill, cp1252/Greek, alpha crop & bombs."""
+    import pytest
+
+    from figmol.compiler.pdf_exporter import compose_vector_pdf_bytes
+
+    # 1. Alpha-only crop: transparent border contains non-zero RGB (255,0,0,0), opaque center is 20x20
+    im = Image.new("RGBA", (200, 120), (255, 0, 0, 0))
+    for y in range(40, 60):
+        for x in range(80, 100):
+            im.putpixel((x, y), (20, 90, 180, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">'
+        '<g id="panel-primary-3d" transform="translate(10,15) scale(1.1) rotate(5)">'
+        '<rect x="5" y="5" width="40" height="24" rx="3" ry="9" fill="#FFFFFF" stroke="#0B6BCB" stroke-width="0.05" />'
+        '<ellipse cx="70" cy="30" rx="12" ry="6" fill="none" stroke="#10B981" stroke-width="1" />'
+        '<polygon points="10,60 30,60 20,80" fill="#7C3AED" fill-opacity="0.4" />'
+        '<path d="M 10 90 C 20 70 30 70 40 90 S 60 110 70 90 Q 80 70 90 90 T 110 90 a5,5 0 0110,0 Z" stroke="#0F172A" stroke-width="1" fill="none" />'
+        "</g>"
+        '<g id="panel-secondary">'
+        '<text x="100" y="105" font-size="11" fill="#F1F5F9">NF-κB · Förster · χ η ζ Φ Σ · 中</text>'
+        "</g></svg>"
+    )
+
+    # Dark canvas keeps opaque background fill so light text stays visible; /Title uses UTF-16BE
+    pdf_dark = compose_vector_pdf_bytes(
+        png_bytes, svg, width_mm=85.0, height_mm=51.0, background_hex="#0F172A", transparent_bg=False, title="NF-κB Förster 测试"
+    )
+    _assert_valid_pdf_binary(pdf_dark)
+    assert b"/OCProperties" in pdf_dark
+    assert b"/Title <FEFF" in pdf_dark
+    assert b"/Width 20 /Height 20" in pdf_dark, "Alpha-only crop failed to ignore non-zero RGB inside alpha=0 border!"
+
+    streams = _decompress_pdf_streams(pdf_dark)
+    page_stream = next(s for s in streams if b"/Im3D Do" in s)
+    assert b"/OC /OC1 BDC" in page_stream
+    assert b"0.0588 0.0902 0.1647 rg 0 0" in page_stream  # dark background painted!
+    assert b"0.250 w" in page_stream  # print-safe 0.25 pt hairline floor enforced!
+    assert b"?" in page_stream  # unrepresentable CJK visibly marked rather than silently erased!
+    assert b"\\366" in page_stream  # cp1252 'ö' (0xF6 = 0o366) preserved in Förster!
+
+    # Engine dark-canvas default never strips dark background even when spec.postprocessing.transparent_3d=True
+    from figmol.spec.models import SpecPatch
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache_dark")
+    eng.open_structure(str(BENCH / "1M17.cif"))
+    eng.apply_patch(SpecPatch(reason="Dark bg", updates={"postprocessing": {"background": "#0F172A", "transparent_3d": True}}))
+    eng_pdf = eng.export_publication_pdf(png_bytes, svg, include_sheet=False)
+    _assert_valid_pdf_binary(eng_pdf)
+    eng_stream = next(s for s in _decompress_pdf_streams(eng_pdf) if b"/Im3D Do" in s)
+    assert b"0.0588 0.0902 0.1647 rg 0 0" in eng_stream
+
+    # 2. PNG decompression bomb (>12000 px dimension) & SVG <!ENTITY bomb rejected loudly
+    bomb_im = Image.new("1", (13000, 13000), 0)
+    bomb_buf = io.BytesIO()
+    bomb_im.save(bomb_buf, format="PNG")
+    with pytest.raises(ValueError, match="ceiling|pixel"):
+        compose_vector_pdf_bytes(bomb_buf.getvalue(), svg)
+
+    entity_svg = '<!DOCTYPE svg [<!ENTITY x "AAAA">]><svg width="100" height="100">&x;</svg>'
+    with pytest.raises(ValueError, match="DTD/ENTITY"):
+        compose_vector_pdf_bytes(png_bytes, entity_svg)
+
+
+def test_a4_manuscript_sheet_full_pagination_and_diff_table(tmp_path: Path):
+    """Verify 61 contacts, long caption, long methods, active Δ-Diff Table S2, full CLI & Page X of N survive zero-truncation."""
+    from figmol.compiler.pdf_exporter import compose_manuscript_sheet_pdf_bytes
+
+    im_buf = io.BytesIO()
+    Image.new("RGBA", (320, 200), (40, 120, 190, 255)).save(im_buf, format="PNG")
+    contacts_61 = [
+        ["HBond", f"B:Res{i}", "N", f"A:Met{700 + i}", "O", f"{2.60 + (i % 5) * 0.08:.2f}", "D:155", "18.4", "Geometry"]
+        for i in range(1, 62)
+    ]
+    diff_rows = [
+        ["GAINED", "HBond", "B:Tyr10.OH", "A:Asp30.OD1", "2.75 Å"],
+        ["LOST", "SaltBridge", "B:Lys417.NZ", "A:Asp30.OD2", "2.91 Å"],
+        ["MUTATED", "PiStacking", "B:Phe501.RING", "A:Tyr41.RING", "+0.42 Å"],
+    ]
+    long_methods = " ".join(f"MethodSentence{i} verifies strict threshold parity at 3.5 A." for i in range(1, 55)) + " FINAL_METHOD_TOKEN_OK."
+    long_caption = " ".join(f"CaptionClause{i} describes interface burial." for i in range(1, 45)) + " FINAL_CAPTION_TOKEN_OK."
+    long_cli = "figmol render very_long_structure_filename_2026_final_v2.cif --template T8_pocket_single_col --receptor A --partner B --ligand AQ4 --assembly bioassembly --dpi 600 --pdf-sheet -o ./figures_out"
+
+    pdf_bytes = compose_manuscript_sheet_pdf_bytes(
+        im_buf.getvalue(),
+        '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"></svg>',
+        width_mm=85.0,
+        height_mm=72.0,
+        background_hex="#FFFFFF",
+        title="very_long_structure_filename_2026_final_v2 — Interface Figure",
+        subtitle="X-RAY DIFFRACTION · T8_pocket_single_col",
+        caption_text=long_caption,
+        methods_text=long_methods,
+        equivalent_cli=long_cli,
+        contacts_rows=contacts_61,
+        diff_summary={"reference_name": "WT", "variant_name": "Mut", "delta_buried_area_a2": -42.5, "status_counts": {"gained": 1, "lost": 1, "mutated": 1, "strengthened": 0, "weakened": 0}},
+        diff_rows=diff_rows,
+    )
+    _assert_valid_pdf_binary(pdf_bytes)
+    ext = extract_pdf_text(pdf_bytes, fallback_title="LongSheet")
+    assert ext.status == "ok" and len(ext.pages) >= 4
+    full_txt = "\n".join(ext.pages)
+    norm_txt = " ".join(full_txt.split())
+    assert "FINAL_CAPTION_TOKEN_OK" in full_txt
+    assert "FINAL_METHOD_TOKEN_OK" in full_txt
+    assert "Supplementary Table S2" in full_txt and "GAINED" in full_txt and "B:Tyr10.OH" in full_txt
+    assert "A:Met761" in full_txt  # 61st contact present on second Table S1 page!
+    assert "--assembly bioassembly" in norm_txt and "./figures_out" in norm_txt
+    assert f"Page {len(ext.pages)} of {len(ext.pages)}" in full_txt
+
+
+def test_paper_companion_scientific_truthfulness_and_lexer_hardening(tmp_path: Path):
+    """Verify Codex P0/P1 fixes: no false-positive pairwise confirmation, distance mismatch verdict, stream-aware lexer, ASCII85, offset & spans."""
+    eng = StudioEngine(cache_dir=tmp_path / "cache_truth")
+    eng.open_structure(str(BENCH / "1M17.cif"))
+
+    # 1. Codex P0 #1: Unrelated receptor-ligand contacts MUST NOT certify a claimed Met769<->Thr766 bond!
+    false_pair = eng.analyze_paper_text("Met769 and Thr766 form a hydrogen bond to each other.", title="FalsePair")
+    assert len(false_pair["claims"]) == 1
+    assert false_pair["claims"][0]["verdict"] == "unverified"
+    assert false_pair["summary"]["claims_confirmed"] == 0
+
+    # 2. Codex P0 #2: Grossly wrong distance (9.99 A vs 2.70 A) MUST downgrade to distance_mismatch!
+    bad_dist = eng.analyze_paper_text("Met769 forms a hydrogen bond with erlotinib at 9.99 Å.", title="BadDist")
+    assert bad_dist["claims"][0]["verdict"] == "distance_mismatch"
+    assert bad_dist["claims"][0]["distance_check"]["within_tolerance"] is False
+    assert bad_dist["summary"]["claims_confirmed"] == 0 and bad_dist["summary"]["claims_mismatch"] == 1
+
+    # 3. Claude P1: WaterBridge compares against nearest leg (2.78 A matches leg 1 of 2.78/3.10 A -> delta 0.0!)
+    wb_ok = eng.analyze_paper_text("Thr766 forms a water bridge with erlotinib at 2.78 Å.", title="WaterLeg")
+    assert wb_ok["claims"][0]["verdict"] == "confirmed"
+    assert abs(wb_ok["claims"][0]["distance_check"]["delta_a"]) <= 0.05
+
+    # 4. Codex P1 #5: Long >360 char sentence keeps all inline_spans strictly inside len(sentence)
+    long_sent = ("X" * 345) + " Met769 and Thr766 form a hydrogen bond with erlotinib at 2.70 Å in the hinge pocket."
+    res_long = eng.analyze_paper_text(long_sent, title="LongSpan")
+    for cl in res_long["claims"]:
+        for sp in cl["inline_spans"]:
+            assert 0 <= sp["start"] < sp["end"] <= len(cl["sentence"])
+
+    # 5. Codex P0 #1 on PPI (6M0J): Lys417<->Tyr41 has NO direct contact (even though each contacts another partner!)
+    eng.open_structure(str(BENCH / "6M0J.cif"))
+    false_ppi = eng.analyze_paper_text("Lys417 forms a salt bridge with Tyr41.", title="FalsePPI")
+    assert false_ppi["claims"][0]["verdict"] == "unverified"
+
+    # 6. Codex P1 #1–#3: Embedded `endobj` & `/Encrypt 2 0 R` inside stream + `<~...~>` ASCII85 framing
+    a85_src = b"BT /F1 10 Tf (Met769 forms a key hydrogen bond with erlotinib endobj /Encrypt 2 0 R while Thr766 bridges water.) Tj ET"
+    a85_enc = base64.a85encode(a85_src, adobe=True)
+    tricky_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Filter /ASCII85Decode /Length " + str(len(a85_enc)).encode("ascii") + b" >>\nstream\n"
+        + a85_enc
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    ext = extract_pdf_text(tricky_pdf, fallback_title="TrickyStream")
+    assert ext.status == "ok" and "Met769" in ext.pages[0] and "Thr766" in ext.pages[0]
+
+    # 7. Codex P1 #4: Homodimer duplicate chain NEVER invents consensus offset from 1 single paper mention!
+    st_dim = gemmi.read_structure(str(BENCH / "1M17.cif"))
+    ch_copy = st_dim[0][0].clone()
+    ch_copy.name = "B"
+    st_dim[0].add_chain(ch_copy)
+    hom_cif = tmp_path / "homodimer_offset.cif"
+    st_dim.make_mmcif_document().write_file(str(hom_cif))
+    eng.open_structure(str(hom_cif))
+    one_mention = eng.analyze_paper_text("Met771 is discussed in the kinase fold.", title="OneMention")
+    assert one_mention["detected_offset"] is None, f"Duplicate chain fabricated fake offset: {one_mention['detected_offset']}"
+
+
+def test_multi_system_end_to_end_pdf_export_and_hardening(tmp_path: Path):
+    """End-to-end PDF export + multipart in-memory companion round-trip across VHH (7C8V), Zn-enzyme (6M0J), and macrocycles (5O45, 1CWA), plus StructLint/Metrics/MCP/API hardening."""
+    import pytest
+
+    from figmol.mcp_server.server import _SessionPool
+    from figmol.science.metrics import compute_ipsae_and_pdockq2
+
+    eng = StudioEngine(cache_dir=tmp_path / "cache_e2e")
+    app = create_app(engine=eng, session_token="e2e-tok")
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": "e2e-tok"}
+
+    im_buf = io.BytesIO()
+    Image.new("RGBA", (320, 200), (240, 244, 248, 255)).save(im_buf, format="PNG")
+    png_bytes = im_buf.getvalue()
+
+    # 1. Multi-system A4 PDF export -> pure-RAM multipart upload -> verified 3D grounding across 4 distinct structural classes
+    for pdb_id, tpl, expected_token in [
+        ("7C8V", "T1_overview_inset", "Arg59"),
+        ("6M0J", "T1_overview_inset", "Lys417"),
+        ("5O45", "T6_cyclic_modification", "CCS13"),
+        ("1CWA", "T6_cyclic_modification", "MLE3"),
+    ]:
+        eng.open_structure(str(BENCH / f"{pdb_id}.cif"), template_id=tpl)
+        svg, _ = eng.compose_svg_from_projections(projected_primary={})
+        sheet_pdf = eng.export_publication_pdf(png_bytes, svg, include_sheet=True)
+        _assert_valid_pdf_binary(sheet_pdf)
+        r_mp = client.post(
+            "/api/paper/analyze-pdf",
+            files={"file": (f"{pdb_id}_sheet.pdf", sheet_pdf, "application/pdf")},
+            headers=hdr,
+        )
+        assert r_mp.status_code == 200, f"{pdb_id} multipart PDF failed: {r_mp.text}"
+        js = r_mp.json()
+        assert js["extraction_status"] == "ok"
+        assert js["summary"]["verified_contact"] >= 3, f"{pdb_id} round-trip lost contacts: {js['summary']}"
+        all_keys = " ".join(r["key"] for r in js["residues"])
+        assert expected_token in all_keys, f"{pdb_id} expected {expected_token} in {all_keys}"
+
+    # 2. StructLint catches synthetic real N...N (2.38 A) and ZN...C (1.90 A) clashes while keeping 6M0J Zn coordination clean
+    st_clash = gemmi.Structure()
+    mdl = gemmi.Model("1")
+    ch_a = gemmi.Chain("A")
+    for seq, rname, aname, el, pos in [
+        (1, "ALA", "N", "N", (0.0, 0.0, 0.0)),
+        (2, "ALA", "CA", "C", (30.0, 0.0, 0.0)),  # spacer residue so res 1 & res 5 are non-adjacent in polymer order
+        (5, "ALA", "N", "N", (2.38, 0.0, 0.0)),  # backbone N...N clash (cannot H-bond!)
+        (10, "ZN", "ZN", "Zn", (10.0, 0.0, 0.0)),
+        (12, "ALA", "CB", "C", (11.90, 0.0, 0.0)),  # non-coordinating ZN...C clash!
+    ]:
+        res = gemmi.Residue()
+        res.name = rname
+        res.seqid = gemmi.SeqId(str(seq))
+        atom = gemmi.Atom()
+        atom.name = aname
+        atom.element = gemmi.Element(el)
+        atom.pos = gemmi.Position(*pos)
+        res.add_atom(atom)
+        ch_a.add_residue(res)
+    mdl.add_chain(ch_a)
+    st_clash.add_model(mdl)
+    clash_cif = tmp_path / "synth_clash.cif"
+    st_clash.make_mmcif_document().write_file(str(clash_cif))
+    eng.open_structure(str(clash_cif))
+    lint_syn = eng.lint_active_structure()
+    assert lint_syn["stats"]["steric_clashes"] == 2, f"Expected both N..N and ZN..C real clashes: {lint_syn['diagnostics']}"
+
+    # 3. Metrics rejects non-square PAE matrix cleanly
+    eng.open_structure(str(BENCH / "6M0J.cif"))
+    assert eng.active_complex is not None
+    eng.active_complex.pae_matrix = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]  # non-square 2x3
+    assert compute_ipsae_and_pdockq2(eng.active_complex) == {}
+
+    # 4. MCP SessionPool enforces valid session_id and bounded LRU eviction (never unbounded RAM)
+    pool = _SessionPool(max_sessions=3)
+    with pytest.raises(ValueError, match="Invalid session_id"):
+        pool.lock("../../evil session")
+    for idx in range(8):
+        pool.engine(f"sess_{idx}")
+    assert len(pool._engines) <= 3
+
+    # 5. API error responses redact local absolute filesystem paths
+    r_bad = client.post("/api/open", json={"path_or_id": r"D:\secret\nonexistent_99999.cif"}, headers=hdr)
+    assert r_bad.status_code == 400
+    assert r"D:\secret" not in r_bad.json()["detail"]

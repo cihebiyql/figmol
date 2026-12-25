@@ -415,9 +415,11 @@ export function PaperCompanionPane({
               const borderCol =
                 cl.verdict === 'confirmed'
                   ? 'border-l-[var(--fm-ok-ink)]'
-                  : cl.verdict === 'partial'
-                    ? 'border-l-[var(--fm-accent)]'
-                    : 'border-l-[var(--fm-border-strong)]';
+                  : cl.verdict === 'distance_mismatch'
+                    ? 'border-l-[var(--fm-danger-ink)]'
+                    : cl.verdict === 'partial'
+                      ? 'border-l-[var(--fm-accent)]'
+                      : 'border-l-[var(--fm-border-strong)]';
               const firstRes = cl.residue_keys
                 .map((k) => residueMap.get(k))
                 .find((r) => r?.chain && r.auth_seq_id !== null && r.auth_seq_id !== undefined);
@@ -432,17 +434,27 @@ export function PaperCompanionPane({
                       className={`px-2 py-0.5 rounded-full font-semibold fm-num ${
                         cl.verdict === 'confirmed'
                           ? 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]'
-                          : cl.verdict === 'partial'
-                            ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
-                            : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
+                          : cl.verdict === 'distance_mismatch'
+                            ? 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]'
+                            : cl.verdict === 'partial'
+                              ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                              : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                       }`}
                     >
                       {cl.verdict_badge}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {cl.distance_check && (
-                        <span className="fm-mono fm-num text-[10px] text-[var(--fm-ink-muted)]">
-                          {cl.distance_check.claimed_a}Å → {cl.distance_check.measured_a}Å
+                        <span
+                          className={`fm-mono fm-num text-[10px] ${
+                            cl.distance_check.within_tolerance === false
+                              ? 'text-[var(--fm-danger-ink)] font-semibold'
+                              : 'text-[var(--fm-ink-muted)]'
+                          }`}
+                        >
+                          {lang === 'zh'
+                            ? `原文 ${cl.distance_check.claimed_a.toFixed(2)} Å · 实测 ${cl.distance_check.measured_a.toFixed(2)} Å`
+                            : `Paper ${cl.distance_check.claimed_a.toFixed(2)} Å · Model ${cl.distance_check.measured_a.toFixed(2)} Å`}
                         </span>
                       )}
                       {pdfBlobUrl && (
@@ -480,10 +492,11 @@ export function PaperCompanionPane({
       {/* VIEW 3: CURATED CLASSIC PAPERS + PDF UPLOAD + TEXT PASTE */}
       {tab === 'library' && (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
-          {/* PDF Drop / Pick Card */}
-          <div
+          {/* PDF Drop / Pick Card (accessible keyboard button) */}
+          <button
+            type="button"
             onClick={() => fileRef.current?.click()}
-            className="p-4 rounded-xl border border-dashed border-[var(--fm-border-strong)] hover:border-[var(--fm-accent)] bg-[var(--fm-bg-surface)] text-center space-y-1.5 cursor-pointer transition"
+            className="w-full p-4 rounded-xl border border-dashed border-[var(--fm-border-strong)] hover:border-[var(--fm-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fm-accent)] bg-[var(--fm-bg-surface)] text-center space-y-1.5 cursor-pointer transition"
           >
             <FileText className="w-5 h-5 mx-auto text-[var(--fm-accent-ink)]" />
             <div className="font-semibold text-[var(--fm-ink-primary)]">
@@ -491,10 +504,10 @@ export function PaperCompanionPane({
             </div>
             <p className="text-[11px] text-[var(--fm-ink-muted)]">
               {lang === 'zh'
-                ? '纯本地解析 · 不上传云端 · 左栏高清读 PDF，右栏 3D 自动提取 PDB 与残基验真'
-                : '100% local · read native PDF on left while grounding PDB IDs & residues in 3D'}
+                ? '纯本地内存解析 · 不落盘、不上传云端 · 左栏读 PDF，右栏 3D 自动验真'
+                : '100% in-memory local parsing · read native PDF on left while grounding in 3D'}
             </p>
-          </div>
+          </button>
 
           {/* 5 Curated Classic Paper Cards */}
           <div className="space-y-2">

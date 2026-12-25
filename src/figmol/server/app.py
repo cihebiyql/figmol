@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from pathlib import Path
@@ -18,9 +19,22 @@ from figmol._version import __version__
 from figmol.engine import StudioEngine, validate_safe_out_dir, validate_safe_stem
 from figmol.spec.models import CameraPose, SpecPatch
 
+logger = logging.getLogger("figmol.server")
+
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB upload cap
 SHA_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 STATIC_UI_DIR = Path(__file__).resolve().parent.parent / "static_ui"
+_ABS_PATH_REDACT_RE = re.compile(r"(?:[A-Za-z]:\\[^\s'\",;)]+|(?:/(?:Users|home|var|tmp|opt|etc|root)/[^\s'\",;)]+))")
+
+
+def _safe_error_detail(exc: Exception, fallback: str = "Request could not be completed.") -> str:
+    """Log raw exception server-side and return a client-safe message stripped of local absolute paths."""
+    logger.warning("FigMOL API error (%s): %s", type(exc).__name__, exc)
+    raw = str(exc).strip()
+    if not raw:
+        return fallback
+    sanitized = _ABS_PATH_REDACT_RE.sub("<local-path>", raw)
+    return sanitized[:260]
 
 
 class OpenRequest(BaseModel):
@@ -136,6 +150,7 @@ class ExportPdfRequest(BaseModel):
     svg: str
     stem: str = "figmol_figure"
     include_sheet: bool = False
+    transparent_bg: bool | None = None
 
 
 class PaperTextRequest(BaseModel):
@@ -331,7 +346,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             )
             payload = _view_payload()
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to open structure.")) from exc
         await _broadcast_state(payload)
         return payload
 
@@ -355,7 +370,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             eng.open_structure(str(dest), template_id=template_id)
             payload = _view_payload()
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to parse uploaded structure.")) from exc
         await _broadcast_state(payload)
         return payload
 
@@ -694,14 +709,16 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
             if len(png_bytes) > 25 * 1024 * 1024:
                 raise ValueError("3D image exceeds 25 MB limit.")
             safe_stem = validate_safe_stem(req.stem)
-            pdf_bytes = eng.export_publication_pdf(png_bytes, req.svg, include_sheet=req.include_sheet)
+            pdf_bytes = eng.export_publication_pdf(
+                png_bytes, req.svg, include_sheet=req.include_sheet, transparent_bg=req.transparent_bg
+            )
             return Response(
                 content=pdf_bytes,
                 media_type="application/pdf",
                 headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pdf"'},
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to compile publication PDF.")) from exc
 
     @app.get("/api/paper/curated")
     async def paper_curated_list(x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:
@@ -732,29 +749,43 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         x_figmol_token: str | None = Header(default=None),
         x_figmol_filename: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Extract text & structural claims from an uploaded PDF strictly in memory (never written to disk)."""
+        """Extract text & structural claims from an uploaded PDF strictly in memory (zero OS temp-file spooling)."""
+        from email.parser import BytesParser
+        from email.policy import default as email_default_policy
         from urllib.parse import unquote
 
         from figmol.science.paper_companion import MAX_PDF_BYTES
 
         _verify_token(x_figmol_token)
-        ctype = (request.headers.get("content-type") or "").lower()
+        ctype = request.headers.get("content-type") or ""
+        ctype_low = ctype.lower()
         filename = "paper.pdf"
-        if "multipart/form-data" in ctype:
-            form = await request.form()
-            up = form.get("file")
-            if up is None or isinstance(up, str):
-                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart upload.")
-            raw = await up.read(MAX_PDF_BYTES + 1)
+
+        # Stream ALL upload types into a bounded in-memory bytearray so even multipart >1 MiB NEVER spools to disk!
+        max_envelope = MAX_PDF_BYTES + (256 * 1024 if "multipart/form-data" in ctype_low else 0)
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > max_envelope:
+                raise HTTPException(status_code=413, detail="Uploaded PDF exceeds 30 MB limit.")
+
+        if "multipart/form-data" in ctype_low:
+            mime_raw = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore") + bytes(buf)
+            msg = BytesParser(policy=email_default_policy).parsebytes(mime_raw)
+            raw = b""
+            if msg.is_multipart():
+                for part in msg.iter_parts():
+                    disp_name = part.get_param("name", header="content-disposition")
+                    if disp_name == "file":
+                        payload = part.get_payload(decode=True)
+                        raw = bytes(payload) if isinstance(payload, (bytes, bytearray)) else b""
+                        part_fn = part.get_filename()
+                        if part_fn:
+                            filename = Path(part_fn).name or "paper.pdf"
+                        break
             if len(raw) > MAX_PDF_BYTES:
                 raise HTTPException(status_code=413, detail="Uploaded PDF exceeds 30 MB limit.")
-            filename = Path(str(getattr(up, "filename", None) or "paper.pdf")).name
         else:
-            buf = bytearray()
-            async for chunk in request.stream():
-                buf.extend(chunk)
-                if len(buf) > MAX_PDF_BYTES:
-                    raise HTTPException(status_code=413, detail="Uploaded PDF exceeds 30 MB limit.")
             raw = bytes(buf)
             if x_figmol_filename:
                 filename = Path(unquote(x_figmol_filename)).name or "paper.pdf"
@@ -763,7 +794,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         try:
             return eng.analyze_paper_pdf(raw, filename=filename)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to analyze PDF.")) from exc
 
     @app.post("/api/paper/analyze-text")
     async def paper_analyze_text(
@@ -775,7 +806,7 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
         try:
             return eng.analyze_paper_text(req.text, title=req.title)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_safe_error_detail(exc, "Failed to analyze paper text.")) from exc
 
     @app.post("/api/paper/reground")
     async def paper_reground(x_figmol_token: str | None = Header(default=None)) -> dict[str, Any]:

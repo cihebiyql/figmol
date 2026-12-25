@@ -198,18 +198,20 @@ def assess_developability(
     model = st[0]
     gemmi_ch = next((ch for ch in model if ch.name == chain_id), None)
 
-    # Identify covalently bridged Cys vs true Disulf Cys (only true S-S bridges contribute to ε280 oxidized!)
+    # Identify covalently bridged Cys vs true Disulf Cys (preserving Kabat insertion codes!)
     bonded_cys_seqs: set[tuple[int, str]] = set()
     disulf_cys_seqs: set[tuple[int, str]] = set()
     for cb in cpx.covalent_bonds + cpx.repaired_cyclic_bonds:
         if cb.chain1 == chain_id and cb.resname1 == "CYS":
-            bonded_cys_seqs.add((cb.auth_seq1, ""))
+            k1 = (cb.auth_seq1, cb.icode1.strip())
+            bonded_cys_seqs.add(k1)
             if cb.bond_type == "Disulf":
-                disulf_cys_seqs.add((cb.auth_seq1, ""))
+                disulf_cys_seqs.add(k1)
         if cb.chain2 == chain_id and cb.resname2 == "CYS":
-            bonded_cys_seqs.add((cb.auth_seq2, ""))
+            k2 = (cb.auth_seq2, cb.icode2.strip())
+            bonded_cys_seqs.add(k2)
             if cb.bond_type == "Disulf":
-                disulf_cys_seqs.add((cb.auth_seq2, ""))
+                disulf_cys_seqs.add(k2)
 
     # Interface residue set with insertion code awareness
     interface_seqs: set[tuple[int, str]] = set()
@@ -218,15 +220,38 @@ def assess_developability(
             if r["chain"] == chain_id:
                 interface_seqs.add((int(r["auth_seq_id"]), str(r.get("icode") or "").strip()))
 
-    # Compute per-residue SASA strictly in THERAPEUTIC ENTITY context (target chain + paired Fab VH/VL mate if antibody,
-    # EXCLUDING antigen/receptor partner!) so paratope PTM hotspots aren't masked by antigen while buried VH-VL interfaces
-    # don't produce false-positive exposed hydrophobic patches!
+    # Compute per-residue SASA strictly in THERAPEUTIC ENTITY context (target chain + ONLY its closest physically
+    # paired Fab VH/VL mate within 8 Å, EXCLUDING antigen and unrelated Fab copies in multi-Fab assemblies!)
     entity_chain_ids: set[str] = {chain_id}
-    if chosen_ch_summary is not None and chosen_ch_summary.role in ("antibody_vh", "antibody_vl"):
+    if chosen_ch_summary is not None and chosen_ch_summary.role in ("antibody_vh", "antibody_vl") and gemmi_ch is not None:
         mate_role = "antibody_vl" if chosen_ch_summary.role == "antibody_vh" else "antibody_vh"
-        for ch_s in cpx.chains:
-            if ch_s.role == mate_role:
-                entity_chain_ids.add(ch_s.auth_asym_id)
+        cand_mates = [ch_s.auth_asym_id for ch_s in cpx.chains if ch_s.role == mate_role and ch_s.auth_asym_id != chain_id]
+        if len(cand_mates) == 1:
+            entity_chain_ids.add(cand_mates[0])
+        elif len(cand_mates) > 1:
+            src_pts = np.array(
+                [[a.pos.x, a.pos.y, a.pos.z] for r in gemmi_ch.get_polymer() for a in select_primary_atoms(r)],
+                dtype=float,
+            )
+            if len(src_pts) > 0:
+                src_tree = cKDTree(src_pts)
+                best_mate: tuple[float, str] | None = None
+                for m_cid in cand_mates:
+                    m_ch = next((ch for ch in model if ch.name == m_cid), None)
+                    if m_ch is None:
+                        continue
+                    m_pts = np.array(
+                        [[a.pos.x, a.pos.y, a.pos.z] for r in m_ch.get_polymer() for a in select_primary_atoms(r)],
+                        dtype=float,
+                    )
+                    if len(m_pts) == 0:
+                        continue
+                    dists, _ = src_tree.query(m_pts, k=1)
+                    d_min = float(np.min(dists))
+                    if d_min <= 8.0 and (best_mate is None or d_min < best_mate[0]):
+                        best_mate = (d_min, m_cid)
+                if best_mate is not None:
+                    entity_chain_ids.add(best_mate[1])
     entity_coords_list: list[list[float]] = []
     entity_radii_list: list[float] = []
     complex_coords_list: list[list[float]] = []
@@ -367,7 +392,7 @@ def assess_developability(
             _add_liab(i, "oxidation", "W", "medium", "Highly exposed Trp susceptible to photo-oxidation.", "oxidation_W")
         if aa == "N" and nxt != "P" and nxt2 in ("S", "T") and nxt:
             _add_liab(i, "n_glycosylation", f"N{nxt}{nxt2}", "high", "Canonical N-linked glycosylation sequon.", "n_glycosylation")
-        if aa == "C" and (e["auth_seq_id"], "") not in bonded_cys_seqs:
+        if aa == "C" and (e["auth_seq_id"], e["icode"]) not in bonded_cys_seqs:
             _add_liab(i, "unpaired_cys", "C", "high", "Unpaired free Cysteine thiol (aggregation/scrambling risk).", "unpaired_cys")
         if aa in ("K", "R") and nxt in ("K", "R"):
             _add_liab(i, "proteolysis", f"{aa}{nxt}", "low", "Dibasic proteolytic cleavage motif.", "proteolysis_dibasic")

@@ -22,7 +22,7 @@
 
   --fm-ink-primary: #141518;
   --fm-ink-secondary: #4B4F58;
-  --fm-ink-muted: #767A86;
+  --fm-ink-muted: #656974;
 
   /* Single Authoritative Scientific Accent (Prussian Cobalt) */
   --fm-accent: #0B6BCB;
@@ -74,10 +74,10 @@
 
   --fm-ink-primary: #EDF2F9;
   --fm-ink-secondary: #9CABC2;
-  --fm-ink-muted: #6C7C96;
+  --fm-ink-muted: #8999B3;
 
-  --fm-accent: #0E7BE0;
-  --fm-accent-hover: #248CF0;
+  --fm-accent: #0B6FCC;
+  --fm-accent-hover: #095EB0;
   --fm-accent-ink: #7DD3FC;
   --fm-accent-ring: rgba(56, 189, 248, 0.22);
 
@@ -164,6 +164,11 @@
   color: var(--fm-ink-muted);
 }
 
+:lang(zh) .fm-eyebrow {
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
 .studio-glass {
   background: var(--fm-bg-glass);
   backdrop-filter: blur(14px);
@@ -174,7 +179,7 @@
   background: var(--fm-bg-chrome);
 }
 
-/* Unified Dark-Studio cohesion for drawers/popovers so ZERO glaring white slabs remain in Obsidian mode */
+/* Unified Dark-Studio cohesion for drawers/popovers so ZERO glaring white slabs or lost active states remain in Obsidian mode */
 [data-theme="dark"] aside,
 [data-theme="dark"] aside .bg-white,
 [data-theme="dark"] .fm-popover .bg-white {
@@ -186,6 +191,40 @@
 [data-theme="dark"] aside .bg-slate-50\/80,
 [data-theme="dark"] aside .bg-slate-100 {
   background-color: var(--fm-bg-subtle) !important;
+}
+[data-theme="dark"] aside button.bg-slate-900 {
+  background-color: var(--fm-accent) !important;
+  border-color: var(--fm-accent) !important;
+  color: #FFFFFF !important;
+}
+[data-theme="dark"] aside button.bg-slate-900:hover {
+  background-color: var(--fm-accent-hover) !important;
+}
+[data-theme="dark"] aside .bg-sky-50,
+[data-theme="dark"] aside .bg-sky-50\/70 {
+  background-color: var(--fm-bg-active-soft) !important;
+  border-color: var(--fm-accent) !important;
+}
+[data-theme="dark"] aside .bg-emerald-50,
+[data-theme="dark"] aside .bg-emerald-50\/80,
+[data-theme="dark"] aside .bg-emerald-100 {
+  background-color: var(--fm-ok-bg) !important;
+  border-color: var(--fm-ok-border) !important;
+}
+[data-theme="dark"] aside .bg-amber-50,
+[data-theme="dark"] aside .bg-amber-100 {
+  background-color: var(--fm-warn-bg) !important;
+  border-color: var(--fm-warn-border) !important;
+}
+[data-theme="dark"] aside .bg-rose-50,
+[data-theme="dark"] aside .bg-rose-100 {
+  background-color: var(--fm-danger-bg) !important;
+  border-color: var(--fm-danger-border) !important;
+}
+[data-theme="dark"] aside .bg-violet-100 {
+  background-color: var(--fm-special-bg) !important;
+  border-color: var(--fm-special-border) !important;
+  color: var(--fm-special-ink) !important;
 }
 [data-theme="dark"] aside .border-slate-200,
 [data-theme="dark"] aside .border-slate-200\/80,
@@ -204,7 +243,32 @@
 [data-theme="dark"] aside .text-slate-400 {
   color: var(--fm-ink-muted) !important;
 }
-[data-theme="dark"] aside input,
+[data-theme="dark"] aside .text-sky-950,
+[data-theme="dark"] aside .text-sky-800,
+[data-theme="dark"] aside .text-sky-700 {
+  color: var(--fm-accent-ink) !important;
+}
+[data-theme="dark"] aside .text-emerald-900,
+[data-theme="dark"] aside .text-emerald-800,
+[data-theme="dark"] aside .text-emerald-700 {
+  color: var(--fm-ok-ink) !important;
+}
+[data-theme="dark"] aside .text-amber-900,
+[data-theme="dark"] aside .text-amber-900\/90,
+[data-theme="dark"] aside .text-amber-800 {
+  color: var(--fm-warn-ink) !important;
+}
+[data-theme="dark"] aside .text-rose-900,
+[data-theme="dark"] aside .text-rose-800,
+[data-theme="dark"] aside .text-rose-700 {
+  color: var(--fm-danger-ink) !important;
+}
+[data-theme="dark"] aside .hover\:bg-slate-50:hover,
+[data-theme="dark"] aside .hover\:bg-slate-100:hover,
+[data-theme="dark"] aside .hover\:bg-sky-50:hover {
+  background-color: var(--fm-bg-hover) !important;
+}
+[data-theme="dark"] aside input:not([type="range"]),
 [data-theme="dark"] aside textarea,
 [data-theme="dark"] aside select {
   background-color: var(--fm-bg-surface) !important;

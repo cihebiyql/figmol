@@ -213,9 +213,16 @@ export interface PaperClaimCard {
   sentence: string;
   claimed_kinds: string[];
   claimed_distances: number[];
-  verdict: 'confirmed' | 'partial' | 'context_only' | 'unverified';
+  verdict: 'confirmed' | 'distance_mismatch' | 'partial' | 'context_only' | 'unverified';
   verdict_badge: string;
-  distance_check?: { claimed_a: number; measured_a: number; delta_a: number } | null;
+  distance_check?: {
+    claimed_a: number;
+    measured_a: number;
+    delta_a: number;
+    tolerance_a?: number;
+    within_tolerance?: boolean;
+    water_legs?: number[] | null;
+  } | null;
   inline_spans: Array<{ start: number; end: number; raw: string; residue_key: string }>;
   residue_keys: string[];
   matched_contacts: Array<{ id: string; kind: string; pair_label: string; distance: number }>;
@@ -254,6 +261,7 @@ export interface PaperAnalysisResult {
     not_in_structure: number;
     claims_total: number;
     claims_confirmed: number;
+    claims_mismatch?: number;
     claims_partial: number;
   };
   residues: PaperResidueMention[];

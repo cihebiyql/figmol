@@ -301,7 +301,8 @@ export function StudioToolsDrawer({
               {lintRes && (
                 <button
                   onClick={() => downloadFile(`${lintRes.source_name}.sarif.json`, JSON.stringify(lintRes.sarif, null, 2), 'application/json')}
-                  className="px-2.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 font-semibold cursor-pointer"
+                  title={lang === 'zh' ? '下载 SARIF 体检报告' : 'Download SARIF report'}
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 hover:bg-[var(--fm-bg-hover)] font-semibold cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                 </button>
@@ -311,15 +312,15 @@ export function StudioToolsDrawer({
               <div className="space-y-2.5">
                 <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between">
                   <div>
-                    <div className="text-[11px] text-slate-500">StructLint Grade</div>
+                    <div className="text-[11px] text-slate-500">{lang === 'zh' ? '结构健康评级' : 'StructLint Grade'}</div>
                     <div className="text-xl font-black text-slate-900">
                       {lintRes.grade} <span className="text-sm font-semibold text-slate-500">({lintRes.score}/100)</span>
                     </div>
                   </div>
                   <div className="text-right text-[10.5px] space-y-0.5">
-                    <div>Clashscore: <b>{lintRes.stats.clashscore}</b></div>
-                    <div>Rama favored: <b>{lintRes.stats.rama_favored_pct}%</b></div>
-                    <div>Breaks / Chirality: <b>{lintRes.stats.backbone_breaks} / {lintRes.stats.chirality_inversions}</b></div>
+                    <div>{lang === 'zh' ? '碰撞指数' : 'Clashscore'}: <b>{lintRes.stats.clashscore}</b></div>
+                    <div>{lang === 'zh' ? '拉氏优区' : 'Rama favored'}: <b>{lintRes.stats.rama_favored_pct}%</b></div>
+                    <div>{lang === 'zh' ? '断链 / 手性' : 'Breaks / Chirality'}: <b>{lintRes.stats.backbone_breaks} / {lintRes.stats.chirality_inversions}</b></div>
                   </div>
                 </div>
 
@@ -404,11 +405,11 @@ export function StudioToolsDrawer({
               <div className="space-y-2.5">
                 <div className="grid grid-cols-3 gap-1.5 text-center">
                   <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
-                    <div className="text-[10px] text-emerald-700">+ Gained</div>
+                    <div className="text-[10px] text-emerald-700">{lang === 'zh' ? '+ 新增接触' : '+ Gained'}</div>
                     <div className="text-sm font-black text-emerald-800">{diffRes.summary.status_counts.gained}</div>
                   </div>
                   <div className="p-2 rounded-lg bg-rose-50 border border-rose-200">
-                    <div className="text-[10px] text-rose-700">− Lost</div>
+                    <div className="text-[10px] text-rose-700">{lang === 'zh' ? '− 丢失接触' : '− Lost'}</div>
                     <div className="text-sm font-black text-rose-800">{diffRes.summary.status_counts.lost}</div>
                   </div>
                   <div className="p-2 rounded-lg bg-sky-50 border border-sky-200">
@@ -568,7 +569,14 @@ export function StudioToolsDrawer({
                             {l.motif} @ {l.chain}:{l.resname}{l.auth_seq_id}
                           </span>
                           <span className="text-[10px] text-slate-500">
-                            SASA {l.sasa_a2} Å² {l.in_interface ? '· 界面' : '· 非界面'}
+                            SASA {l.sasa_a2} Å²{' '}
+                            {l.in_interface
+                              ? lang === 'zh'
+                                ? '· 界面'
+                                : '· Interface'
+                              : lang === 'zh'
+                                ? '· 非界面'
+                                : '· Surface'}
                           </span>
                         </div>
                         <p className="text-[10px] text-slate-600 mt-0.5">{l.mitigation}</p>
@@ -735,7 +743,7 @@ export function StudioToolsDrawer({
                   disabled={!state.loaded || busy}
                   onClick={runPeptideAudit}
                   title={lang === 'zh' ? '审计当前 3D 折叠产物的手性与闭环键长' : 'Audit active 3D chirality & ring closure'}
-                  className="px-2.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 font-semibold cursor-pointer"
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 hover:bg-[var(--fm-bg-hover)] font-semibold cursor-pointer"
                 >
                   {lang === 'zh' ? '3D审计' : 'Audit'}
                 </button>

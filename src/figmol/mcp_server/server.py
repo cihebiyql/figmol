@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,36 +20,70 @@ except ImportError:  # mcp 1.x fallback
 from figmol.adapters.headless_renderer import HeadlessRenderer
 from figmol.engine import StudioEngine, safe_child_path, validate_safe_out_dir, validate_safe_stem
 
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MAX_MCP_SESSIONS = 32
+
 
 class _SessionPool:
-    """Thread-safe per-session StudioEngine + HeadlessRenderer registry with per-session RLocks (zero cross-session blocking)."""
+    """Thread-safe bounded per-session StudioEngine + HeadlessRenderer registry with per-session RLocks & LRU eviction."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = MAX_MCP_SESSIONS) -> None:
         self._pool_lock = threading.Lock()
-        self._session_locks: dict[str, threading.RLock] = {}
-        self._engines: dict[str, StudioEngine] = {}
-        self._renderers: dict[str, HeadlessRenderer] = {}
+        self._max_sessions = max(2, int(max_sessions))
+        self._session_locks: OrderedDict[str, threading.RLock] = OrderedDict()
+        self._engines: OrderedDict[str, StudioEngine] = OrderedDict()
+        self._renderers: OrderedDict[str, HeadlessRenderer] = OrderedDict()
+
+    def _validate_id(self, session_id: str) -> str:
+        sid = str(session_id or "default").strip() or "default"
+        if not _SESSION_ID_RE.match(sid):
+            raise ValueError("Invalid session_id: must be 1-64 ASCII characters [A-Za-z0-9_.-].")
+        return sid
+
+    def _touch_and_evict_locked(self, sid: str) -> None:
+        if sid in self._session_locks:
+            self._session_locks.move_to_end(sid)
+        if sid in self._engines:
+            self._engines.move_to_end(sid)
+        while len(self._session_locks) > self._max_sessions:
+            evict_id = next((k for k in self._session_locks if k != "default" and k != sid), None)
+            if evict_id is None:
+                break
+            self._session_locks.pop(evict_id, None)
+            self._engines.pop(evict_id, None)
+            self._renderers.pop(evict_id, None)
 
     def lock(self, session_id: str = "default") -> threading.RLock:
+        sid = self._validate_id(session_id)
         with self._pool_lock:
-            lk = self._session_locks.get(session_id)
+            lk = self._session_locks.get(sid)
             if lk is None:
                 lk = threading.RLock()
-                self._session_locks[session_id] = lk
+                self._session_locks[sid] = lk
+            self._touch_and_evict_locked(sid)
             return lk
 
     def engine(self, session_id: str = "default") -> StudioEngine:
+        sid = self._validate_id(session_id)
         with self._pool_lock:
-            if session_id not in self._engines:
-                self._engines[session_id] = StudioEngine()
-            return self._engines[session_id]
+            if sid not in self._engines:
+                self._engines[sid] = StudioEngine()
+            if sid not in self._session_locks:
+                self._session_locks[sid] = threading.RLock()
+            self._touch_and_evict_locked(sid)
+            return self._engines[sid]
 
     def renderer(self, session_id: str = "default") -> HeadlessRenderer:
+        sid = self._validate_id(session_id)
         with self._pool_lock:
-            eng = self._engines.setdefault(session_id, StudioEngine())
-            if session_id not in self._renderers:
-                self._renderers[session_id] = HeadlessRenderer(eng)
-            return self._renderers[session_id]
+            eng = self._engines.get(sid)
+            if eng is None:
+                eng = StudioEngine()
+                self._engines[sid] = eng
+            if sid not in self._renderers:
+                self._renderers[sid] = HeadlessRenderer(eng)
+            self._touch_and_evict_locked(sid)
+            return self._renderers[sid]
 
 
 def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
@@ -455,11 +491,12 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             png_bytes = Path(rendered["composite_png"]).read_bytes()
             pptx_path = safe_child_path(safe_dir, f"{safe_stem}.pptx")
             eng.export_pptx_slide(png_bytes, out_path=pptx_path)
+            has_diff_slide = eng._active_diff is not None
         return {
             "pptx_path": str(pptx_path),
             "size_bytes": pptx_path.stat().st_size,
             "composite_png": rendered["composite_png"],
-            "has_diff_slide": eng._active_diff is not None,
+            "has_diff_slide": has_diff_slide,
         }
 
     @mcp.tool()

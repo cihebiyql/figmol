@@ -1278,12 +1278,18 @@ def compose_full_annotation_svg(
             combined_legend.append(("SEP", "|", False))
         combined_legend.extend(contact_legend)
 
+        bg_hex_l = (spec.postprocessing.background or "#FFFFFF").strip().lower()
+        is_dark_export = bg_hex_l in ("#0f172a", "#0b1220", "#080d16", "#000000", "#111827")
+        legend_ink = "#CBD5E1" if is_dark_export else pal["muted_ink"]
+        legend_sep = "#475569" if is_dark_export else "#CBD5E1"
+
+        groups.append('<g id="layer-legend">')
         cur_x = lx0
         for col, name, is_dash in combined_legend:
             if col == "SEP":
                 groups.append(
                     f'<line x1="{cur_x:.1f}" y1="{ly0 - 10*scale_factor:.1f}" x2="{cur_x:.1f}" y2="{ly0 + 1*scale_factor:.1f}" '
-                    f'stroke="#CBD5E1" stroke-width="{1.1*scale_factor:.2f}" />'
+                    f'stroke="{legend_sep}" stroke-width="{1.1*scale_factor:.2f}" />'
                 )
                 cur_x += 12.0 * scale_factor
                 continue
@@ -1303,12 +1309,15 @@ def compose_full_annotation_svg(
                 )
             txt_x = cur_x + (20.0 if is_dash else 14.0) * scale_factor
             groups.append(
-                f'<text x="{txt_x:.1f}" y="{ly0:.1f}" font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="600" fill="{pal["muted_ink"]}">{_esc(name)}</text>'
+                f'<text x="{txt_x:.1f}" y="{ly0:.1f}" font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="600" fill="{legend_ink}">{_esc(name)}</text>'
             )
             cur_x += item_w
+        groups.append("</g>")
 
     # Top-right source provenance badge (cleanly inside header gutter above panel borders!)
     if spec.annotations.show_source_badge:
+        bg_hex_b = (spec.postprocessing.background or "#FFFFFF").strip().lower()
+        is_dark_badge = bg_hex_b in ("#0f172a", "#0b1220", "#080d16", "#000000", "#111827")
         src_tag = "Experimental" if cpx.source_kind == "experimental" else "AI-Predicted"
         badge_txt = f"{cpx.source_path.stem} · {src_tag} · {spec.numbering}_seq_id"
         if cpx.repaired_cyclic_bonds:
@@ -1317,9 +1326,14 @@ def compose_full_annotation_svg(
         bh = small_fs * 1.50
         bx = total_w - bw - 14.0 * scale_factor
         by = 8.0 * scale_factor
-        b_fill = "#FEF3C7" if cpx.source_kind == "predicted" else "#F1F5F9"
-        b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#CBD5E1"
-        b_ink = "#92400E" if cpx.source_kind == "predicted" else "#475569"
+        if is_dark_badge:
+            b_fill = "#422006" if cpx.source_kind == "predicted" else "#1E293B"
+            b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#334155"
+            b_ink = "#FDE68A" if cpx.source_kind == "predicted" else "#CBD5E1"
+        else:
+            b_fill = "#FEF3C7" if cpx.source_kind == "predicted" else "#F1F5F9"
+            b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#CBD5E1"
+            b_ink = "#92400E" if cpx.source_kind == "predicted" else "#475569"
         groups.append(
             f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="{4*scale_factor:.1f}" '
             f'fill="{b_fill}" stroke="{b_stroke}" stroke-width="{0.8*scale_factor:.2f}" />'
