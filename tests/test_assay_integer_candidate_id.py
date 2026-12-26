@@ -234,3 +234,100 @@ def test_warning_cap_reports_the_true_total_and_how_many_are_hidden(tmp_path: Pa
     notice = res["sidecar_warnings"][-1]
     assert "16 more sidecar warning(s) not shown" in notice["error"]
     assert "40 total" in notice["error"]
+
+
+# --- Round-3 invariants ------------------------------------------------------------------
+# 1. A record that matches no structure must always produce a warning, whichever field or code
+#    path got it there.
+# 2. A rejected or skipped field value must always produce a warning naming field, value, reason.
+# 3. Whether a warning fires must never depend on a key merely *existing* -- only on whether a
+#    skip or a non-match actually happened.
+
+
+def _bundle_dir(tmp_path: Path, bundle: dict, name: str) -> Path:
+    tdir = tmp_path / name
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    shutil.copy(BENCH / "5O45.cif", tdir / "cyc57.cif")
+    (tdir / "figdock_scores.json").write_text(json.dumps(bundle), encoding="utf-8")
+    return tdir
+
+
+def test_unresolvable_path_id_falls_back_to_alias_and_says_the_path_is_broken(tmp_path: Path):
+    """A `rel_path` that names no existing file must not cost the record its only other match."""
+    tdir = _bundle_dir(
+        tmp_path,
+        {
+            "schema": "figdock.triage_sidecar.v1",
+            "rel_path": "poses/does_not_exist.cif",
+            "ligand_id": "erlotinib",
+            "engine": "vina",
+            "vina_kcal_mol": -9.42,
+        },
+        "broken_path",
+    )
+
+    res = triage_folder(tdir)
+    by_name = {c["name"]: c for c in res["candidates"]}
+    assert by_name["erlotinib"]["vina_kcal_mol"] == -9.42, "broken rel_path suppressed the ligand_id fallback"
+
+    broken = [w for w in res["sidecar_warnings"] if "does not resolve" in w["error"]]
+    assert len(broken) == 1, f"the unresolvable path was not reported: {res['sidecar_warnings']}"
+    assert "does_not_exist.cif" in broken[0]["error"]
+    assert "rel_path" in broken[0]["error"]
+
+
+def test_unpaired_pose_warns_even_when_rel_path_key_exists_but_is_empty(tmp_path: Path):
+    """Invariant 3: an empty-string `rel_path` is a key that carries no path, so it must not mute."""
+    tdir = _bundle_dir(
+        tmp_path,
+        {
+            "schema": "figdock_triage_bundle.v2",
+            "complexes": [{"ligand_id": "other", "complex_cif": "cyc57.cif"}],
+            "ranked_poses": [
+                {"ligand_id": "nosuchligand", "rel_path": "", "engine": "vina", "vina_kcal_mol": -9.42}
+            ],
+        },
+        "empty_rel_path",
+    )
+
+    res = triage_folder(tdir)
+    assert res["sidecar_warning_count"] > 0, "an unpaired, unmatched pose produced no warning at all"
+    unpaired = [w for w in res["sidecar_warnings"] if "matches no complex_cif" in w["error"]]
+    assert len(unpaired) == 1, f"the no-pairing warning was muted by the bare key: {res['sidecar_warnings']}"
+    # Invariant 1: it also matched nothing, which is reported independently of why.
+    unmatched = [w for w in res["sidecar_warnings"] if "matched no structure" in w["error"]]
+    assert len(unmatched) == 1, f"the unmatched record was not reported: {res['sidecar_warnings']}"
+
+
+def test_shape_a_non_string_complex_cif_is_reported_not_silently_dropped(tmp_path: Path):
+    """Invariant 2: dropping a nested complex for an unusable `complex_cif` must be said out loud."""
+    tdir = _bundle_dir(
+        tmp_path,
+        {
+            "schema": "figdock_triage_bundle.v2",
+            "complexes": [
+                {
+                    "ligand_id": "erlotinib",
+                    "complex_cif": "erlotinib.cif",
+                    "ranked_poses": [{"pose_rank": 1, "engine": "vina", "vina_kcal_mol": -9.42}],
+                },
+                {
+                    "ligand_id": "cyc57",
+                    "complex_cif": 12345,
+                    "ranked_poses": [{"pose_rank": 1, "engine": "vina", "vina_kcal_mol": -8.15}],
+                },
+            ],
+        },
+        "shape_a_bad_cif",
+    )
+
+    res = triage_folder(tdir)
+    by_name = {c["name"]: c for c in res["candidates"]}
+    assert by_name["erlotinib"]["vina_kcal_mol"] == -9.42
+    assert by_name["cyc57"]["vina_kcal_mol"] is None
+
+    dropped = [w for w in res["sidecar_warnings"] if "unusable complex_cif" in w["error"]]
+    assert len(dropped) == 1, f"the dropped Shape A complex was not reported: {res['sidecar_warnings']}"
+    assert "12345" in dropped[0]["error"]
+    assert "complexes[1]" in dropped[0]["error"]
