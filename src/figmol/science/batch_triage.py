@@ -396,17 +396,33 @@ class _ScannedStructures:
     never scanned is never quietly swapped for a same-named one that was.
     """
 
-    def __init__(self, base: Path, keys: list[str], truncation: str | None) -> None:
-        self.base = base
-        self.truncation = truncation
-        self.keys = set(keys)
-        self.by_dir_name: dict[tuple[str, str], list[str]] = {}
-        self.by_name: dict[str, list[str]] = {}
+    @staticmethod
+    def _build(keys: list[str]) -> dict[str, Any]:
+        idx: dict[str, Any] = {"keys": set(keys), "by_dir_name": {}, "by_name": {}}
         for k in sorted(set(keys)):
             pp = PurePosixPath(k)
             parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
-            self.by_dir_name.setdefault((parent, pp.stem), []).append(k)
-            self.by_name.setdefault(pp.stem, []).append(k)
+            idx["by_dir_name"].setdefault((parent, pp.stem), []).append(k)
+            idx["by_name"].setdefault(pp.stem, []).append(k)
+        return idx
+
+    def __init__(
+        self,
+        base: Path,
+        keys: list[str],
+        truncation: str | None,
+        all_keys: list[str] | None = None,
+    ) -> None:
+        self.base = base
+        self.truncation = truncation
+        self.keys = set(keys)
+        self._scanned = _ScannedStructures._build(keys)
+        # The FULL discovered list, before `max_files` cut it down. Ambiguity is judged against this
+        # so that truncating the scan can only ever lower certainty, never raise it.
+        self._full = _ScannedStructures._build(list(all_keys) if all_keys is not None else list(keys))
+        self.by_dir_name: dict[tuple[str, str], list[str]] = self._scanned["by_dir_name"]
+        self.by_name: dict[str, list[str]] = self._scanned["by_name"]
+        self.ambiguous_verdicts: list[tuple[str, str, list[str]]] = []
 
     @staticmethod
     def key_for(fpath: Path, base: Path) -> str:
@@ -424,76 +440,69 @@ class _ScannedStructures:
                 continue
         return fpath.name
 
-    def _unscanned_namesakes(self, scoped_rel: str, resolved: str) -> list[str]:
-        """Same-named files present on disk but absent from the scanned set.
+    @staticmethod
+    def _candidates(idx: dict[str, Any], scoped_rel: str, declared_dir: bool) -> list[str]:
+        """Structures an identifier could denote inside `idx`.
 
-        A uniqueness verdict reached without them was decided on an incomplete set, so the caller
-        must say so rather than resolve uniquely in silence.
-        """
-        pp = PurePosixPath(scoped_rel)
-        probe_dir = self.base / pp.parent if pp.parent.as_posix() != "." else self.base
-        try:
-            if not probe_dir.is_dir():
-                return []
-            entries = [e for e in probe_dir.iterdir() if e.is_file() and e.stem == pp.stem]
-        except OSError:
-            return []
-        out = []
-        for e in entries:
-            key = _ScannedStructures.key_for(e, self.base)
-            if key not in self.keys and key != resolved:
-                out.append(key)
-        return sorted(out)
-
-    def resolve(self, scoped_rel: str) -> tuple[str, list[str], str]:
-        """Resolve an identifier to exactly one scanned structure.
-
-        Returns `(status, candidates, detail)` with status `unique`, `ambiguous`, `unscanned` or
-        `none`. Only `unique` may ever produce a value; a non-empty `detail` on a `unique` verdict
-        is a caveat the caller must still report.
+        An identifier that declares a directory is resolved ONLY within that directory; the
+        folder-wide completion is reserved for a bare name. Falling back across directories when
+        the declared one does not exist is the same "guess something when the identity is not
+        trustworthy" mistake as substituting an alias for a broken path.
         """
         pp = PurePosixPath(scoped_rel)
         parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+        if scoped_rel in idx["keys"]:
+            return [scoped_rel]
+        same_dir: list[str] = idx["by_dir_name"].get((parent, pp.name), [])
+        if same_dir:
+            return same_dir
+        if not declared_dir and not pp.suffix:
+            return list(idx["by_name"].get(pp.name, []))
+        return []
 
-        def _unique(hit: str) -> tuple[str, list[str], str]:
-            missing = self._unscanned_namesakes(scoped_rel, hit)
-            if missing:
-                why = self.truncation or "they are outside the scanned set"
+    def resolve(self, scoped_rel: str, declared_dir: bool = False) -> tuple[str, list[str], str]:
+        """Resolve an identifier to exactly one scanned structure.
+
+        Returns `(status, candidates, detail)` with status `unique`, `ambiguous`, `unscanned` or
+        `none`. Only `unique` may ever produce a value, and `detail` always states the actual
+        reason for anything else.
+        """
+        pp = PurePosixPath(scoped_rel)
+        parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+        scanned = self._candidates(self._scanned, scoped_rel, declared_dir)
+        full = self._candidates(self._full, scoped_rel, declared_dir)
+
+        # Judged on the full discovered list first: if the identifier was ambiguous before
+        # truncation, truncation must not promote it to a confident single match.
+        if len(full) > 1:
+            if len(scanned) <= 1 and self.truncation:
                 return (
-                    "unique",
-                    [hit],
-                    f"resolved to '{hit}', but same-named file(s) {', '.join(missing[:4])} were NOT "
-                    f"scanned ({why}) and so took no part in the uniqueness decision",
+                    "ambiguous",
+                    full,
+                    f"matches {len(full)} structure files ({', '.join(full[:4])}); only "
+                    f"{len(scanned)} of them survived the truncated scan ({self.truncation}), so the "
+                    f"ambiguity cannot be resolved",
                 )
-            return "unique", [hit], ""
+            return "ambiguous", full, f"matches {len(full)} scanned structures ({', '.join(full[:4])})"
+        if len(scanned) == 1:
+            return "unique", scanned, ""
 
-        # 1. The identifier names a scanned file exactly.
-        if scoped_rel in self.keys:
-            return _unique(scoped_rel)
-        # 2. An extension-less identifier completed inside the directory it named.
-        same_dir = self.by_dir_name.get((parent, pp.name), [])
-        if len(same_dir) == 1:
-            return _unique(same_dir[0])
-        if len(same_dir) > 1:
-            return "ambiguous", same_dir, f"matches {len(same_dir)} scanned structures ({', '.join(same_dir[:4])})"
-        # 3. It names a concrete file that exists but was not scanned. Substituting a same-named
-        #    structure that WAS scanned would be a misattribution, so this stays undecided.
+        # Nothing matched. Say which of the several possible reasons it actually was.
         if _resolve_sidecar_path(scoped_rel, self.base, self.base)[0] == "unique":
             why = self.truncation or "it is outside the scanned set"
             return "unscanned", [], f"names a file that exists but was never scanned ({why})"
-        # 4. A bare name may be completed from anywhere, but only if it is unambiguous. An
-        #    identifier that carries an extension is a filename and must match exactly, so it is
-        #    deliberately NOT completed here.
-        if not pp.suffix:
-            bare = self.by_name.get(pp.name, [])
-            if len(bare) == 1:
-                return _unique(bare[0])
-            if len(bare) > 1:
-                return "ambiguous", bare, f"matches {len(bare)} scanned structures ({', '.join(bare[:4])})"
-        else:
-            # The name matches but the extension does not: say which, so this does not read as
-            # "the file is missing" when the real problem is the declared extension.
-            other_ext = self.by_name.get(pp.stem, [])
+        if declared_dir:
+            dir_has_scan = any(k == parent or k.startswith(parent + "/") for k in self.keys)
+            if not dir_has_scan:
+                return (
+                    "none",
+                    [],
+                    f"declared directory '{parent}' is not in the scanned set; a same-named file "
+                    f"elsewhere in the folder is NOT substituted",
+                )
+            return "none", [], f"matches no scanned structure inside the declared directory '{parent}'"
+        if pp.suffix:
+            other_ext = self._scanned["by_name"].get(pp.stem, [])
             if other_ext:
                 return (
                     "none",
@@ -606,6 +615,15 @@ class _SidecarLayerIndex:
             self.ambiguous_rel.add(key)
             self.rel_map.pop(key, None)
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate record for '{key}' (skipped)")
+            # Both sides were dropped BY this conflict, which is already stated; re-reporting them
+            # as "matched no structure" would name the wrong reason.
+            for victim in (prev, rec):
+                entry = self._registry.get((src_label, _canonical_rec_signature(victim)))
+                if entry is not None:
+                    entry["matched"] = True
+            for (_src, sig), entry in self._registry.items():
+                if sig in {_canonical_rec_signature(prev), _canonical_rec_signature(rec)}:
+                    entry["matched"] = True
             return
         self.rel_map[key] = rec
 
@@ -659,13 +677,19 @@ class _SidecarLayerIndex:
                 f"{self.layer_name}: identifier '{raw_id[:64]}' normalized to an empty path (record skipped)",
             )
             return False
-        status, candidates, detail = self.scan.resolve(scoped_rel)
+        # Whether the identifier ITSELF named a directory (as written), not whether scoping under
+        # the sidecar's own folder produced one.
+        declared_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
+        status, candidates, detail = self.scan.resolve(scoped_rel, declared_dir)
+        if status == "ambiguous":
+            self.scan.ambiguous_verdicts.append((src_label, raw_id[:64], list(candidates)))
         alias_note = "; no alternative identifier on this record"
         alias_rel: str | None = None
         if alias_id and alias_id != raw_id:
             a_scoped, _ap, _as_, a_err = _normalize_safe_sidecar_id(alias_id, src_parent, base)
             if a_scoped and not a_err:
-                a_status, a_cands, _a_detail = self.scan.resolve(a_scoped)
+                a_declared_dir = "/" in alias_id.strip().replace("\\", "/").strip("/")
+                a_status, a_cands, _a_detail = self.scan.resolve(a_scoped, a_declared_dir)
                 alias_rel = a_cands[0] if a_status == "unique" else None
                 alias_note = (
                     f"; ligand_id='{alias_id[:48]}' points at {alias_rel or 'nothing'}"
@@ -682,12 +706,6 @@ class _SidecarLayerIndex:
         # ignored. Treating a differing alias as a conflict here was wrong: a FigDock pose's
         # `ligand_id` names a LIGAND, and a folder may legitimately hold a structure stem-named
         # after it, so flagging that coincidence withheld correctly-paired docking scores.
-        if detail:
-            # A unique verdict reached on an incomplete set still has to be visible.
-            self._warn(
-                src_label,
-                f"{self.layer_name}: {record_label} {id_key}='{raw_id[:64]}' {detail}",
-            )
         self._register(rec, src_label, f"'{candidates[0]}'")
         self._put_rel(candidates[0], rec, src_label)
         return True
@@ -946,28 +964,41 @@ def _load_bundle_and_assay_sidecars(
             raw_id: str | None = None
             raw_id_key: str | None = None
             id_rejections: list[str] = []
+            # Every identifier field is inspected, not just those ahead of the winner: a junk
+            # `filename` outranked by a good `candidate_id` is still a malformed field and must be
+            # reported, and "present but empty" must not be described as "absent".
+            empty_keys: list[str] = []
             for id_key in _SIDECAR_ID_KEYS:
                 if id_key not in item:
                     continue
                 coerced, reason = _coerce_sidecar_raw_id(item[id_key], path_like=id_key in _SIDECAR_PATH_ID_KEYS)
                 if coerced:
-                    raw_id, raw_id_key = coerced, id_key
-                    break
+                    if raw_id is None:
+                        raw_id, raw_id_key = coerced, id_key
+                    continue
                 if reason:
                     id_rejections.append(f"{id_key}: {reason}")
+                else:
+                    empty_keys.append(id_key)
             if not raw_id:
-                detail = "; ".join(id_rejections) if id_rejections else "no candidate id field present"
+                if id_rejections:
+                    detail = "; ".join(id_rejections)
+                elif empty_keys:
+                    detail = f"{', '.join(empty_keys)} present but empty"
+                else:
+                    detail = "no candidate id field present"
                 sidecar_warnings.append(
                     {"file": src_label, "error": f"skipped record #{pos} with unusable identifier ({detail})"}
                 )
                 continue
-            if id_rejections:
-                # The record was still usable via a lower-precedence key, but a higher-precedence
-                # field was junk -- say so rather than papering over it.
+            if id_rejections or empty_keys:
+                # The record was usable via some key, but another identifier field was junk or
+                # empty -- say so rather than papering over it.
+                parts = list(id_rejections) + ([f"{', '.join(empty_keys)} present but empty"] if empty_keys else [])
                 sidecar_warnings.append(
                     {
                         "file": src_label,
-                        "error": f"record #{pos} fell back to {raw_id_key}='{raw_id[:48]}' ({'; '.join(id_rejections)})",
+                        "error": f"record #{pos} identified by {raw_id_key}='{raw_id[:48]}' ({'; '.join(parts)})",
                     }
                 )
             # The identity decision (including the alias) belongs to the one uniqueness gate in
@@ -1355,7 +1386,10 @@ def triage_folder(
     # Sidecars are loaded AFTER the scan so every identifier can be resolved against the structures
     # that were actually scanned -- the only set a sidecar row may legitimately denote.
     scan_ctx = _ScannedStructures(
-        base, [_ScannedStructures.key_for(p, base) for p in unique_files], scan_truncation
+        base,
+        [_ScannedStructures.key_for(p, base) for p in unique_files],
+        scan_truncation,
+        all_keys=[_ScannedStructures.key_for(p, base) for p in _all_unique],
     )
     bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings, scan_ctx)
     bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(
@@ -1375,6 +1409,7 @@ def triage_folder(
     hotspot_freq: dict[str, int] = {}
     model_family_counts: dict[str, int] = {}
     errors: list[dict[str, str]] = []
+    unparsable_keys: set[str] = set()
 
     active_ledger_path = ledger_path or (base / ".figmol_triage_ledger.json")
     ledger_entries = TriageLedger(active_ledger_path).load()
@@ -1385,6 +1420,7 @@ def triage_folder(
             rep = ix_eng.analyze(cpx, rules)
         except Exception as exc:
             errors.append({"file": fpath.name, "error": str(exc)})
+            unparsable_keys.add(_ScannedStructures.key_for(fpath, base))
             continue
 
         prov = detect_model_provenance_and_metrics(
@@ -1684,6 +1720,22 @@ def triage_folder(
         sc = r["scoring_scale"]
         scale_counters[sc] = scale_counters.get(sc, 0) + 1
         r["scale_rank"] = scale_counters[sc]
+
+    # An ambiguity whose candidates include a file that could not be parsed must say so: otherwise
+    # the user hunts for a duplicate structure when the real obstacle is an unreadable file.
+    for amb_src, amb_id, amb_cands in scan_ctx.ambiguous_verdicts:
+        broken = [c for c in amb_cands if c in unparsable_keys]
+        if broken:
+            sidecar_warnings.append(
+                {
+                    "file": amb_src,
+                    "error": (
+                        f"identifier '{amb_id}' was judged ambiguous, and {len(broken)} of its "
+                        f"candidates could not be parsed as structures ({', '.join(broken[:4])}); "
+                        f"the ambiguity stands because an unreadable file is still a file"
+                    ),
+                }
+            )
 
     # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.
     # Reporting it here covers EVERY ingest path at once (invariant 1), including ones added later.

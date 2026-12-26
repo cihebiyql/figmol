@@ -213,9 +213,10 @@ def test_numeric_zero_in_a_path_field_does_not_shadow_a_valid_candidate_id(tmp_p
     assert af is not None, "numeric 0 in rel_path shadowed a valid candidate_id"
     assert af["kd_nm"] == 14.2
 
-    fallbacks = [w for w in res["sidecar_warnings"] if "fell back to" in w["error"]]
+    fallbacks = [w for w in res["sidecar_warnings"] if "identified by candidate_id=" in w["error"]]
     assert len(fallbacks) == 1, f"the junk rel_path was not reported: {res['sidecar_warnings']}"
     assert "rel_path" in fallbacks[0]["error"]
+    assert "numeric value 0" in fallbacks[0]["error"], "the reason for rejecting rel_path is not stated"
 
 
 def test_warning_cap_reports_the_true_total_and_how_many_are_hidden(tmp_path: Path):
@@ -634,19 +635,22 @@ def test_sidecar_layer_index_requires_the_scanned_structure_set():
     assert param.default is inspect.Parameter.empty, "scan is optional again, which re-opens the bypass"
 
 
-def test_unique_resolution_reports_same_named_files_left_out_of_the_scan(tmp_path: Path):
-    """A uniqueness verdict reached without a same-named sibling must say so, not resolve silently."""
+def test_truncation_cannot_promote_an_ambiguous_identifier_to_a_value(tmp_path: Path):
+    """Cutting the scan short must lower certainty, never raise it.
+
+    `x` is ambiguous across the full file list. Truncating the scan so only `x.cif` survives must
+    NOT turn that into a confident single match -- the ambiguity is judged on the full list.
+    """
     tdir = _single_record_folder(
         tmp_path, "namesake_unscanned", {"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, {"candidate_id": "x", "kd_nm": 5.0}
     )
     res = triage_folder(tdir, max_files=1)
-    # The value still applies -- the id did pin exactly one SCANNED structure -- but the caveat
-    # must be visible, because the decision was made on an incomplete set.
-    assert _value_carriers(res, tdir) == ["x.cif"]
-    caveats = [w for w in res["sidecar_warnings"] if "took no part in the uniqueness decision" in w["error"]]
-    assert len(caveats) == 1, f"the silent unique resolve was not explained: {res['sidecar_warnings']}"
-    assert "x.mmcif" in caveats[0]["error"]
-    assert "NOT" in caveats[0]["error"] and "max_files=1" in caveats[0]["error"]
+    assert _value_carriers(res, tdir) == [], "truncation promoted an ambiguous identifier to a value"
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1, f"the truncated ambiguity was not reported: {res['sidecar_warnings']}"
+    msg = undecided[0]["error"]
+    assert "matches 2 structure files" in msg
+    assert "survived the truncated scan" in msg and "max_files=1" in msg
 
 
 def test_extension_mismatch_is_named_rather_than_reported_as_a_missing_file(tmp_path: Path):
@@ -662,3 +666,98 @@ def test_extension_mismatch_is_named_rather_than_reported_as_a_missing_file(tmp_
     assert "declared extension '.cif' does not match" in msg, f"read as a missing file instead: {msg}"
     assert "x.mmcif" in msg, "the scanned file that does share the name is not named"
     assert "matches no scanned structure" not in msg
+
+
+# --- Round-6 invariants ------------------------------------------------------------------
+# A. An identifier that declares a directory resolves ONLY inside it; folder-wide completion is
+#    reserved for a bare name with no separator.
+# B. Truncating the scan can only lower certainty: ambiguity is judged on the full discovered
+#    list, so a competitor removed by `max_files` cannot promote a match to "unique".
+# C. The reason printed in a warning is the reason that actually applied.
+
+
+def test_declared_directory_is_never_escaped_by_global_name_completion(tmp_path: Path):
+    """Invariant A: a nonexistent declared directory is undecided, not a folder-wide guess."""
+    for ident, declared in (("no/cyc57", "no"), ("sub/x", "sub"), ("deep/nested/cyc57", "deep/nested")):
+        tdir = _single_record_folder(
+            tmp_path,
+            f"declared_dir_{declared.replace('/', '_')}",
+            {"cyc57.cif": "5O45.cif", "x.cif": "1M17.cif"},
+            {"rel_path": ident, "kd_nm": 5.0},
+        )
+        res = triage_folder(tdir)
+        assert _value_carriers(res, tdir) == [], f"{ident}: completed across directories to a namesake"
+        undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+        assert len(undecided) == 1, f"{ident}: not reported: {res['sidecar_warnings']}"
+        assert f"declared directory '{declared}' is not in the scanned set" in undecided[0]["error"]
+        assert "NOT substituted" in undecided[0]["error"]
+
+
+def test_bare_name_without_a_separator_still_resolves_folder_wide(tmp_path: Path):
+    """Invariant A, other half: restricting declared directories must not break plain names."""
+    tdir = _single_record_folder(
+        tmp_path, "bare_still_global", {"sub/only.cif": "1M17.cif"}, {"candidate_id": "only", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == ["sub/only.cif"]
+
+
+def test_empty_path_field_is_not_reported_as_a_missing_field(tmp_path: Path):
+    """Invariant C: `rel_path: ""` is present and empty, not absent."""
+    tdir = _single_record_folder(tmp_path, "empty_path_key", {"x.cif": "1M17.cif"}, {"rel_path": "", "kd_nm": 5.0})
+    res = triage_folder(tdir)
+    skips = [w for w in res["sidecar_warnings"] if "unusable identifier" in w["error"]]
+    assert len(skips) == 1
+    assert "rel_path present but empty" in skips[0]["error"]
+    assert "no candidate id field present" not in skips[0]["error"]
+
+
+def test_conflicting_duplicate_is_not_also_blamed_for_matching_nothing(tmp_path: Path):
+    """Invariant C: the conflict is the reason; "matched no structure" would be a second, wrong one."""
+    tdir = tmp_path / "conflict_once"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "x.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_sidecar.v1",
+                "assays": [{"candidate_id": "x", "kd_nm": 5.0}, {"candidate_id": "x", "kd_nm": 9.9}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == []
+    assert not any("matched no structure" in w["error"] for w in res["sidecar_warnings"]), (
+        f"the conflict was also blamed on a non-match: {res['sidecar_warnings']}"
+    )
+    assert sum("ambiguous duplicate record" in w["error"] for w in res["sidecar_warnings"]) == 1
+
+
+def test_ambiguity_says_when_a_candidate_could_not_be_parsed(tmp_path: Path):
+    """Invariant C: an unreadable candidate is why the ambiguity cannot be cleared by hand."""
+    tdir = tmp_path / "unparsable_sibling"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "x.cif")
+    (tdir / "x.mmcif").write_bytes(b"")
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [{"candidate_id": "x", "kd_nm": 5.0}]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == []
+    notes = [w for w in res["sidecar_warnings"] if "could not be parsed as structures" in w["error"]]
+    assert len(notes) == 1, f"the unparsable candidate was not named: {res['sidecar_warnings']}"
+    assert "x.mmcif" in notes[0]["error"]
+
+
+def test_a_junk_identifier_field_outranked_by_a_good_one_is_still_reported(tmp_path: Path):
+    """Invariant C: being outranked is not a reason to say nothing about a malformed field."""
+    tdir = _single_record_folder(
+        tmp_path, "outranked_junk", {"x.cif": "1M17.cif"}, {"candidate_id": "x", "filename": {"oops": 1}, "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == ["x.cif"], "the good identifier should still apply"
+    reported = [w for w in res["sidecar_warnings"] if "filename" in w["error"]]
+    assert len(reported) == 1, f"the junk filename was silently ignored: {res['sidecar_warnings']}"
+    assert "unsupported id type dict" in reported[0]["error"]
