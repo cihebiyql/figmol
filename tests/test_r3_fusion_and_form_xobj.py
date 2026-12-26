@@ -485,3 +485,94 @@ def test_adversarial_pdf_et_in_string_indirect_length_and_deep_resources():
     ext_deep = extract_pdf_text(b"".join(chunks), fallback_title="DeepResources")
     assert (time.perf_counter() - t1) < 2.0
     assert ext_deep.status == "ok" and "Met769 hinge hydrogen bond preserved safely" in ext_deep.pages[0]
+
+
+# --------------------------------------------------------------------------------------------------
+# Assay sidecar match-strength regression: a weak (fuzzy) identity match must never override a strong one.
+# --------------------------------------------------------------------------------------------------
+
+_OV_SCHEMA = "assaylink.figmol_wetlab_overlay.v1"
+_BS_SCHEMA = "assaylink.figmol_sidecar.v1"
+
+
+def _build_strength_folder(tdir: Path, *, strong_layer: str) -> None:
+    """Lay out one candidate `a/pose.cif` seen by a STRONG (dir-scoped) and a WEAK (bare-stem) assay match.
+
+    `strong_layer="overlay"` puts the trustworthy record in `*_wetlab_overlay.json`, `"base"` in `assay_link.json`.
+    A sidecar beside the candidate resolves via its full relative path; a root sidecar naming only `pose`
+    can match `a/pose.cif` solely through the last-resort bare filename-stem fallback.
+    """
+    (tdir / "a").mkdir(parents=True)
+    shutil.copy(BENCH / "1M17.cif", tdir / "a" / "pose.cif")
+    strong = {"kd_nm": 1.2, "tm_c": 71.5, "assay_status": "PASS"}
+    weak = {"kd_nm": 999.0, "assay_status": "WARN"}
+    ov_rec, bs_rec = (strong, weak) if strong_layer == "overlay" else (weak, strong)
+    ov_dir = tdir / "a" if strong_layer == "overlay" else tdir
+    bs_dir = tdir if strong_layer == "overlay" else tdir / "a"
+    (ov_dir / "a_wetlab_overlay.json").write_text(
+        json.dumps({"schema": _OV_SCHEMA, "constructs": [{"construct_id": "pose", **ov_rec}]}), encoding="utf-8"
+    )
+    (bs_dir / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [{"candidate_id": "pose", **bs_rec}]}), encoding="utf-8"
+    )
+
+
+def test_weak_sidecar_match_never_overrides_strong_match(tmp_path: Path):
+    """A bare-stem (fuzzy) assay match MUST NOT silently override a path-scoped (exact) one, in either layer."""
+    for strong_layer in ("overlay", "base"):
+        tdir = tmp_path / f"strength_{strong_layer}"
+        _build_strength_folder(tdir, strong_layer=strong_layer)
+        res = triage_folder(tdir)
+        assert res["succeeded_count"] == 1
+        fb = res["candidates"][0]["assay_feedback"]
+        assert fb["kd_nm"] == 1.2, f"weak bare-stem match overrode the strong one (strong in {strong_layer})"
+        # Complementary fields from the strong record survive, and the weak status never wins.
+        assert fb["tm_c"] == 71.5
+        assert fb["qc_status"] == "PASS"
+
+
+def test_assay_merge_is_independent_of_which_layer_holds_the_strong_match(tmp_path: Path):
+    """Swapping which sidecar layer carries the strong match MUST NOT change the merged assay feedback."""
+    feedbacks = []
+    for strong_layer in ("overlay", "base"):
+        tdir = tmp_path / f"order_{strong_layer}"
+        _build_strength_folder(tdir, strong_layer=strong_layer)
+        fb = triage_folder(tdir)["candidates"][0]["assay_feedback"]
+        feedbacks.append({k: fb[k] for k in ("kd_nm", "tm_c", "qc_status", "qc_pass")})
+    assert feedbacks[0] == feedbacks[1], f"merged assay feedback depended on layer/traversal order: {feedbacks}"
+
+    # Index-level: reversing sidecar ingestion order must not change the resolved tier or record.
+    resolved = []
+    for order in ((("a/pose", {"kd_nm": 1.2}), ("pose", {"kd_nm": 999.0})), (("pose", {"kd_nm": 999.0}), ("a/pose", {"kd_nm": 1.2}))):
+        idx = _SidecarLayerIndex("assay_base", [])
+        for raw_id, rec in order:
+            idx.add_record(raw_id, rec, tmp_path, tmp_path, "assay_link.json")
+        m = idx.lookup_match(tmp_path / "a" / "pose.cif", tmp_path, allow_bare_stem=True)
+        resolved.append((m.rec, m.strength))
+    assert resolved[0] == resolved[1], f"sidecar resolution depended on ingestion order: {resolved}"
+    assert resolved[0][0] == {"kd_nm": 1.2}
+
+
+def test_equal_strength_assay_conflict_emits_visible_warning(tmp_path: Path):
+    """Two equally-strong conflicting records MUST NOT be resolved silently: warn with candidate, sources & values."""
+    tdir = tmp_path / "equal_strength"
+    (tdir / "a").mkdir(parents=True)
+    shutil.copy(BENCH / "1M17.cif", tdir / "a" / "pose.cif")
+    # Both sidecars sit beside the candidate -> both resolve `a/pose` at the same match-strength tier.
+    (tdir / "a" / "a_wetlab_overlay.json").write_text(
+        json.dumps({"schema": _OV_SCHEMA, "constructs": [{"construct_id": "pose", "kd_nm": 1.2}]}), encoding="utf-8"
+    )
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [{"candidate_id": "pose", "kd_nm": 7.5}]}), encoding="utf-8"
+    )
+
+    res = triage_folder(tdir)
+    assert res["succeeded_count"] == 1
+    conflict = [w for w in res["sidecar_warnings"] if "conflict" in w["error"] and "kd_nm" in w["error"]]
+    assert conflict, f"equal-strength conflict was resolved silently: {res['sidecar_warnings']}"
+    msg = conflict[0]["error"]
+    assert "a/pose.cif" in msg  # candidate identity
+    assert "a/a_wetlab_overlay.json" in msg and "a/assay_link.json" in msg  # both sources
+    assert "1.2" in msg and "7.5" in msg  # both conflicting values
+    # Resolution itself stays deterministic (base layer remains authoritative at equal strength).
+    assert res["candidates"][0]["assay_feedback"]["kd_nm"] == 7.5

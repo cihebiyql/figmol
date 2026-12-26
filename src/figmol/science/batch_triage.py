@@ -13,9 +13,10 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
 import numpy as np
@@ -248,6 +249,14 @@ def _normalize_safe_sidecar_id(
     return scoped_rel, parent_rel, stem or None, None
 
 
+def _rel_posix_or_name(fpath: Path, base: Path) -> str:
+    """Stable human-readable candidate identifier (`base`-relative POSIX path, falling back to the bare filename)."""
+    try:
+        return fpath.resolve().relative_to(base).as_posix()
+    except Exception:
+        return fpath.name
+
+
 def _canonical_rec_signature(rec: dict[str, Any]) -> str:
     """Canonical NaN-safe record signature so identical sidecar rows containing NaN/Inf never falsely conflict."""
 
@@ -265,6 +274,23 @@ def _canonical_rec_signature(rec: dict[str, Any]) -> str:
     return json.dumps(_norm(rec), sort_keys=True, default=str, separators=(",", ":"))
 
 
+# Explicit sidecar match-strength tiers, mirroring the resolution ladder in `_SidecarLayerIndex.lookup`.
+# Higher == more specific == more trustworthy. A weaker match must NEVER override a stronger one.
+_MATCH_NONE = 0
+_MATCH_BARE_STEM = 1  # last-resort filename-stem fallback (fuzzy: ignores the candidate's directory entirely)
+_MATCH_DIR_SCOPED = 2  # same-directory filename stem
+_MATCH_REL_NOEXT = 3  # full relative path, extension-insensitive
+_MATCH_REL_PATH = 4  # exact relative path
+
+
+class _SidecarMatch(NamedTuple):
+    """A sidecar lookup result together with *how* it matched and which file it came from."""
+
+    rec: dict[str, Any] | None
+    strength: int
+    src_label: str | None
+
+
 class _SidecarLayerIndex:
     """Collision-safe single-layer sidecar index (never silently overwrites conflicting duplicate records)."""
 
@@ -274,6 +300,9 @@ class _SidecarLayerIndex:
         self.rel_map: dict[str, dict[str, Any]] = {}
         self.dir_map: dict[tuple[str, str], dict[str, Any]] = {}
         self.stem_map: dict[str, dict[str, Any]] = {}
+        self.rel_src: dict[str, str] = {}
+        self.dir_src: dict[tuple[str, str], str] = {}
+        self.stem_src: dict[str, str] = {}
         self.ambiguous_rel: set[str] = set()
         self.ambiguous_dir: set[tuple[str, str]] = set()
         self.ambiguous_stem: set[str] = set()
@@ -292,6 +321,7 @@ class _SidecarLayerIndex:
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate record for '{key}' (skipped)")
             return
         self.rel_map[key] = rec
+        self.rel_src[key] = src_label
 
     def _put_dir(self, key: tuple[str, str], rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_dir:
@@ -303,8 +333,9 @@ class _SidecarLayerIndex:
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate stem '{key[1]}' in '{key[0] or '.'}' (skipped)")
             return
         self.dir_map[key] = rec
+        self.dir_src[key] = src_label
 
-    def _put_stem(self, stem: str, rec: dict[str, Any]) -> None:
+    def _put_stem(self, stem: str, rec: dict[str, Any], src_label: str) -> None:
         if stem in self.ambiguous_stem:
             return
         prev = self.stem_map.get(stem)
@@ -313,6 +344,7 @@ class _SidecarLayerIndex:
             self.stem_map.pop(stem, None)
             return
         self.stem_map[stem] = rec
+        self.stem_src[stem] = src_label
 
     def add_record(self, raw_id: str, rec: dict[str, Any], src_parent: Path, base: Path, src_label: str) -> None:
         scoped_rel, parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
@@ -327,9 +359,13 @@ class _SidecarLayerIndex:
             self._put_rel(no_ext, rec, src_label)
         if stem:
             self._put_dir((parent_rel or "", stem), rec, src_label)
-            self._put_stem(stem, rec)
+            self._put_stem(stem, rec, src_label)
 
     def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
+        return self.lookup_match(fpath, base, allow_bare_stem=allow_bare_stem).rec
+
+    def lookup_match(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> _SidecarMatch:
+        """Resolve a candidate against this layer, reporting the match-strength tier and source file."""
         try:
             rel_p = fpath.resolve().relative_to(base).as_posix()
             parent_rel = fpath.parent.resolve().relative_to(base).as_posix()
@@ -339,17 +375,46 @@ class _SidecarLayerIndex:
             rel_p, parent_rel = fpath.name, ""
         no_ext = PurePosixPath(rel_p).with_suffix("").as_posix()
         if rel_p in self.ambiguous_rel or no_ext in self.ambiguous_rel or (parent_rel, fpath.stem) in self.ambiguous_dir:
-            return _AMBIGUOUS_SIDECAR
-        hit = self.rel_map.get(rel_p) or self.rel_map.get(no_ext) or self.dir_map.get((parent_rel, fpath.stem))
-        if hit is not None:
-            return hit
+            return _SidecarMatch(_AMBIGUOUS_SIDECAR, _MATCH_NONE, None)
+        dir_key = (parent_rel, fpath.stem)
+        # Strongest tier first; the tier that produced the hit is the match strength.
+        for hit, strength, src in (
+            (self.rel_map.get(rel_p), _MATCH_REL_PATH, self.rel_src.get(rel_p)),
+            (self.rel_map.get(no_ext), _MATCH_REL_NOEXT, self.rel_src.get(no_ext)),
+            (self.dir_map.get(dir_key), _MATCH_DIR_SCOPED, self.dir_src.get(dir_key)),
+        ):
+            if hit:  # truthiness mirrors the original `a or b or c` ladder (an empty record is not a hit)
+                return _SidecarMatch(hit, strength, src)
         if not allow_bare_stem or fpath.stem in self.ambiguous_stem:
-            return None
-        return self.stem_map.get(fpath.stem)
+            return _SidecarMatch(None, _MATCH_NONE, None)
+        stem_hit = self.stem_map.get(fpath.stem)
+        if stem_hit is None:
+            return _SidecarMatch(None, _MATCH_NONE, None)
+        return _SidecarMatch(stem_hit, _MATCH_BARE_STEM, self.stem_src.get(fpath.stem))
 
 
-def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Field-level merge of AssayLink `*_wetlab_overlay.json` and `assay_link.json` without losing complementary fields."""
+def _is_present(v: Any) -> bool:
+    """A sidecar field actually carries information (mirrors the original `not None / "" / []` guard)."""
+    return v is not None and v != "" and v != []
+
+
+def _merge_assay_layers(
+    overlay: dict[str, Any] | None,
+    base_rec: dict[str, Any] | None,
+    *,
+    overlay_strength: int = _MATCH_NONE,
+    base_strength: int = _MATCH_NONE,
+    candidate_id: str = "",
+    overlay_src: str | None = None,
+    base_src: str | None = None,
+    warn: Callable[[str, str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Field-level merge of AssayLink `*_wetlab_overlay.json` and `assay_link.json` without losing complementary fields.
+
+    `overlay_strength` / `base_strength` are `_MATCH_*` tiers from `_SidecarLayerIndex.lookup_match`. A field
+    resolved by a weaker (fuzzier) identity match NEVER overrides one resolved by a stronger match; at equal
+    strength the base layer stays authoritative, but every genuine value conflict is reported via `warn`.
+    """
     if overlay is _AMBIGUOUS_SIDECAR or base_rec is _AMBIGUOUS_SIDECAR:
         return None
     if overlay is None and base_rec is None:
@@ -359,11 +424,33 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
     if base_rec is None:
         return dict(overlay)
 
-    # Start from overlay, then layer non-null base fields on top (preserving complementary fields from both!)
+    # Start from overlay, then layer present base fields on top -- but only where base is not the weaker match.
     merged: dict[str, Any] = dict(overlay)
+    base_may_override = base_strength >= overlay_strength
+    conflicts: list[str] = []
     for k, v in base_rec.items():
-        if v is not None and v != "" and v != []:
+        if not _is_present(v):
+            continue
+        ov_v = overlay.get(k)
+        if not _is_present(ov_v) or ov_v == v:
             merged[k] = v
+            continue
+        # Genuine conflict: both layers carry a different, non-empty value for the same field.
+        if base_strength > overlay_strength:
+            merged[k] = v
+        elif base_strength == overlay_strength:
+            merged[k] = v  # unchanged deterministic layer priority, but never silent
+            conflicts.append(
+                f"{str(k)[:48]}={repr(ov_v)[:64]} (overlay '{overlay_src or '?'}') "
+                f"vs {repr(v)[:64]} (base '{base_src or '?'}')"
+            )
+        # else: overlay matched more specifically -> the weaker base value must not override it.
+    if conflicts and warn is not None:
+        warn(
+            base_src or overlay_src or "assay sidecar",
+            f"assay merge conflict for candidate '{candidate_id}' at equal match strength "
+            f"(tier {base_strength}); base layer kept: " + "; ".join(sorted(conflicts)[:6]),
+        )
 
     # Merge alarms deterministically (union sorted)
     alarms = sorted(set(_safe_str_list(overlay.get("qc_alarms")) + _safe_str_list(base_rec.get("qc_alarms"))))
@@ -392,7 +479,8 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
     # Preserve both `overall_qc` and `assay_status` so stricter QC failure always wins downstream
     if overlay.get("overall_qc") is not None and base_rec.get("overall_qc") is None:
         merged["overall_qc"] = overlay["overall_qc"]
-    if base_rec.get("assay_status") is not None:
+    # (`assay_status` honours match strength too; downstream still takes the strictest of status/overall_qc.)
+    if base_rec.get("assay_status") is not None and (base_may_override or overlay.get("assay_status") is None):
         merged["assay_status"] = base_rec["assay_status"]
     elif overlay.get("assay_status") is not None:
         merged["assay_status"] = overlay["assay_status"]
@@ -873,6 +961,11 @@ def triage_folder(
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
     sidecar_warnings: list[dict[str, str]] = []
+
+    def _append_sidecar_warning(src_label: str, msg: str) -> None:
+        if len(sidecar_warnings) < 24:
+            sidecar_warnings.append({"file": src_label, "error": msg})
+
     bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings)
     bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(base, sidecar_warnings)
 
@@ -944,9 +1037,18 @@ def triage_folder(
 
         # Merge optional AssayLink v0.2.0 (`*_wetlab_overlay.json` + `assay_link.json`) at field level!
         # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
-        ov_meta = assay_overlay_index.lookup(fpath, base, allow_bare_stem=allow_bare)
-        bs_meta = assay_base_index.lookup(fpath, base, allow_bare_stem=allow_bare)
-        a_meta = _merge_assay_layers(ov_meta, bs_meta)
+        ov_match = assay_overlay_index.lookup_match(fpath, base, allow_bare_stem=allow_bare)
+        bs_match = assay_base_index.lookup_match(fpath, base, allow_bare_stem=allow_bare)
+        a_meta = _merge_assay_layers(
+            ov_match.rec,
+            bs_match.rec,
+            overlay_strength=ov_match.strength,
+            base_strength=bs_match.strength,
+            candidate_id=_rel_posix_or_name(fpath, base),
+            overlay_src=ov_match.src_label,
+            base_src=bs_match.src_label,
+            warn=_append_sidecar_warning,
+        )
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
             k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
