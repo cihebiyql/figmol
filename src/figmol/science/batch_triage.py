@@ -249,6 +249,31 @@ def _normalize_safe_sidecar_id(
     return scoped_rel, parent_rel, stem or None, None
 
 
+_SIDECAR_WARNING_CAP = 24
+
+
+class _SidecarWarningLog(list[dict[str, str]]):
+    """Self-capping warning list that still counts everything it had to drop.
+
+    The cap and the tally live here, in one place, so no caller can emit a warning that vanishes from
+    both the list and the count. `total_count` is the honest number; `truncated` says the list is partial.
+    """
+
+    def __init__(self, cap: int = _SIDECAR_WARNING_CAP) -> None:
+        super().__init__()
+        self.cap = cap
+        self.total_count = 0
+
+    def append(self, object: dict[str, str], /) -> None:  # noqa: A002 - matches `list.append`
+        self.total_count += 1
+        if len(self) < self.cap:
+            super().append(object)
+
+    @property
+    def truncated(self) -> bool:
+        return self.total_count > len(self)
+
+
 def _rel_posix_or_name(fpath: Path, base: Path) -> str:
     """Stable human-readable candidate identifier (`base`-relative POSIX path, falling back to the bare filename)."""
     try:
@@ -282,6 +307,14 @@ _MATCH_DIR_SCOPED = 2  # same-directory filename stem
 _MATCH_REL_NOEXT = 3  # full relative path, extension-insensitive
 _MATCH_REL_PATH = 4  # exact relative path
 
+_MATCH_TIER_NAMES: dict[int, str | None] = {
+    _MATCH_NONE: None,
+    _MATCH_BARE_STEM: "bare_stem",
+    _MATCH_DIR_SCOPED: "dir_scoped",
+    _MATCH_REL_NOEXT: "rel_path_noext",
+    _MATCH_REL_PATH: "rel_path",
+}
+
 
 class _SidecarMatch(NamedTuple):
     """A sidecar lookup result together with *how* it matched and which file it came from."""
@@ -294,9 +327,18 @@ class _SidecarMatch(NamedTuple):
 class _SidecarLayerIndex:
     """Collision-safe single-layer sidecar index (never silently overwrites conflicting duplicate records)."""
 
-    def __init__(self, layer_name: str, warnings_out: list[dict[str, str]]) -> None:
+    def __init__(
+        self,
+        layer_name: str,
+        warnings_out: list[dict[str, str]],
+        *,
+        allow_bare_stem_fallback: bool = True,
+    ) -> None:
         self.layer_name = layer_name
         self.warnings_out = warnings_out
+        # Wet-lab layers set this False: a measured Kd may never be attached to a pose on filename-stem
+        # evidence alone (a unique stem proves no collision *in this folder*, not shared identity).
+        self.allow_bare_stem_fallback = allow_bare_stem_fallback
         self.rel_map: dict[str, dict[str, Any]] = {}
         self.dir_map: dict[tuple[str, str], dict[str, Any]] = {}
         self.stem_map: dict[str, dict[str, Any]] = {}
@@ -308,8 +350,8 @@ class _SidecarLayerIndex:
         self.ambiguous_stem: set[str] = set()
 
     def _warn(self, src_label: str, msg: str) -> None:
-        if len(self.warnings_out) < 24:
-            self.warnings_out.append({"file": src_label, "error": msg})
+        # Capping & tallying live in `_SidecarWarningLog`; never re-guard here or the drop goes uncounted.
+        self.warnings_out.append({"file": src_label, "error": msg})
 
     def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_rel:
@@ -359,7 +401,11 @@ class _SidecarLayerIndex:
             self._put_rel(no_ext, rec, src_label)
         if stem:
             self._put_dir((parent_rel or "", stem), rec, src_label)
-            self._put_stem(stem, rec, src_label)
+            # A record whose own id names a directory has already stated where it belongs; letting it also
+            # match a same-stem candidate in an unrelated directory contradicts the record itself.
+            id_named_a_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
+            if self.allow_bare_stem_fallback and not id_named_a_dir:
+                self._put_stem(stem, rec, src_label)
 
     def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
         return self.lookup_match(fpath, base, allow_bare_stem=allow_bare_stem).rec
@@ -385,7 +431,7 @@ class _SidecarLayerIndex:
         ):
             if hit:  # truthiness mirrors the original `a or b or c` ladder (an empty record is not a hit)
                 return _SidecarMatch(hit, strength, src)
-        if not allow_bare_stem or fpath.stem in self.ambiguous_stem:
+        if not (allow_bare_stem and self.allow_bare_stem_fallback) or fpath.stem in self.ambiguous_stem:
             return _SidecarMatch(None, _MATCH_NONE, None)
         stem_hit = self.stem_map.get(fpath.stem)
         if stem_hit is None:
@@ -396,6 +442,134 @@ class _SidecarLayerIndex:
 def _is_present(v: Any) -> bool:
     """A sidecar field actually carries information (mirrors the original `not None / "" / []` guard)."""
     return v is not None and v != "" and v != []
+
+
+# ---------------------------------------------------------------------------------------------
+# Assay layer merge vocabulary.
+#
+# Two invariants, both deliberately expressed as general rules rather than per-field patches:
+#   (1) STRICTNESS FLOOR -- no source, at any match strength, may relax a FAIL/False into a pass.
+#       Enforced for every gate field by `_apply_strictness_floors`, which runs LAST and overrides
+#       whatever the strength-based merge decided.
+#   (2) IDENTITY AMBIGUITY -- when two equally-strong records contradict each other on a scientific
+#       field, the system does not know which measurement belongs to this construct. Mirroring
+#       `_put_rel`/`_put_dir`, the field is DROPPED rather than tie-broken, and the ambiguity is
+#       reported in-row (not only in the bounded global warning list).
+# ---------------------------------------------------------------------------------------------
+
+# Bookkeeping/provenance: differing here is not a scientific contradiction (notes, who ran it, when,
+# which plate). Record identity keys are listed too -- they are how the record was matched, not a claim.
+_NON_SCIENTIFIC_ASSAY_FIELDS = frozenset({
+    "assay_note", "note", "notes", "comment", "comments", "remark", "remarks", "description",
+    "operator", "analyst", "author", "owner", "experimenter", "submitted_by", "reviewer", "lab",
+    "timestamp", "date", "datetime", "created_at", "updated_at", "run_date", "measured_at", "run_id",
+    "schema", "schema_version", "version", "source", "generator", "instrument", "batch",
+    "candidate_id", "construct_id", "name", "stem", "filename", "design", "pose_id", "rel_path",
+    "ligand_id", "complex_cif", "plate", "well",
+})
+
+# Gate fields where False is a floor: enforced jointly, never relaxed by a stronger source.
+_STRICTNESS_FLOOR_BOOL_FIELDS = ("fdr_pass", "k_off_identifiable")
+# Gate fields carrying a QC verdict token: the strictest verdict seen in ANY layer is the floor.
+_STRICTNESS_FLOOR_QC_FIELDS = ("assay_status", "overall_qc", "status", "qc_status")
+
+# Concentration-scale readouts where a sub-2x spread is within ordinary assay reproducibility: two
+# reports of the same measurement rather than two different measurements. Never silently averaged --
+# averaging across unknown experimental conditions is itself an assumption.
+_REPLICATE_FOLD_FIELDS = frozenset({
+    "kd_nm", "Kd_nM", "ki_nm", "Ki_nM", "ic50_nm", "IC50_nM",
+    "ec50_nm", "EC50_nM", "xc50_nm", "kd_nm_upper_bound",
+})
+_REPLICATE_TOLERANCE_FOLD = 2.0
+
+ASSAY_IDENTITY_AMBIGUOUS = "ambiguous_assay_identity"
+ASSAY_REPLICATE_DISAGREEMENT = "replicate_disagreement"
+ASSAY_WEAK_MATCH_SUPPRESSED = "weak_match_suppressed"
+
+
+def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
+    """Classify two present values of one field as `same`, `replicate` or `conflict` (scientific, not byte-wise)."""
+    if ov_v == bs_v:
+        return "same"
+    if key in _NON_SCIENTIFIC_ASSAY_FIELDS:
+        return "same"
+    if isinstance(ov_v, str) and isinstance(bs_v, str) and ov_v.strip().casefold() == bs_v.strip().casefold():
+        return "same"
+    f_ov, f_bs = _safe_float(ov_v), _safe_float(bs_v)
+    if f_ov is not None and f_bs is not None:
+        if f_ov == f_bs:
+            return "same"
+        if (
+            key in _REPLICATE_FOLD_FIELDS
+            and f_ov > 0.0
+            and f_bs > 0.0
+            and max(f_ov, f_bs) / min(f_ov, f_bs) <= _REPLICATE_TOLERANCE_FOLD
+        ):
+            return "replicate"
+    return "conflict"
+
+
+def _format_assay_conflicts(conflicts: Any) -> str:
+    """One-cell rendering of in-row assay conflicts, so a CSV reader sees both candidate values too."""
+    if not isinstance(conflicts, list):
+        return ""
+    out: list[str] = []
+    for c in conflicts:
+        if not isinstance(c, dict):
+            continue
+        out.append(
+            f"{c.get('kind')}:{c.get('field')}="
+            f"{c.get('overlay_value')!r}@{c.get('overlay_source') or '?'}"
+            f"|{c.get('base_value')!r}@{c.get('base_source') or '?'}"
+        )
+    return ";".join(out)
+
+
+def _conflict_value(v: Any) -> Any:
+    """Render a conflicting value for in-row display: JSON-safe, bounded, never a raw nested blob."""
+    if isinstance(v, bool) or v is None or isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else repr(v)
+    if isinstance(v, str):
+        return v[:64]
+    return repr(v)[:64]
+
+
+def _apply_strictness_floors(
+    merged: dict[str, Any],
+    overlay: dict[str, Any],
+    base_rec: dict[str, Any],
+) -> None:
+    """Enforce invariant (1): a FAIL/False present in ANY layer survives, whatever the match strengths were.
+
+    This runs after the strength-based merge precisely so that "a stronger source wins" can never become
+    "a stronger source relaxed a gate". Applies uniformly to every gate field -- booleans, QC verdict
+    tokens and the alarm list -- instead of patching fields one at a time.
+    """
+    for field in _STRICTNESS_FLOOR_BOOL_FIELDS:
+        vals = [_safe_bool(layer.get(field), None) for layer in (overlay, base_rec)]
+        present = [b for b in vals if b is not None]
+        if present:
+            merged[field] = all(present)  # any False in any layer is the floor
+
+    for field in _STRICTNESS_FLOOR_QC_FIELDS:
+        tokens = [_classify_qc_token(layer.get(field)) for layer in (overlay, base_rec)]
+        seen = [t for t in tokens if t is not None]
+        if not seen:
+            continue
+        strictest = max(seen, key=lambda t: _QC_SEVERITY[t])
+        current = _classify_qc_token(merged.get(field))
+        if current is None or _QC_SEVERITY[strictest] > _QC_SEVERITY[current]:
+            # Keep the verbatim token that carried the strictest verdict so the row stays traceable.
+            for layer, tok in ((overlay, tokens[0]), (base_rec, tokens[1])):
+                if tok == strictest:
+                    merged[field] = layer.get(field)
+                    break
+
+    alarms = sorted(set(_safe_str_list(overlay.get("qc_alarms")) + _safe_str_list(base_rec.get("qc_alarms"))))
+    if alarms:
+        merged["qc_alarms"] = sorted(set(_safe_str_list(merged.get("qc_alarms")) + alarms))
 
 
 def _merge_assay_layers(
@@ -411,9 +585,16 @@ def _merge_assay_layers(
 ) -> dict[str, Any] | None:
     """Field-level merge of AssayLink `*_wetlab_overlay.json` and `assay_link.json` without losing complementary fields.
 
-    `overlay_strength` / `base_strength` are `_MATCH_*` tiers from `_SidecarLayerIndex.lookup_match`. A field
-    resolved by a weaker (fuzzier) identity match NEVER overrides one resolved by a stronger match; at equal
-    strength the base layer stays authoritative, but every genuine value conflict is reported via `warn`.
+    `overlay_strength` / `base_strength` are `_MATCH_*` tiers from `_SidecarLayerIndex.lookup_match`.
+
+    Three rules, in order of precedence:
+      * a field resolved by a weaker (fuzzier) identity match never overrides one resolved by a stronger
+        match -- and the discarded weak value is reported, not dropped in silence;
+      * at EQUAL strength a genuine scientific contradiction yields NO value for that field plus an
+        explicit `ambiguous_assay_identity` status, mirroring how `_put_rel`/`_put_dir` drop colliding
+        records instead of tie-breaking them. A sub-2x spread on a concentration readout counts as a
+        replicate, not a contradiction: the value stands but is flagged `replicate_disagreement`;
+      * `_apply_strictness_floors` then runs last, so no layer at any strength can relax a gate.
     """
     if overlay is _AMBIGUOUS_SIDECAR or base_rec is _AMBIGUOUS_SIDECAR:
         return None
@@ -426,64 +607,76 @@ def _merge_assay_layers(
 
     # Start from overlay, then layer present base fields on top -- but only where base is not the weaker match.
     merged: dict[str, Any] = dict(overlay)
-    base_may_override = base_strength >= overlay_strength
-    conflicts: list[str] = []
+    conflicts: list[dict[str, Any]] = []
     for k, v in base_rec.items():
         if not _is_present(v):
             continue
+        key = str(k)
         ov_v = overlay.get(k)
-        if not _is_present(ov_v) or ov_v == v:
+        if not _is_present(ov_v):
             merged[k] = v
             continue
-        # Genuine conflict: both layers carry a different, non-empty value for the same field.
-        if base_strength > overlay_strength:
+        verdict = _classify_assay_disagreement(key, ov_v, v)
+        if verdict == "same":
             merged[k] = v
-        elif base_strength == overlay_strength:
-            merged[k] = v  # unchanged deterministic layer priority, but never silent
-            conflicts.append(
-                f"{str(k)[:48]}={repr(ov_v)[:64]} (overlay '{overlay_src or '?'}') "
-                f"vs {repr(v)[:64]} (base '{base_src or '?'}')"
+            continue
+        # Gate fields are settled by `_apply_strictness_floors` below, never by a tie-break here.
+        if key in _STRICTNESS_FLOOR_BOOL_FIELDS or key in _STRICTNESS_FLOOR_QC_FIELDS:
+            continue
+        entry: dict[str, Any] = {
+            "field": key[:48],
+            "overlay_value": _conflict_value(ov_v),
+            "overlay_source": overlay_src,
+            "overlay_match_tier": _MATCH_TIER_NAMES.get(overlay_strength),
+            "base_value": _conflict_value(v),
+            "base_source": base_src,
+            "base_match_tier": _MATCH_TIER_NAMES.get(base_strength),
+        }
+        if base_strength != overlay_strength:
+            # Identity specificity decides, but the suppressed value stays visible to the reader.
+            stronger_is_base = base_strength > overlay_strength
+            if stronger_is_base:
+                merged[k] = v
+            entry["kind"] = ASSAY_WEAK_MATCH_SUPPRESSED
+            entry["kept"] = "base" if stronger_is_base else "overlay"
+            entry["suppressed"] = "overlay" if stronger_is_base else "base"
+            conflicts.append(entry)
+            continue
+        if verdict == "replicate":
+            merged[k] = v
+            entry["kind"] = ASSAY_REPLICATE_DISAGREEMENT
+            entry["kept"] = "base"
+            conflicts.append(entry)
+            continue
+        # Equal strength + genuine contradiction: the system does not know which measurement is this
+        # construct's. Publish no value -- a wrong-but-plausible number is worse than an honest gap.
+        merged.pop(k, None)
+        entry["kind"] = ASSAY_IDENTITY_AMBIGUOUS
+        entry["kept"] = None
+        conflicts.append(entry)
+
+    if conflicts:
+        conflicts.sort(key=lambda c: (str(c["kind"]), str(c["field"])))
+        merged["assay_conflicts"] = conflicts[:6]
+        kinds = {str(c["kind"]) for c in conflicts}
+        alarm_tokens = sorted(kinds)
+        merged["qc_alarms"] = sorted(set(_safe_str_list(merged.get("qc_alarms")) + alarm_tokens))
+        if ASSAY_IDENTITY_AMBIGUOUS in kinds:
+            merged["assay_identity_status"] = ASSAY_IDENTITY_AMBIGUOUS
+        if warn is not None:
+            warn(
+                base_src or overlay_src or "assay sidecar",
+                f"assay identity/merge issue for candidate '{candidate_id}': "
+                + "; ".join(
+                    f"{c['kind']} on {c['field']} -- {c['overlay_value']!r} "
+                    f"(overlay '{c['overlay_source'] or '?'}', {c['overlay_match_tier']}) vs "
+                    f"{c['base_value']!r} (base '{c['base_source'] or '?'}', {c['base_match_tier']})"
+                    for c in conflicts[:4]
+                ),
             )
-        # else: overlay matched more specifically -> the weaker base value must not override it.
-    if conflicts and warn is not None:
-        warn(
-            base_src or overlay_src or "assay sidecar",
-            f"assay merge conflict for candidate '{candidate_id}' at equal match strength "
-            f"(tier {base_strength}); base layer kept: " + "; ".join(sorted(conflicts)[:6]),
-        )
 
-    # Merge alarms deterministically (union sorted)
-    alarms = sorted(set(_safe_str_list(overlay.get("qc_alarms")) + _safe_str_list(base_rec.get("qc_alarms"))))
-    if alarms:
-        merged["qc_alarms"] = alarms
-
-    # Strict boolean safety: False in EITHER layer propagates!
-    fdr_o = _safe_bool(overlay.get("fdr_pass"), None)
-    fdr_b = _safe_bool(base_rec.get("fdr_pass"), None)
-    if fdr_o is False or fdr_b is False:
-        merged["fdr_pass"] = False
-    elif fdr_b is not None:
-        merged["fdr_pass"] = fdr_b
-    elif fdr_o is not None:
-        merged["fdr_pass"] = fdr_o
-
-    koff_o = _safe_bool(overlay.get("k_off_identifiable"), None)
-    koff_b = _safe_bool(base_rec.get("k_off_identifiable"), None)
-    if koff_o is False or koff_b is False:
-        merged["k_off_identifiable"] = False
-    elif koff_b is not None:
-        merged["k_off_identifiable"] = koff_b
-    elif koff_o is not None:
-        merged["k_off_identifiable"] = koff_o
-
-    # Preserve both `overall_qc` and `assay_status` so stricter QC failure always wins downstream
-    if overlay.get("overall_qc") is not None and base_rec.get("overall_qc") is None:
-        merged["overall_qc"] = overlay["overall_qc"]
-    # (`assay_status` honours match strength too; downstream still takes the strictest of status/overall_qc.)
-    if base_rec.get("assay_status") is not None and (base_may_override or overlay.get("assay_status") is None):
-        merged["assay_status"] = base_rec["assay_status"]
-    elif overlay.get("assay_status") is not None:
-        merged["assay_status"] = overlay["assay_status"]
+    # Invariant (1): gates are resolved jointly and strictly, after and above any strength decision.
+    _apply_strictness_floors(merged, overlay, base_rec)
 
     # Merge notes if distinct
     notes = [
@@ -501,9 +694,13 @@ def _load_bundle_and_assay_sidecars(
     sidecar_warnings: list[dict[str, str]],
 ) -> tuple[_SidecarLayerIndex, _SidecarLayerIndex, _SidecarLayerIndex]:
     """Resiliently load FigDock bundles & AssayLink base/overlay sidecars with collision & traversal protection."""
+    # Dry-side metadata (docking scores, PB checks) keeps the bare-stem fallback: sidecar and structure come
+    # out of the same pipeline and the same directory tree, and a mis-pairing usually shows up numerically.
     bundle_idx = _SidecarLayerIndex("figdock", sidecar_warnings)
-    assay_overlay_idx = _SidecarLayerIndex("assay_overlay", sidecar_warnings)
-    assay_base_idx = _SidecarLayerIndex("assay_base", sidecar_warnings)
+    # Wet-side measurements do NOT: they come from another lab, another file and often another naming
+    # scheme, where a mis-pairing asserts a real measured Kd of a molecule that was never assayed.
+    assay_overlay_idx = _SidecarLayerIndex("assay_overlay", sidecar_warnings, allow_bare_stem_fallback=False)
+    assay_base_idx = _SidecarLayerIndex("assay_base", sidecar_warnings, allow_bare_stem_fallback=False)
 
     def _extract_items(raw: Any, list_keys: tuple[str, ...], src_label: str) -> list[dict[str, Any]]:
         out_items: list[dict[str, Any]] = []
@@ -541,10 +738,9 @@ def _load_bundle_and_assay_sidecars(
                         cpx_by_lid.setdefault(cx["ligand_id"], []).append(cx["complex_cif"])
                 dup_lids = {lid for lid, cifs in cpx_by_lid.items() if len(set(cifs)) > 1}
                 for dl in sorted(dup_lids):
-                    if len(sidecar_warnings) < 24:
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
-                        )
+                    sidecar_warnings.append(
+                        {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
+                    )
                 for pose in raw["ranked_poses"]:
                     if not isinstance(pose, dict):
                         continue
@@ -583,8 +779,7 @@ def _load_bundle_and_assay_sidecars(
         try:
             raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
-            if len(sidecar_warnings) < 24:
-                sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
+            sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
             return
         for item in _extract_items(raw, list_keys, src_label):
             raw_id = (
@@ -670,8 +865,7 @@ def _load_bindcraft_tables(
                         }
                         idx.add_record(design_key, rec, csv_path.parent, base, src_label)
             except Exception as exc:
-                if len(sidecar_warnings) < 24:
-                    sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
+                sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
     return idx
 
 
@@ -960,11 +1154,10 @@ def triage_folder(
     s_store = store or StructureStore()
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
-    sidecar_warnings: list[dict[str, str]] = []
+    sidecar_warnings = _SidecarWarningLog()
 
     def _append_sidecar_warning(src_label: str, msg: str) -> None:
-        if len(sidecar_warnings) < 24:
-            sidecar_warnings.append({"file": src_label, "error": msg})
+        sidecar_warnings.append({"file": src_label, "error": msg})
 
     bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings)
     bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(base, sidecar_warnings)
@@ -977,7 +1170,18 @@ def triage_folder(
     found.sort(key=lambda p: p.resolve().as_posix())
     raw_max = _safe_float(max_files)
     eff_max = int(raw_max) if raw_max is not None else 200
-    unique_files = list(dict.fromkeys(found))[: max(1, min(eff_max, 500))]
+    discovered_files = list(dict.fromkeys(found))
+    scan_limit = max(1, min(eff_max, 500))
+    unique_files = discovered_files[:scan_limit]
+    files_truncated = len(discovered_files) > len(unique_files)
+    if files_truncated:
+        # Otherwise `scanned_count` reads as "this is everything in the folder".
+        _append_sidecar_warning(
+            str(base.name) or ".",
+            f"scan truncated: {len(discovered_files)} structures found, only the first {len(unique_files)} "
+            f"scanned (max_files={eff_max}, hard cap 500); assay/sidecar records for the remaining "
+            f"{len(discovered_files) - len(unique_files)} were not evaluated",
+        )
     stem_counts = Counter(p.stem for p in unique_files)
     eff_seq_id = _safe_float(seq_cluster_identity)
     seq_cluster_identity = min(1.0, max(0.0, eff_seq_id if eff_seq_id is not None else 0.70))
@@ -1070,6 +1274,14 @@ def triage_folder(
             )
             a_status = raw_status_s or qc_status or raw_ov_qc_s
 
+            # An unresolved identity is an unresolved uncertainty: it must not read as a pass.
+            identity_status = a_meta.get("assay_identity_status")
+            identity_ambiguous = identity_status == ASSAY_IDENTITY_AMBIGUOUS
+            if identity_ambiguous and qc_pass is not False:
+                qc_pass = None
+            a_conflicts = a_meta.get("assay_conflicts")
+            a_conflicts = a_conflicts if isinstance(a_conflicts, list) else []
+
             raw_kd = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
             kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
             kd_ub = _safe_float(a_meta.get("kd_nm_upper_bound"))
@@ -1130,7 +1342,11 @@ def triage_folder(
             plate_s = str(a_meta.get("plate") or "").strip()[:48] or None
             well_s = str(a_meta.get("well") or "").strip()[:16] or None
             spr_m = str(a_meta.get("spr_model") or a_meta.get("spr_recommended_model") or "").strip()[:32] or None
-            if any(x is not None for x in (kd_nm, kd_ub, ic50_nm, ec50_nm, ki_nm, tm_c, monomer_pct, a_status)) or alarms:
+            if (
+                any(x is not None for x in (kd_nm, kd_ub, ic50_nm, ec50_nm, ki_nm, tm_c, monomer_pct, a_status))
+                or alarms
+                or a_conflicts
+            ):
                 assay_summary = {
                     "kd_nm": kd_nm,
                     "kd_nm_upper_bound": kd_ub,
@@ -1150,6 +1366,16 @@ def triage_folder(
                     "fdr_pass": fdr_ok,
                     "qc_alarms": alarms,
                     "assay_note": a_note,
+                    # How this pose/measurement pairing was established, and anything unresolved about it.
+                    # Carried in-row on purpose: the bounded `sidecar_warnings` list is a different channel
+                    # that silently truncates, and leaderboard/CSV readers never see it.
+                    "match_tier": _MATCH_TIER_NAMES.get(max(ov_match.strength, bs_match.strength)),
+                    "overlay_match_tier": _MATCH_TIER_NAMES.get(ov_match.strength),
+                    "base_match_tier": _MATCH_TIER_NAMES.get(bs_match.strength),
+                    "overlay_source": ov_match.src_label,
+                    "base_source": bs_match.src_label,
+                    "assay_identity_status": identity_status if isinstance(identity_status, str) else None,
+                    "assay_conflicts": a_conflicts,
                 }
         mfam = prov["model_family"]
         model_family_counts[mfam] = model_family_counts.get(mfam, 0) + 1
@@ -1269,6 +1495,9 @@ def triage_folder(
             )
             if qc_pass_flag is False or fdr_pass_flag is False:
                 concordance = "assay_qc_fail"
+            elif assay_summary.get("assay_identity_status") == ASSAY_IDENTITY_AMBIGUOUS:
+                # We do not know that this measurement is this molecule's: no concordance claim is available.
+                concordance = "assay_identity_ambiguous"
             elif row.get("pb_valid") is False:
                 concordance = "dry_pose_fail"
             elif wet_aff_nm is not None:
@@ -1335,11 +1564,15 @@ def triage_folder(
     return {
         "folder": str(base),
         "scanned_count": len(unique_files),
+        "discovered_count": len(discovered_files),
+        "files_truncated": files_truncated,
         "succeeded_count": len(rows),
         "error_count": len(errors),
         "errors": errors[:10],
         "sidecar_warning_count": len(sidecar_warnings),
-        "sidecar_warnings": sidecar_warnings[:24],
+        "sidecar_warning_total": sidecar_warnings.total_count,
+        "sidecar_warnings_truncated": sidecar_warnings.truncated,
+        "sidecar_warnings": list(sidecar_warnings),
         "model_families": dict(sorted(model_family_counts.items())),
         "sequence_clustering": {
             "method": seq_clusters["method"],
@@ -1556,6 +1789,7 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
         "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
         "assay_status", "assay_note",
+        "assay_match_tier", "assay_identity_status", "assay_conflicts",
         "mean_plddt",
         "buried_area_a2", "apolar_buried_a2", "hbonds", "salt_bridges", "pi_stacking",
         "water_bridges", "hydrophobic", "steric_clashes", "exposed_nh", "anchor_hits", "veto_reasons", "note", "partner_sequence",
@@ -1584,5 +1818,8 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
             out_r["assay_fdr_pass"] = af.get("fdr_pass")
             out_r["assay_status"] = af.get("assay_status")
             out_r["assay_note"] = af.get("assay_note")
+            out_r["assay_match_tier"] = af.get("match_tier")
+            out_r["assay_identity_status"] = af.get("assay_identity_status")
+            out_r["assay_conflicts"] = _format_assay_conflicts(af.get("assay_conflicts"))
         writer.writerow([sanitize_csv_cell(out_r.get(col)) for col in cols])
     return buf.getvalue()
