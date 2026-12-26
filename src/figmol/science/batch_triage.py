@@ -13,6 +13,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -210,20 +211,108 @@ def _classify_qc_token(raw: Any) -> str | None:
     return None
 
 
-# Per-metric wet-lab potency thresholds in nM. Kd and Ki are equilibrium dissociation / inhibition
-# constants, so a shared numeric cut is defensible and keeps the pre-0.5.0 100 nM value.
-#
-# IC50 and EC50 are DELIBERATELY ABSENT and must stay absent until a project owner or reviewer ratifies
-# assay-specific cutoffs:
-#   * IC50 depends on competitor and substrate concentration; under competitive inhibition
-#     IC50 = Ki * (1 + [S]/Km), so the same molecule's IC50 is normally LARGER than its Kd by a factor
-#     set by the experimental design.
-#   * EC50 is a functional potency that additionally convolves permeability, receptor reserve and
-#     intrinsic activity.
-# Judging all four against one number would assert they are directly comparable, which they are not.
-# For a metric with no entry here FigMOL reports the value and the metric name verbatim and makes NO
-# pass/fail call (see `_wet_potency_readout`).
-WET_POTENCY_THRESHOLD_NM: dict[str, float] = {"Kd": 100.0, "Ki": 100.0}
+# ---------------------------------------------------------------------------
+# Wet-lab potency policy
+# ---------------------------------------------------------------------------
+# There is exactly ONE numeric threshold in FigMOL, and it acts ONLY on directly comparable
+# equilibrium constants (Kd / Ki). Assay dependence is NOT modelled by a per-assay lookup table --
+# a table of {SPR: 50, FP: 200, ...} would just relocate the guesswork into configuration. Instead
+# each record carries its own experimental context and that context enters an explicit conversion
+# (see `cheng_prusoff_ki_nm`), so "which experiment this depended on" is written in the data.
+AFFINITY_METRICS: tuple[str, ...] = ("Kd", "Ki")
+FUNCTIONAL_METRICS: tuple[str, ...] = ("EC50",)
+
+# `AFFINITY_THRESHOLD_DEFAULT_NM` is NOT a scientific constant. It is a declared, overridable project
+# convention, chosen for small-molecule lead-like series and de novo mini-binder campaigns, where
+# 100 nM is a reasonable hit/lead gate. It is deliberately WRONG for other modalities FigMOL serves:
+# therapeutic antibodies are routinely sub-nanomolar, so 100 nM is weak there; for macrocyclic
+# peptides it is a decent hit. Override it per project or per batch via
+# `triage_folder(affinity_threshold_nm=...)`; every row records which line was used in
+# `wet_potency_threshold_nm` + `wet_potency_threshold_source`.
+AFFINITY_THRESHOLD_DEFAULT_NM = 100.0
+AFFINITY_THRESHOLD_BASIS = "small-molecule lead-like / de novo mini-binder hit gate"
+
+# Measured Kd reproducibility across batches and labs is typically 2-3x, so 95 nM and 105 nM are
+# experimentally indistinguishable and a single hard cut manufactures a distinction the data cannot
+# support. Calls therefore use a band: <= threshold is strong, >= threshold * AMBIGUOUS_BAND_FACTOR
+# is weak, and anything in between is `ambiguous` -- explicitly not discriminable.
+AMBIGUOUS_BAND_FACTOR = 10.0
+
+# EC50 is permanently excluded from the affinity channel and has NO conversion to affinity: receptor
+# reserve, signal amplification, intrinsic activity and permeability all sit in between and each is
+# an unknown. A functional-potency gate for EC50 exists only when a project explicitly declares one
+# via `triage_folder(functional_threshold_nm=...)`, and EC50 is NEVER pooled with Kd/Ki in any
+# dry-wet concordance statistic.
+FUNCTIONAL_THRESHOLD_DEFAULT_NM: float | None = None
+
+# Back-compat view for callers that only need the resolved affinity cut per metric.
+WET_POTENCY_THRESHOLD_NM: dict[str, float] = {m: AFFINITY_THRESHOLD_DEFAULT_NM for m in AFFINITY_METRICS}
+
+CHENG_PRUSOFF_DERIVATION = "IC50 via Cheng-Prusoff"
+
+
+@dataclass(frozen=True)
+class WetPotencyPolicy:
+    """Resolved, self-describing potency policy for one triage run.
+
+    `affinity_threshold_nm` gates Kd / Ki (and Ki derived from IC50). `functional_threshold_nm`
+    gates EC50 and is `None` unless the project declared one, in which case EC50 is reported with
+    its value and an explicit "no functional criterion declared" status.
+    """
+
+    affinity_threshold_nm: float = AFFINITY_THRESHOLD_DEFAULT_NM
+    affinity_threshold_source: str = "default"
+    affinity_threshold_basis: str = AFFINITY_THRESHOLD_BASIS
+    functional_threshold_nm: float | None = None
+    functional_threshold_source: str = "undeclared"
+    ambiguous_band_factor: float = AMBIGUOUS_BAND_FACTOR
+
+    @classmethod
+    def resolve(
+        cls,
+        affinity_threshold_nm: float | None = None,
+        functional_threshold_nm: float | None = None,
+        ambiguous_band_factor: float | None = None,
+    ) -> WetPotencyPolicy:
+        """Build a policy, marking every threshold as `default` / `user` / `undeclared`."""
+        aff = _safe_float(affinity_threshold_nm)
+        if aff is not None and aff <= 0:
+            raise ValueError(f"affinity_threshold_nm must be > 0, got {affinity_threshold_nm!r}")
+        fun = _safe_float(functional_threshold_nm)
+        if fun is not None and fun <= 0:
+            raise ValueError(f"functional_threshold_nm must be > 0, got {functional_threshold_nm!r}")
+        band = _safe_float(ambiguous_band_factor)
+        if band is not None and band < 1.0:
+            raise ValueError(f"ambiguous_band_factor must be >= 1, got {ambiguous_band_factor!r}")
+        return cls(
+            affinity_threshold_nm=aff if aff is not None else AFFINITY_THRESHOLD_DEFAULT_NM,
+            affinity_threshold_source="user" if aff is not None else "default",
+            functional_threshold_nm=fun,
+            functional_threshold_source="user" if fun is not None else "undeclared",
+            ambiguous_band_factor=band if band is not None else AMBIGUOUS_BAND_FACTOR,
+        )
+
+    def threshold_for(self, metric: str) -> tuple[float | None, str]:
+        """Return `(threshold_nm, threshold_source)` for a metric; `(None, 'undeclared')` if ungated."""
+        if metric in AFFINITY_METRICS:
+            return self.affinity_threshold_nm, self.affinity_threshold_source
+        if metric in FUNCTIONAL_METRICS:
+            return self.functional_threshold_nm, self.functional_threshold_source
+        return None, "undeclared"
+
+    def as_dict(self) -> dict[str, Any]:
+        """Serializable policy record, written back into every triage result."""
+        return {
+            "affinity_threshold_nm": self.affinity_threshold_nm,
+            "affinity_threshold_source": self.affinity_threshold_source,
+            "affinity_threshold_basis": self.affinity_threshold_basis,
+            "affinity_threshold_applies_to": list(AFFINITY_METRICS),
+            "functional_threshold_nm": self.functional_threshold_nm,
+            "functional_threshold_source": self.functional_threshold_source,
+            "functional_threshold_applies_to": list(FUNCTIONAL_METRICS),
+            "ambiguous_band_factor": self.ambiguous_band_factor,
+            "ic50_conversion": CHENG_PRUSOFF_DERIVATION,
+        }
 
 
 def _fmt_nm(value: float) -> str:
@@ -231,42 +320,220 @@ def _fmt_nm(value: float) -> str:
     return f"{value:g}"
 
 
-def _wet_potency_readout(assay: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Resolve the native wet-lab affinity readout, keeping the metric identity bound to the number.
+def cheng_prusoff_ki_nm(assay: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a reported IC50 to Ki via Cheng-Prusoff when the record carries its assay context.
 
-    Returns ``None`` when no usable affinity value is present. Otherwise a dict with:
-      ``metric``    native metric name (``Kd`` / ``Ki`` / ``IC50`` / ``EC50``) -- NEVER dropped;
-      ``value_nm``  the reported value in nM;
-      ``censored``  whether the value is an upper bound rather than a point estimate;
-      ``label``     human-readable, metric-qualified label (e.g. ``Kd=0.85 nM``, never a bare number);
-      ``call``      ``strong`` / ``weak`` only when a threshold is ratified for that metric, else
-                    ``not_assessed_no_threshold``.
+    IC50 is not a property of the molecule: it is a joint product of the molecule and the assay
+    design. The shift factor in the bracket is set by the tracer / substrate concentration the
+    experimenter picked, and in practice ranges from ~1x to >100x, so one honest molecule can report
+    IC50 values spanning two orders of magnitude. No fixed IC50 threshold can absorb that; the only
+    sound fix is at the data layer.
+
+    Supported contexts (both in the units named by the field, never guessed):
+      * enzyme inhibition      `substrate_conc_uM` + `km_uM`   -> Ki = IC50 / (1 + [S]/Km)
+      * competition binding    `tracer_conc_nM` + `tracer_kd_nM` -> Ki = IC50 / (1 + [L*]/Kd*)
+
+    Returns `None` when the IC50 or the full context of either mode is missing -- in that case the
+    caller must keep reporting the IC50 verbatim and make no call. The returned Ki is tagged with
+    `derived_from` and is NEVER written into the measured `ki_nm` field.
+    """
+    ic50 = _safe_float(assay.get("ic50_nm"))
+    if ic50 is None or ic50 <= 0:
+        return None
+
+    sub_um = _safe_float(assay.get("substrate_conc_uM") if "substrate_conc_uM" in assay else assay.get("substrate_conc_um"))
+    km_um = _safe_float(assay.get("km_uM") if "km_uM" in assay else assay.get("km_um"))
+    tracer_nm = _safe_float(assay.get("tracer_conc_nM") if "tracer_conc_nM" in assay else assay.get("tracer_conc_nm"))
+    tracer_kd_nm = _safe_float(assay.get("tracer_kd_nM") if "tracer_kd_nM" in assay else assay.get("tracer_kd_nm"))
+
+    mode: str | None = None
+    shift: float | None = None
+    context: dict[str, float] = {}
+    # Enzyme inhibition is checked first: when both contexts are supplied the substrate form is the
+    # one that matches an IC50 measured in a turnover assay.
+    if sub_um is not None and km_um is not None and sub_um >= 0 and km_um > 0:
+        mode = "enzyme_inhibition"
+        shift = 1.0 + (sub_um / km_um)
+        context = {"substrate_conc_uM": sub_um, "km_uM": km_um}
+    elif tracer_nm is not None and tracer_kd_nm is not None and tracer_nm >= 0 and tracer_kd_nm > 0:
+        mode = "competition_binding"
+        shift = 1.0 + (tracer_nm / tracer_kd_nm)
+        context = {"tracer_conc_nM": tracer_nm, "tracer_kd_nM": tracer_kd_nm}
+
+    if mode is None or shift is None or shift <= 0 or not math.isfinite(shift):
+        return None
+    ki = ic50 / shift
+    if not math.isfinite(ki) or ki <= 0:
+        return None
+    return {
+        "ki_nm": ki,
+        "shift_factor": shift,
+        "mode": mode,
+        "derived_from": CHENG_PRUSOFF_DERIVATION,
+        "source_metric": "IC50",
+        "source_value_nm": ic50,
+        "context": context,
+    }
+
+
+def _band_call(value_nm: float, threshold_nm: float, band_factor: float) -> str:
+    """Three-way banded call: `strong` / `ambiguous` / `weak` (never a single hard cut)."""
+    if value_nm <= threshold_nm:
+        return "strong"
+    if value_nm >= threshold_nm * band_factor:
+        return "weak"
+    return "ambiguous"
+
+
+def _wet_potency_readout(
+    assay: dict[str, Any] | None,
+    policy: WetPotencyPolicy | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the wet-lab readout, keeping metric identity bound to the number and the threshold.
+
+    Returns `None` when no usable value is present. Otherwise a dict with:
+      `metric`            metric actually judged (`Kd` / `Ki` / `EC50`, or `Ki` derived from IC50);
+      `reported_metric`   the metric as reported by the lab -- NEVER dropped;
+      `value_nm`          the value that was judged;
+      `reported_value_nm` the value as reported (differs from `value_nm` after a conversion);
+      `censored`          whether the value is an upper bound rather than a point estimate;
+      `label`             metric-qualified label, never a bare number;
+      `call`              `strong` / `ambiguous` / `weak`, or `None` when nothing can be judged;
+      `status`            `assessed` / `ambiguous_band` / `threshold_undeclared` / `context_incomplete`;
+      `detail`            actionable sentence naming the MISSING INPUT, never a verdict on the candidate;
+      `threshold_nm`, `threshold_source`, `derived_from`, `conversion`.
     """
     if not isinstance(assay, dict):
         return None
-    metric = assay.get("affinity_metric")
-    if not isinstance(metric, str) or not metric:
+    pol = policy or WetPotencyPolicy()
+    reported = assay.get("affinity_metric")
+    if not isinstance(reported, str) or not reported:
         return None
     censored = bool(assay.get("affinity_censored"))
-    field = {"Kd": "kd_nm", "Ki": "ki_nm", "IC50": "ic50_nm", "EC50": "ec50_nm"}.get(metric)
-    value = _safe_float(assay.get("kd_nm_upper_bound")) if censored else (
+    field = {"Kd": "kd_nm", "Ki": "ki_nm", "IC50": "ic50_nm", "EC50": "ec50_nm"}.get(reported)
+    reported_value = _safe_float(assay.get("kd_nm_upper_bound")) if censored else (
         _safe_float(assay.get(field)) if field else None
     )
-    if value is None or value <= 0:
+    if reported_value is None or reported_value <= 0:
         return None
-    threshold = WET_POTENCY_THRESHOLD_NM.get(metric)
-    if threshold is None:
-        call = "not_assessed_no_threshold"
-    else:
-        call = "strong" if value <= threshold else "weak"
+
+    metric = reported
+    value = reported_value
+    derived_from: str | None = None
+    conversion: dict[str, Any] | None = None
+    detail: str | None = None
+
+    if reported == "IC50":
+        cp = cheng_prusoff_ki_nm(assay)
+        if cp is not None:
+            # Judged on the converted Ki, but the label and `reported_metric` keep the IC50 identity
+            # so nothing downstream can mistake this for a measured Ki.
+            metric = "Ki"
+            value = cp["ki_nm"]
+            derived_from = cp["derived_from"]
+            conversion = {
+                "mode": cp["mode"],
+                "shift_factor": cp["shift_factor"],
+                "context": cp["context"],
+                "source_metric": cp["source_metric"],
+                "source_value_nm": cp["source_value_nm"],
+            }
+        else:
+            detail = "Add [S] and Km (substrate_conc_uM + km_uM), or tracer and tracer Kd (tracer_conc_nM + tracer_kd_nM), to convert to Ki via Cheng-Prusoff"
+
+    threshold, threshold_source = pol.threshold_for(metric)
     rel = "<=" if censored else "="
+    if derived_from is not None and conversion is not None:
+        label = (
+            f"IC50{rel}{_fmt_nm(float(conversion['source_value_nm']))} nM"
+            f" -> Ki~{_fmt_nm(value)} nM (Cheng-Prusoff, {_fmt_nm(float(conversion['shift_factor']))}x)"
+        )
+    else:
+        label = f"{reported}{rel}{_fmt_nm(reported_value)} nM"
+
+    if threshold is None:
+        call = None
+        if metric in FUNCTIONAL_METRICS:
+            status = "threshold_undeclared"
+            detail = detail or f"No functional-potency criterion declared for {metric}; declare one to enable a call"
+        elif reported == "IC50":
+            status = "context_incomplete"
+        else:
+            status = "threshold_undeclared"
+            detail = detail or f"No threshold declared for {metric}"
+    elif censored and value > threshold:
+        # An upper bound ABOVE the line says nothing: `Kd <= 1000 nM` is equally consistent with
+        # 0.1 nM. Calling it `weak` -- and propagating that into `dry_false_positive` -- would freeze
+        # a conclusion the data does not support, so neither is emitted.
+        call = "indeterminate"
+        status = "censored_above_threshold"
+        detail = (
+            f"Only an upper bound is known ({reported}<={_fmt_nm(reported_value)} nM), above the"
+            f" {_fmt_nm(threshold)} nM line; the true value may be far stronger. Report a point estimate to decide"
+        )
+    else:
+        call = _band_call(value, threshold, pol.ambiguous_band_factor)
+        if call == "ambiguous":
+            status = "ambiguous_band"
+            detail = (
+                f"{_fmt_nm(value)} nM sits between the {_fmt_nm(threshold)} nM line and"
+                f" {_fmt_nm(threshold * pol.ambiguous_band_factor)} nM; measured affinity repeats to only 2-3x,"
+                " so strong and weak are not distinguishable here"
+            )
+        elif metric in FUNCTIONAL_METRICS:
+            # A declared functional criterion yields a functional call, tracked under its own status
+            # so it is structurally impossible to pool EC50 into an affinity concordance rate.
+            status = "assessed_functional"
+            detail = f"Judged against the declared {metric} functional criterion; excluded from dry-wet concordance"
+        else:
+            status = "assessed"
+
     return {
         "metric": metric,
+        "reported_metric": reported,
         "value_nm": value,
+        "reported_value_nm": reported_value,
         "censored": censored,
-        "label": f"{metric}{rel}{_fmt_nm(value)} nM",
+        "label": label,
         "call": call,
+        "status": status,
+        "detail": detail,
         "threshold_nm": threshold,
+        "threshold_source": threshold_source,
+        "derived_from": derived_from,
+        "conversion": conversion,
+        "is_functional": metric in FUNCTIONAL_METRICS,
+    }
+
+
+# Statuses that are NOT statements about the candidate: they say FigMOL lacked an input.
+NOT_ASSESSED_STATUSES: tuple[str, ...] = (
+    "ambiguous_band",
+    "censored_above_threshold",
+    "context_incomplete",
+    "threshold_undeclared",
+)
+
+
+def _summarize_wet_assessment(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count assessment outcomes so nobody computes a concordance rate on a quietly shrunken denominator."""
+    counts = Counter(str(r.get("wet_assessment_status") or "unmeasured") for r in rows)
+    not_assessed = sum(counts[s] for s in NOT_ASSESSED_STATUSES)
+    assessed = counts.get("assessed", 0)
+    return {
+        "total_candidates": len(rows),
+        "by_status": dict(sorted(counts.items())),
+        # EC50 judged against a declared functional criterion is reported separately and is NEVER
+        # pooled with Kd/Ki, so it is excluded from the concordance denominator by construction.
+        "concordance_denominator": assessed,
+        "functional_only_count": counts.get("assessed_functional", 0),
+        "not_assessed_count": not_assessed,
+        "gated_count": counts.get("gated", 0),
+        "unmeasured_count": counts.get("unmeasured", 0),
+        "disclosure": (
+            f"{not_assessed} candidate(s) were not assessed for lack of a declared threshold or assay context; "
+            f"dry-wet concordance rates must use a denominator of {assessed}, not {len(rows)}."
+        ),
     }
 
 
@@ -609,6 +876,26 @@ def _pick_first_float(*vals: Any) -> float | None:
     return None
 
 
+def _assay_number(meta: dict[str, Any], *preferred_keys: str) -> float | None:
+    """Read a numeric assay field, tolerating AssayLink key-casing variants (`ic50_nm`, `IC50_nM`, `ic50_nM`).
+
+    Explicit `preferred_keys` win in the order given; only then is a case-insensitive match tried,
+    scanning in sorted key order so the result stays deterministic when a file carries two spellings.
+    """
+    for key in preferred_keys:
+        if key in meta:
+            val = _safe_float(meta.get(key))
+            if val is not None:
+                return val
+    wanted = {k.casefold() for k in preferred_keys}
+    for key in sorted(meta):
+        if key.casefold() in wanted:
+            val = _safe_float(meta.get(key))
+            if val is not None:
+                return val
+    return None
+
+
 def _load_bindcraft_tables(
     base: Path,
     sidecar_warnings: list[dict[str, str]],
@@ -923,8 +1210,22 @@ def triage_folder(
     seq_cluster_identity: float = 0.70,
     epitope_jaccard_threshold: float = 0.45,
     ledger_path: Path | None = None,
+    affinity_threshold_nm: float | None = None,
+    functional_threshold_nm: float | None = None,
+    ambiguous_band_factor: float | None = None,
 ) -> dict[str, Any]:
-    """Scan a heterogeneous folder of Boltz-2/BoltzGen/RFD3/BindCraft/Chai-1/Protenix-v1/AF3/PDB complexes."""
+    """Scan a heterogeneous folder of Boltz-2/BoltzGen/RFD3/BindCraft/Chai-1/Protenix-v1/AF3/PDB complexes.
+
+    `affinity_threshold_nm` overrides the declared project convention for Kd / Ki (and for Ki derived
+    from IC50) for this project or batch; `functional_threshold_nm` declares an EC50 criterion, which
+    is absent by default. Both are written back into every row and into `result["wet_potency_policy"]`
+    so any downstream figure can state which line it used.
+    """
+    policy = WetPotencyPolicy.resolve(
+        affinity_threshold_nm=affinity_threshold_nm,
+        functional_threshold_nm=functional_threshold_nm,
+        ambiguous_band_factor=ambiguous_band_factor,
+    )
     base = Path(folder).expanduser().resolve()
     if not base.exists() or not base.is_dir():
         raise FileNotFoundError(f"Triage folder does not exist: {base}")
@@ -1028,14 +1329,14 @@ def triage_folder(
             )
             a_status = raw_status_s or qc_status or raw_ov_qc_s
 
-            raw_kd = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
+            raw_kd = _assay_number(a_meta, "kd_nm", "Kd_nM")
             kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
-            kd_ub = _safe_float(a_meta.get("kd_nm_upper_bound"))
+            kd_ub = _assay_number(a_meta, "kd_nm_upper_bound")
             if kd_ub is not None and kd_ub <= 0:
                 kd_ub = None
-            raw_ic50 = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
-            raw_ec50 = _safe_float(a_meta.get("ec50_nm") if "ec50_nm" in a_meta else a_meta.get("EC50_nM"))
-            raw_ki = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
+            raw_ic50 = _assay_number(a_meta, "ic50_nm", "IC50_nM")
+            raw_ec50 = _assay_number(a_meta, "ec50_nm", "EC50_nM")
+            raw_ki = _assay_number(a_meta, "ki_nm", "Ki_nM")
 
             if a_meta.get("xc50_nm") is not None:
                 xc_val = _safe_float(a_meta.get("xc50_nm"))
@@ -1068,6 +1369,20 @@ def triage_folder(
             tm_c = _safe_float(a_meta.get("tm_c"))
             monomer_pct = _safe_float(a_meta.get("monomer_pct"))
 
+            # Cheng-Prusoff assay context, carried per record so the experiment dependence of an
+            # IC50 enters the conversion explicitly rather than hiding in a per-assay config table.
+            # Accepted in either camelCase-unit or lowercase spelling; never unit-guessed.
+            cp_ctx = {
+                "substrate_conc_uM": _pick_first_float(
+                    a_meta.get("substrate_conc_uM"), a_meta.get("substrate_conc_um")
+                ),
+                "km_uM": _pick_first_float(a_meta.get("km_uM"), a_meta.get("km_um")),
+                "tracer_conc_nM": _pick_first_float(
+                    a_meta.get("tracer_conc_nM"), a_meta.get("tracer_conc_nm")
+                ),
+                "tracer_kd_nM": _pick_first_float(a_meta.get("tracer_kd_nM"), a_meta.get("tracer_kd_nm")),
+            }
+
             affinity_metric: str | None = None
             affinity_censored = False
             if kd_nm is not None:
@@ -1097,6 +1412,7 @@ def triage_folder(
                     "ki_nm": ki_nm,
                     "affinity_metric": affinity_metric,
                     "affinity_censored": affinity_censored,
+                    **cp_ctx,
                     "tm_c": tm_c,
                     "monomer_pct": monomer_pct,
                     "plate": plate_s,
@@ -1206,40 +1522,80 @@ def triage_folder(
             if (row["ipsae"] is not None or row["iptm"] is not None)
             else "interface_geometry"
         )
-        # Honest dry-wet concordance label (strictly gates on QC/FDR AND PoseBusters validity; never fabricates!)
-        # Kd / Ki / IC50 / EC50 are judged per metric, never against one shared numeric cut: see
-        # `WET_POTENCY_THRESHOLD_NM`. Metrics with no ratified threshold (IC50 / EC50) get the
-        # non-conclusive `wet_potency_unthresholded` label instead of a fabricated hit / miss verdict.
-        wet_readout = _wet_potency_readout(assay_summary)
+        # ---------------------------------------------------------------
+        # Dry-side strength: computed unconditionally so candidates whose only wet readout is an
+        # unassessable IC50 / EC50 still expose their dry evidence instead of silently losing it.
+        vina_v = _safe_float(row.get("vina_kcal_mol"))
+        ipsae_v = _safe_float(row.get("ipsae"))
+        iptm_v = _safe_float(row.get("iptm"))
+        if vina_v is not None:
+            dry_strong = vina_v <= -7.5
+            dry_basis = "vina_kcal_mol"
+        elif ipsae_v is not None:
+            dry_strong = ipsae_v >= 0.55
+            dry_basis = "ipsae"
+        elif iptm_v is not None:
+            dry_strong = iptm_v >= 0.65
+            dry_basis = "iptm"
+        else:
+            dry_strong = float(row["composite_score"]) >= 0.55
+            dry_basis = "composite_score"
+        row["dry_strong"] = dry_strong
+        row["dry_strength_basis"] = dry_basis
+
+        # ---------------------------------------------------------------
+        # Wet readout. One threshold, acting only on comparable equilibrium constants; IC50 reaches
+        # that channel only through an explicit Cheng-Prusoff conversion driven by the record's own
+        # context; EC50 never reaches it at all.
+        wet_readout = _wet_potency_readout(assay_summary, policy)
         row["wet_affinity_metric"] = wet_readout["metric"] if wet_readout else None
+        row["wet_affinity_reported_metric"] = wet_readout["reported_metric"] if wet_readout else None
         row["wet_affinity_value_nm"] = wet_readout["value_nm"] if wet_readout else None
+        row["wet_affinity_reported_value_nm"] = wet_readout["reported_value_nm"] if wet_readout else None
+        row["wet_affinity_censored"] = wet_readout["censored"] if wet_readout else None
         row["wet_affinity_label"] = wet_readout["label"] if wet_readout else None
-        row["wet_potency_call"] = wet_readout["call"] if wet_readout else None
+        # The affinity column stays strictly Kd/Ki (incl. Ki derived from IC50). A functional EC50
+        # call is reported in `functional_potency_call` and nowhere else, so no downstream consumer
+        # can read it as an affinity verdict.
+        row["wet_potency_call"] = (
+            wet_readout["call"] if (wet_readout and not wet_readout["is_functional"]) else None
+        )
         row["wet_potency_threshold_nm"] = wet_readout["threshold_nm"] if wet_readout else None
-        concordance = "unpaired"
+        row["wet_potency_threshold_source"] = wet_readout["threshold_source"] if wet_readout else None
+        row["wet_affinity_derived_from"] = wet_readout["derived_from"] if wet_readout else None
+        row["wet_affinity_conversion"] = wet_readout["conversion"] if wet_readout else None
+        row["functional_potency_call"] = None
+
+        # `dry_wet_concordance` carries ONLY statements about the candidate. Anything FigMOL cannot
+        # judge goes to the separate, neutral `wet_assessment_status` channel with a `detail` that
+        # names the missing INPUT -- never a verdict dressed up as one of the concordance values.
+        concordance: str | None = "unpaired"
+        assessment_status = "unmeasured"
+        assessment_detail: str | None = None
         if assay_summary is not None:
             qc_pass_flag = assay_summary.get("qc_pass")
             fdr_pass_flag = assay_summary.get("fdr_pass")
             if qc_pass_flag is False or fdr_pass_flag is False:
                 concordance = "assay_qc_fail"
+                assessment_status = "gated"
+                assessment_detail = "Assay QC/FDR gate failed; no dry-wet comparison is attempted"
             elif row.get("pb_valid") is False:
                 concordance = "dry_pose_fail"
-            elif wet_readout is not None and wet_readout["call"] == "not_assessed_no_threshold":
-                # Value + metric name are reported verbatim; no activity verdict is asserted.
-                concordance = "wet_potency_unthresholded"
-            elif wet_readout is not None:
+                assessment_status = "gated"
+                assessment_detail = "PoseBusters validity gate failed; no dry-wet comparison is attempted"
+            elif wet_readout is None:
+                assessment_detail = "No affinity or potency value reported for this candidate"
+            elif wet_readout["is_functional"]:
+                # EC50 is permanently out of the affinity channel: no conversion to affinity exists.
+                # A declared functional criterion yields a functional call only, and that call is
+                # NEVER pooled into any dry-wet concordance statistic.
+                concordance = None
+                row["functional_potency_call"] = wet_readout["call"]
+                assessment_status = wet_readout["status"]
+                assessment_detail = wet_readout["detail"]
+            elif wet_readout["call"] in ("strong", "weak"):
+                assessment_status = "assessed"
                 wet_strong = wet_readout["call"] == "strong"
-                vina_v = _safe_float(row.get("vina_kcal_mol"))
-                ipsae_v = _safe_float(row.get("ipsae"))
-                iptm_v = _safe_float(row.get("iptm"))
-                if vina_v is not None:
-                    dry_strong = vina_v <= -7.5
-                elif ipsae_v is not None:
-                    dry_strong = ipsae_v >= 0.55
-                elif iptm_v is not None:
-                    dry_strong = iptm_v >= 0.65
-                else:
-                    dry_strong = float(row["composite_score"]) >= 0.55
                 if dry_strong and wet_strong:
                     concordance = "concordant_hit"
                 elif dry_strong and not wet_strong:
@@ -1248,7 +1604,15 @@ def triage_folder(
                     concordance = "wet_surprise"
                 else:
                     concordance = "concordant_inactive"
+            else:
+                # `ambiguous`, `indeterminate` (censored above the line) or no threshold at all:
+                # not a conclusion about the candidate, so it must not occupy the concordance column.
+                concordance = None
+                assessment_status = wet_readout["status"]
+                assessment_detail = wet_readout["detail"]
         row["dry_wet_concordance"] = concordance
+        row["wet_assessment_status"] = assessment_status
+        row["wet_assessment_detail"] = assessment_detail
         rows.append(row)
 
     # Deterministic multi-key sort with filename + path tie-breakers (100% invariant across PYTHONHASHSEED!)
@@ -1287,9 +1651,12 @@ def triage_folder(
 
     hotspots = [k for k, _ in sorted(hotspot_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:18]]
     heatmap_svg = render_ifp_heatmap_svg(rows[:20], hotspots)
+    wet_summary = _summarize_wet_assessment(rows)
 
     return {
         "folder": str(base),
+        "wet_potency_policy": policy.as_dict(),
+        "wet_assessment_summary": wet_summary,
         "scanned_count": len(unique_files),
         "succeeded_count": len(rows),
         "error_count": len(errors),
@@ -1508,8 +1875,13 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "vina_kcal_mol", "vinardo_kcal_mol",
         "pb_valid", "pb_status", "pb_pass_ratio", "pb_failed_checks", "figdock_consensus_rank_score", "dual_paradigm_consensus",
         "affinity_pred_value",
+        "wet_assessment_status", "wet_assessment_detail", "dry_strong", "dry_strength_basis",
         "assay_plate", "assay_well", "assay_affinity_metric", "assay_affinity_censored",
-        "wet_affinity_label", "wet_potency_call", "wet_potency_threshold_nm",
+        "wet_affinity_metric", "wet_affinity_reported_metric", "wet_affinity_value_nm",
+        "wet_affinity_reported_value_nm", "wet_affinity_label", "wet_affinity_derived_from",
+        "wet_potency_call", "functional_potency_call",
+        "wet_potency_threshold_nm", "wet_potency_threshold_source",
+        "assay_substrate_conc_uM", "assay_km_uM", "assay_tracer_conc_nM", "assay_tracer_kd_nM",
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
         "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
         "assay_status", "assay_note",
@@ -1529,6 +1901,10 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
             out_r["assay_well"] = af.get("well")
             out_r["assay_affinity_metric"] = af.get("affinity_metric")
             out_r["assay_affinity_censored"] = af.get("affinity_censored")
+            out_r["assay_substrate_conc_uM"] = af.get("substrate_conc_uM")
+            out_r["assay_km_uM"] = af.get("km_uM")
+            out_r["assay_tracer_conc_nM"] = af.get("tracer_conc_nM")
+            out_r["assay_tracer_kd_nM"] = af.get("tracer_kd_nM")
             out_r["assay_kd_nm"] = af.get("kd_nm")
             out_r["assay_kd_upper_bound_nm"] = af.get("kd_nm_upper_bound")
             out_r["assay_ic50_nm"] = af.get("ic50_nm")

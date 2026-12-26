@@ -340,8 +340,15 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         out_dir: str | None = None,
         max_files: int = 100,
         session_id: str = "default",
+        affinity_threshold_nm: float | None = None,
+        functional_threshold_nm: float | None = None,
     ) -> dict[str, Any]:
-        """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap."""
+        """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap.
+
+        `affinity_threshold_nm` overrides the declared Kd/Ki potency line (default 100 nM);
+        `functional_threshold_nm` declares an EC50 criterion, which is absent by default and is never
+        pooled into dry-wet concordance. Both are echoed back in `result["wet_potency_policy"]`.
+        """
         from figmol.science.batch_triage import export_triage_csv
         from figmol.science.batch_triage import triage_folder as _triage_folder
 
@@ -354,6 +361,8 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
                 interaction_engine=eng.interactions,
                 anchor_residues=anchor_residues,
                 max_files=max_files,
+                affinity_threshold_nm=affinity_threshold_nm,
+                functional_threshold_nm=functional_threshold_nm,
             )
         out_files: dict[str, str] = {}
         if out_dir:

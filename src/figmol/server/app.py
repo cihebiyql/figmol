@@ -112,6 +112,12 @@ class BatchTriageRequest(BaseModel):
     recursive: bool = True
     seq_cluster_identity: float = 0.70
     epitope_jaccard_threshold: float = 0.45
+    # Declared, overridable potency policy (see `figmol.science.batch_triage.WetPotencyPolicy`).
+    # `affinity_threshold_nm` gates Kd/Ki only; `functional_threshold_nm` declares an EC50 criterion
+    # (absent by default, and never pooled into dry-wet concordance).
+    affinity_threshold_nm: float | None = None
+    functional_threshold_nm: float | None = None
+    ambiguous_band_factor: float | None = None
 
 
 class TriageLedgerUpdateRequest(BaseModel):
@@ -561,6 +567,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 recursive=req.recursive,
                 seq_cluster_identity=req.seq_cluster_identity,
                 epitope_jaccard_threshold=req.epitope_jaccard_threshold,
+                affinity_threshold_nm=req.affinity_threshold_nm,
+                functional_threshold_nm=req.functional_threshold_nm,
+                ambiguous_band_factor=req.ambiguous_band_factor,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -964,6 +973,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 anchor_residues=req.anchor_residues,
                 max_files=req.max_files,
                 recursive=req.recursive,
+                affinity_threshold_nm=req.affinity_threshold_nm,
+                functional_threshold_nm=req.functional_threshold_nm,
+                ambiguous_band_factor=req.ambiguous_band_factor,
             )
             return PlainTextResponse(export_triage_csv(res), media_type="text/csv")
         except Exception as exc:

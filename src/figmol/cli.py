@@ -149,12 +149,29 @@ def triage(
     anchors: str | None = typer.Option(None, "--anchors", help="Comma-separated hotspot residue labels (e.g. Tyr56,Met769)"),
     max_files: int = typer.Option(200, "--max-files", help="Max structures to scan"),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories recursively"),
+    affinity_threshold_nm: float | None = typer.Option(
+        None,
+        "--affinity-threshold-nm",
+        help="Override the declared Kd/Ki potency line for this project or batch (default 100 nM, recorded as threshold_source=user)",
+    ),
+    functional_threshold_nm: float | None = typer.Option(
+        None,
+        "--functional-threshold-nm",
+        help="Declare an EC50 functional-potency criterion (absent by default; never pooled into dry-wet concordance)",
+    ),
 ) -> None:
     """Batch-triage a folder of predicted/experimental complexes by ipSAE, pDockQ2, ΔSASA, clashes & IFP heatmap."""
     from figmol.science.batch_triage import export_triage_csv, triage_folder
 
     anchor_list = [x.strip() for x in anchors.split(",")] if anchors else None
-    res = triage_folder(folder, anchor_residues=anchor_list, max_files=max_files, recursive=recursive)
+    res = triage_folder(
+        folder,
+        anchor_residues=anchor_list,
+        max_files=max_files,
+        recursive=recursive,
+        affinity_threshold_nm=affinity_threshold_nm,
+        functional_threshold_nm=functional_threshold_nm,
+    )
     tbl = Table(title=f"FigMOL Batch Pose Triage ({res['succeeded_count']}/{res['scanned_count']})")
     tbl.add_column("#", justify="right", style="cyan bold")
     tbl.add_column("Candidate")
