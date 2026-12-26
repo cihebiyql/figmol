@@ -152,6 +152,30 @@ export interface TriageCandidate {
     fdr_pass?: boolean | null;
     qc_alarms?: string[];
     assay_note?: string | null;
+    /** How this pose/measurement pairing was established. */
+    match_tier?: 'rel_path' | 'rel_path_noext' | 'dir_scoped' | 'bare_stem' | null;
+    overlay_match_tier?: string | null;
+    base_match_tier?: string | null;
+    overlay_source?: string | null;
+    base_source?: string | null;
+    /** Set when two equally-strong records contradict each other: NO value was published. */
+    assay_identity_status?: 'ambiguous_assay_identity' | null;
+    assay_conflicts?: Array<{
+      field: string;
+      kind: string;
+      kept: string | null;
+      kept_value?: number | string | boolean | null;
+      overlay_value?: number | string | boolean | null;
+      overlay_source?: string | null;
+      overlay_match_tier?: string | null;
+      base_value?: number | string | boolean | null;
+      base_source?: string | null;
+      base_match_tier?: string | null;
+      suppressed?: string;
+    }>;
+    assay_key_normalizations?: Array<{ raw_key: string; canonical_key: string; collision: boolean }>;
+    /** Which gate reading set the strictness floor, e.g. `qc:overall_qc`, `bool:fdr_pass`. */
+    qc_floor_sources?: string[];
   } | null;
   dry_wet_concordance?:
     | 'concordant_hit'
@@ -160,7 +184,11 @@ export interface TriageCandidate {
     | 'concordant_inactive'
     | 'dry_pose_fail'
     | 'assay_qc_fail'
+    | 'assay_identity_ambiguous'
     | 'unpaired';
+  /** A wet-lab record existed but was refused for want of path evidence (bare stem only). */
+  assay_identity_rejected?: string | null;
+  assay_identity_rejected_source?: string | null;
   ipsae?: number | null;
   pdockq2?: number | null;
   lis?: number | null;
@@ -184,7 +212,12 @@ export interface TriageResponse {
   succeeded_count: number;
   error_count: number;
   errors: Array<{ file: string; error: string }>;
+  discovered_count?: number;
+  files_truncated?: boolean;
   sidecar_warning_count?: number;
+  /** Uncapped tally: `sidecar_warnings` is capped at 24, this is how many there really were. */
+  sidecar_warning_total?: number;
+  sidecar_warnings_truncated?: boolean;
   sidecar_warnings?: Array<{ file: string; error: string }>;
   model_families?: Record<string, number>;
   sequence_clustering?: { method: string; min_seq_id: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; representative: string }> };

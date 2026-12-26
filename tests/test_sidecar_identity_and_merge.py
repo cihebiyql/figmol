@@ -21,10 +21,17 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
+
 from figmol.science.batch_triage import (
+    ASSAY_BARE_STEM_REJECTED,
     ASSAY_IDENTITY_AMBIGUOUS,
+    ASSAY_IDENTITY_FIELD_DIVERGENCE,
+    ASSAY_KEY_ALIAS_NORMALIZED,
     ASSAY_REPLICATE_DISAGREEMENT,
     ASSAY_WEAK_MATCH_SUPPRESSED,
+    _classify_qc_token,
+    _resolve_assay_gate,
     _SidecarLayerIndex,
     _SidecarWarningLog,
     export_triage_csv,
@@ -155,16 +162,16 @@ def test_equal_strength_conflict_is_visible_in_the_csv_export(tmp_path: Path):
 
 
 def test_bookkeeping_only_differences_are_not_conflicts(tmp_path: Path):
-    """Differing note / operator / timestamp / plate MUST NOT be reported as a scientific conflict."""
+    """Differing note / operator / timestamp MUST NOT be reported as a scientific conflict."""
     tdir = tmp_path / "bookkeeping"
     _one_candidate(tdir)
     _write_overlay(
         tdir / "a" / "a_wetlab_overlay.json", "pose",
-        kd_nm=1.2, note="run on bench A", operator="alice", timestamp="2026-01-01T00:00:00Z", plate="P1",
+        kd_nm=1.2, note="run on bench A", operator="alice", timestamp="2026-01-01T00:00:00Z",
     )
     _write_base(
         tdir / "a" / "assay_link.json", "pose",
-        kd_nm=1.2, note="re-exported", operator="bob", timestamp="2026-02-02T00:00:00Z", plate="P2",
+        kd_nm=1.2, note="re-exported", operator="bob", timestamp="2026-02-02T00:00:00Z",
     )
     fb = _feedback(tdir)
     assert fb["kd_nm"] == 1.2, "a bookkeeping difference suppressed a perfectly consistent measurement"
@@ -339,3 +346,296 @@ def test_scan_truncation_is_reported(tmp_path: Path):
     assert res["discovered_count"] == 3
     assert res["files_truncated"] is True
     assert any("scan truncated" in w["error"] for w in res["sidecar_warnings"]), res["sidecar_warnings"]
+
+
+# ----------------------------------------------------------------------------------------------
+# 6. The strictness floor is a SINGLE EXIT: no field name, value type, or code path routes past it.
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fail_field,fail_value",
+    [
+        # Cross-field: a FAIL under any QC alias, while another alias says PASS.
+        ("status", "FAIL"),
+        ("status", "REJECT"),
+        ("overall_qc", "FAIL"),
+        ("qc_status", "INVALID"),
+        ("qc", "FAIL"),
+        ("assay_qc", "REJECTED"),
+        ("overall_status", "FAIL"),
+        ("qc_verdict", "FAIL"),
+        # Boolean-typed verdicts in a verdict field -- `_classify_qc_token` alone never sees these.
+        ("overall_qc", False),
+        ("status", False),
+        ("assay_status", 0),
+        # Verdict-token strings in a boolean gate field -- `_safe_bool` alone never sees these.
+        ("fdr_pass", "REJECT"),
+        ("fdr_pass", "INVALID"),
+        ("fdr_pass", False),
+        ("fdr_pass", 0),
+        ("fdr", False),
+        ("fdr_ok", "FAIL"),
+    ],
+)
+def test_strictness_floor_has_no_bypass_by_field_name_or_value_type(tmp_path: Path, fail_field, fail_value):
+    """A failing reading ANYWHERE must reach the verdict, whatever it is called or typed.
+
+    The stronger layer (exact path) loudly claims PASS; the weaker layer carries the failure. Before
+    the single-exit gate, renaming the field or changing its type routed straight past the floor.
+    """
+    safe_field = str(fail_field).replace("/", "_")
+    tdir = tmp_path / f"floor_{safe_field}_{str(fail_value).lower()}"
+    _one_candidate(tdir)
+    _write_overlay(
+        tdir / "a" / "a_wetlab_overlay.json", "pose.cif",  # stronger: exact relative path
+        kd_nm=1.2, assay_status="PASS", overall_qc="PASS", fdr_pass=True, k_off_identifiable=True,
+    )
+    _write_base(tdir / "a" / "assay_link.json", "pose", **{fail_field: fail_value})  # weaker: dir stem
+
+    fb = _feedback(tdir)
+    assert fb["qc_pass"] is False, (
+        f"a failing '{fail_field}'={fail_value!r} bypassed the strictness floor: "
+        f"qc_status={fb['qc_status']!r} qc_pass={fb['qc_pass']!r} floor={fb['qc_floor_sources']!r}"
+    )
+    assert fb["qc_status"] == "FAIL"
+    assert fb["qc_floor_sources"], "the floor fired but recorded no source"
+
+
+@pytest.mark.parametrize("field,value", [("k_off_identifiable", False), ("koff_ok", "FAIL"), ("k_off_ok", 0)])
+def test_unidentifiable_off_rate_suppresses_the_kd_and_says_so(tmp_path: Path, field, value):
+    """An unidentifiable off-rate is a value suppression, not a QC failure -- but it must not be silent.
+
+    Forcing FAIL here would invent a QC verdict the lab never gave; staying silent would make the Kd
+    vanish from a row that still reads PASS. So: no value, an alarm, and the verdict left alone.
+    """
+    tdir = tmp_path / f"koff_{field}_{value}"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose.cif", kd_nm=1.2, assay_status="PASS")
+    _write_base(tdir / "a" / "assay_link.json", "pose", **{field: value})
+
+    fb = _feedback(tdir)
+    assert fb["kd_nm"] is None, "a Kd survived an unidentifiable off-rate"
+    assert "k_off_unidentifiable" in fb["qc_alarms"], (
+        f"the Kd disappeared with no explanation: alarms={fb['qc_alarms']!r}"
+    )
+
+
+def test_collision_in_one_layer_does_not_discard_the_other_layers_failure(tmp_path: Path):
+    """The subtlest bypass: the merge used to `return None` on a collision, deleting the gate itself.
+
+    Two colliding records in the base layer make it ambiguous; the overlay independently reports an
+    FDR failure. That failure must survive -- the gate must not vanish along with the values.
+    """
+    tdir = tmp_path / "collision_keeps_gate"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", fdr_pass=False, assay_status="REJECT")
+    # Two contradicting base records for the same id -> the index marks the whole key ambiguous.
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 2.0},
+            {"candidate_id": "pose", "kd_nm": 888.0},
+        ]}),
+        encoding="utf-8",
+    )
+
+    res = triage_folder(tdir)
+    fb = res["candidates"][0]["assay_feedback"]
+    assert fb is not None, "the collision discarded the record, and the other layer's FAIL with it"
+    assert fb["kd_nm"] is None
+    assert fb["assay_identity_status"] == ASSAY_IDENTITY_AMBIGUOUS
+    assert fb["fdr_pass"] is False, "the overlay's FDR failure disappeared with the collided layer"
+    assert fb["qc_pass"] is False
+    assert res["candidates"][0]["dry_wet_concordance"] == "assay_qc_fail"
+
+
+def test_gate_runs_once_and_its_verdict_cannot_be_edited():
+    """`_resolve_assay_gate` is the only producer of a verdict, and it returns an immutable value."""
+    gate = _resolve_assay_gate(({"assay_status": "PASS"}, {"status": "FAIL"}))
+    assert gate.qc_status == "FAIL" and gate.qc_pass is False
+    assert isinstance(gate, tuple), "the verdict must be immutable so nothing can revise it later"
+    with pytest.raises(AttributeError):
+        gate.qc_pass = True  # type: ignore[misc]
+    # Even with no layers at all it yields an honest unknown rather than a pass.
+    empty = _resolve_assay_gate((None, None))
+    assert empty.qc_status is None and empty.qc_pass is None
+
+
+# ----------------------------------------------------------------------------------------------
+# 7. Replicate resolution must not depend on which file was the base layer.
+# ----------------------------------------------------------------------------------------------
+
+
+def test_replicate_pick_is_independent_of_which_file_is_the_base_layer(tmp_path: Path):
+    """Swapping the two replicate values between the layers must not move the published number."""
+    seen = []
+    for ov_kd, bs_kd in ((1.0, 1.8), (1.8, 1.0)):
+        tdir = tmp_path / f"rep_{ov_kd}_{bs_kd}"
+        _one_candidate(tdir)
+        _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=ov_kd)
+        _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=bs_kd)
+        seen.append(_feedback(tdir)["kd_nm"])
+    assert seen[0] == seen[1], f"the replicate value followed the file role: {seen}"
+    # Role-free AND conservative: the weaker (larger) affinity, never an average.
+    assert seen[0] == 1.8, seen
+
+
+def test_replicates_straddling_the_potency_cut_yield_no_value(tmp_path: Path):
+    """Within 2x but on opposite sides of the 100 nM cut: picking either one picks the conclusion."""
+    tdir = tmp_path / "straddle"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=80.0)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=140.0)  # 1.75x apart, straddles 100 nM
+
+    res = triage_folder(tdir)
+    fb = res["candidates"][0]["assay_feedback"]
+    assert fb["kd_nm"] is None, f"a conclusion-flipping replicate pair still published {fb['kd_nm']}"
+    assert fb["assay_identity_status"] == ASSAY_IDENTITY_AMBIGUOUS
+    assert res["candidates"][0]["dry_wet_concordance"] == "assay_identity_ambiguous"
+
+
+# ----------------------------------------------------------------------------------------------
+# 8. Alias keys, identity fields, and the refusal notice.
+# ----------------------------------------------------------------------------------------------
+
+
+def test_case_variant_alias_keys_cannot_both_carry_a_value(tmp_path: Path):
+    """`Kd_nM` in one layer and `kd_nm` in the other must collide, not silently produce a number."""
+    tdir = tmp_path / "alias_keys"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", Kd_nM=1.2)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=750.0)
+
+    fb = _feedback(tdir)
+    assert fb["kd_nm"] is None, f"differently-cased alias keys silently produced {fb['kd_nm']}"
+    assert fb["assay_identity_status"] == ASSAY_IDENTITY_AMBIGUOUS
+    # And the normalisation itself is traceable.
+    norms = fb["assay_key_normalizations"]
+    assert any(n["raw_key"] == "Kd_nM" and n["canonical_key"] == "kd_nm" for n in norms), norms
+    assert ASSAY_KEY_ALIAS_NORMALIZED in fb["qc_alarms"]
+
+
+def test_alias_keys_within_one_record_are_reported_not_silently_picked(tmp_path: Path):
+    """One record quoting the same quantity twice under different cases yields no value either."""
+    tdir = tmp_path / "alias_same_record"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [{"candidate_id": "pose", "kd_nm": 1.2, "Kd_nM": 750.0}]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert fb["kd_nm"] is None, f"an intra-record alias collision silently produced {fb['kd_nm']}"
+    assert any(n["collision"] for n in fb["assay_key_normalizations"])
+
+
+def test_weak_source_cannot_rewrite_plate_or_well_and_overrides_leave_a_trace(tmp_path: Path):
+    """plate/well say WHICH sample the number is: a weaker source may not quietly change them."""
+    tdir = tmp_path / "identity_fields"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose.cif", kd_nm=1.2, plate="P1", well="A01")
+    _write_base(tdir / "a" / "assay_link.json", "pose", plate="P9", well="H12")  # weaker: dir stem
+
+    fb = _feedback(tdir)
+    assert fb["plate"] == "P1", f"a weaker source rewrote the plate to {fb['plate']!r}"
+    assert fb["well"] == "A01", f"a weaker source rewrote the well to {fb['well']!r}"
+    fields = {c["field"]: c for c in fb["assay_conflicts"]}
+    assert {"plate", "well"} <= set(fields), f"the override left no trace: {fb['assay_conflicts']}"
+    assert fields["well"]["base_value"] == "H12" and fields["well"]["kind"] == ASSAY_WEAK_MATCH_SUPPRESSED
+
+
+def test_well_and_plate_are_never_numerically_normalised(tmp_path: Path):
+    """'01' and '1' are different wells. Numeric comparison would silently equate them."""
+    tdir = tmp_path / "leading_zeros"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=1.2, plate="01", well="007")
+    _write_base(tdir / "a" / "assay_link.json", "pose", plate="1", well="7")
+
+    fb = _feedback(tdir)
+    # Treated as a divergence, not as "the same number" -- and the stored value keeps its zeros.
+    kinds = {c["field"]: c["kind"] for c in fb["assay_conflicts"]}
+    assert kinds.get("plate") == ASSAY_IDENTITY_FIELD_DIVERGENCE, fb["assay_conflicts"]
+    assert kinds.get("well") == ASSAY_IDENTITY_FIELD_DIVERGENCE, fb["assay_conflicts"]
+    raw = {c["field"]: c["overlay_value"] for c in fb["assay_conflicts"]}
+    assert raw["plate"] == "01" and raw["well"] == "007", f"leading zeros were lost: {raw}"
+    # Measurements still stand: a diverging well is not escalated to full identity ambiguity.
+    assert fb["kd_nm"] == 1.2
+    assert fb["assay_identity_status"] is None
+
+
+def test_refused_bare_stem_wetlab_record_is_reported(tmp_path: Path):
+    """A refused wet-lab record must be distinguishable from one that never existed."""
+    tdir = tmp_path / "refusal_notice"
+    _one_candidate(tdir)
+    _write_base(tdir / "assay_link.json", "pose", kd_nm=999.0)  # root record: bare stem only
+
+    res = triage_folder(tdir)
+    cand = res["candidates"][0]
+    assert cand["assay_feedback"] is None  # still not attached
+    assert cand["assay_identity_rejected"] == ASSAY_BARE_STEM_REJECTED, (
+        "the refusal is invisible: an unattached record looks exactly like no record"
+    )
+    assert cand["assay_identity_rejected_source"] == "assay_link.json"
+    hits = [w for w in res["sidecar_warnings"] if ASSAY_BARE_STEM_REJECTED in w["error"]]
+    assert hits, res["sidecar_warnings"]
+    assert "bare filename stem" in hits[0]["error"] and "a/pose.cif" in hits[0]["error"]
+
+
+def test_mcp_projection_carries_truncation_and_warning_honesty(tmp_path: Path):
+    """The MCP tool hand-picks keys; the new honesty fields must not be dropped on the way out."""
+    import inspect
+
+    from figmol.mcp_server import server as mcp_server
+
+    src = inspect.getsource(mcp_server)
+    for key in (
+        "discovered_count",
+        "files_truncated",
+        "sidecar_warning_total",
+        "sidecar_warnings_truncated",
+    ):
+        assert f'"{key}": res["{key}"]' in src, f"MCP triage_folder projection drops {key}"
+
+
+def test_displayed_status_token_never_contradicts_the_verdict(tmp_path: Path):
+    """The human-readable `assay_status` is what the UI chip shows; it may not read PASS on a FAIL row.
+
+    An FDR failure forces the verdict to FAIL after the verbatim token was seen, so the token has to be
+    re-derived from the settled verdict -- otherwise the row carries a green 'PASS' chip over a FAIL.
+    """
+    tdir = tmp_path / "token_consistency"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=1.2, assay_status="PASS")
+    _write_base(tdir / "a" / "assay_link.json", "pose", fdr_pass=False)
+
+    fb = _feedback(tdir)
+    assert fb["qc_status"] == "FAIL" and fb["qc_pass"] is False
+    assert _classify_qc_token(fb["assay_status"]) != "PASS", (
+        f"the displayed status says {fb['assay_status']!r} on a FAIL row"
+    )
+
+
+def test_strictness_floor_is_reached_from_exactly_one_call_site():
+    """Structural guard for the single exit: one producer, one call, nothing re-deriving afterwards.
+
+    This is the invariant the whole rework rests on, so it is pinned rather than left to review.
+    """
+    import inspect
+
+    from figmol.science import batch_triage as bt
+
+    src = inspect.getsource(bt)
+    # Exactly one definition and exactly one invocation (backticked prose mentions carry no paren).
+    assert src.count("def _resolve_assay_gate(") == 1
+    invocations = src.count("_resolve_assay_gate(") - 1
+    assert invocations == 1, f"the gate must be invoked from exactly one place, found {invocations}"
+
+    # No verdict may be recomputed from the merged record after the gate: the only `_classify_qc_token`
+    # and `_safe_bool` readings of gate fields live inside `_resolve_assay_gate` itself.
+    triage_body = src.split("def triage_folder(", 1)[1]
+    for forbidden in (
+        '_classify_qc_token(a_meta',
+        '_safe_bool(a_meta.get("fdr_pass")',
+        '_safe_bool(a_meta.get("k_off_identifiable")',
+        '_safe_bool(a_meta.get("assay_status")',
+    ):
+        assert forbidden not in triage_body, f"a verdict is re-derived after the gate: {forbidden}"

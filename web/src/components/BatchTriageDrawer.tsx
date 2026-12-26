@@ -53,6 +53,8 @@ const CONCORDANCE_META: Record<string, { zh: string; en: string; rank: number; t
   dry_false_positive: { zh: '干湿背离', en: 'Dry FP', rank: 3, tone: 'warn' },
   dry_pose_fail: { zh: '构象质检未过', en: 'PB Fail', rank: 4, tone: 'danger' },
   assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', rank: 5, tone: 'danger' },
+  // Two equally-strong records contradicted each other: no measurement was published for this pose.
+  assay_identity_ambiguous: { zh: '实验身份存疑', en: 'Assay Ambiguous', rank: 5, tone: 'danger' },
   unpaired: { zh: '未配对', en: 'Unpaired', rank: 6, tone: 'muted' },
 };
 
@@ -68,8 +70,24 @@ function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
     (af.monomer_pct != null && Number.isFinite(af.monomer_pct)) ||
     Boolean(af.assay_status && af.assay_status.trim()) ||
     Boolean(af.qc_status && af.qc_status.trim()) ||
-    Boolean(af.qc_alarms && af.qc_alarms.length > 0)
+    Boolean(af.qc_alarms && af.qc_alarms.length > 0) ||
+    Boolean(af.assay_identity_status) ||
+    Boolean(af.assay_conflicts && af.assay_conflicts.length > 0)
   );
+}
+
+/** Human-readable account of an unresolved assay identity, with both candidate values and sources. */
+function assayConflictTitle(af: NonNullable<TriageCandidate['assay_feedback']>, lang: 'zh' | 'en'): string {
+  const head =
+    lang === 'zh'
+      ? '两条同等强度的实验记录互相矛盾，因此没有取值：'
+      : 'Two equally-strong assay records contradict each other, so no value was published:';
+  const lines = (af.assay_conflicts ?? []).map(
+    (k) =>
+      `${k.kind} · ${k.field}: ${String(k.overlay_value)} @ ${k.overlay_source ?? '?'} (${k.overlay_match_tier ?? '-'})` +
+      ` vs ${String(k.base_value)} @ ${k.base_source ?? '?'} (${k.base_match_tier ?? '-'})`,
+  );
+  return [head, ...lines].join('\n');
 }
 
 function bestWetAffinityNm(
@@ -455,15 +473,41 @@ export function BatchTriageDrawer({
                       : 'PB N/A'}
                   </span>
                 )}
-                {(triageData.sidecar_warning_count ?? 0) > 0 && (
+                {(triageData.sidecar_warning_total ?? triageData.sidecar_warning_count ?? 0) > 0 && (
                   <span
-                    title={(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`).join('\n')}
+                    data-testid="triage-sidecar-warning-badge"
+                    title={[
+                      ...(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`),
+                      ...(triageData.sidecar_warnings_truncated
+                        ? [
+                            lang === 'zh'
+                              ? `（仅显示前 ${triageData.sidecar_warnings?.length ?? 0} 条，共 ${triageData.sidecar_warning_total} 条）`
+                              : `(showing first ${triageData.sidecar_warnings?.length ?? 0} of ${triageData.sidecar_warning_total})`,
+                          ]
+                        : []),
+                    ].join('\n')}
                     className="inline-flex items-center gap-1 font-semibold text-[var(--fm-warn-ink)]"
                   >
                     <AlertTriangle className="w-3 h-3" />
                     {lang === 'zh'
-                      ? `边车告警 ${triageData.sidecar_warning_count}`
-                      : `Sidecar Warn ${triageData.sidecar_warning_count}`}
+                      ? `边车告警 ${triageData.sidecar_warning_total ?? triageData.sidecar_warning_count}${triageData.sidecar_warnings_truncated ? '（已截断）' : ''}`
+                      : `Sidecar Warn ${triageData.sidecar_warning_total ?? triageData.sidecar_warning_count}${triageData.sidecar_warnings_truncated ? ' (truncated)' : ''}`}
+                  </span>
+                )}
+                {triageData.files_truncated && (
+                  <span
+                    data-testid="triage-scan-truncated-badge"
+                    title={
+                      lang === 'zh'
+                        ? `文件夹内共发现 ${triageData.discovered_count} 个结构，仅扫描了前 ${triageData.scanned_count} 个`
+                        : `${triageData.discovered_count} structures found, only the first ${triageData.scanned_count} scanned`
+                    }
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-warn-ink)]"
+                  >
+                    <AlertTriangle className="w-3 h-3" />
+                    {lang === 'zh'
+                      ? `扫描截断 ${triageData.scanned_count}/${triageData.discovered_count}`
+                      : `Scan truncated ${triageData.scanned_count}/${triageData.discovered_count}`}
                   </span>
                 )}
               </div>
@@ -945,6 +989,26 @@ export function BatchTriageDrawer({
                           <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
                             {wetAff ? wetAff.label : 'Kd/IC50 N/A'}
                           </span>
+                          {c.assay_feedback.assay_identity_status && (
+                            <span
+                              data-testid={`triage-assay-ambiguous-${c.name}`}
+                              title={assayConflictTitle(c.assay_feedback, lang)}
+                              className={`px-1.5 py-0.5 rounded font-bold ${toneBadgeClass('danger')}`}
+                            >
+                              {lang === 'zh' ? '身份存疑 · 未取值' : 'Identity ambiguous · no value'}
+                            </span>
+                          )}
+                          {c.assay_feedback.match_tier && (
+                            <span
+                              title={
+                                `overlay: ${c.assay_feedback.overlay_source ?? '-'} (${c.assay_feedback.overlay_match_tier ?? '-'})\n` +
+                                `base: ${c.assay_feedback.base_source ?? '-'} (${c.assay_feedback.base_match_tier ?? '-'})`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] font-medium"
+                            >
+                              {lang === 'zh' ? `配对 ${c.assay_feedback.match_tier}` : `match ${c.assay_feedback.match_tier}`}
+                            </span>
+                          )}
                           {c.assay_feedback.tm_c != null && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
                               Tm {c.assay_feedback.tm_c.toFixed(1)}°C
@@ -962,8 +1026,22 @@ export function BatchTriageDrawer({
                           )}
                         </>
                       ) : (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] font-medium">
-                          {lang === 'zh' ? '湿实验 Assay: N/A' : 'Wet-Lab Assay: N/A'}
+                        <span
+                          data-testid={c.assay_identity_rejected ? `triage-assay-rejected-${c.name}` : undefined}
+                          title={c.assay_identity_rejected_source ?? undefined}
+                          className={`px-1.5 py-0.5 rounded font-medium ${
+                            c.assay_identity_rejected
+                              ? toneBadgeClass('warn')
+                              : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)]'
+                          }`}
+                        >
+                          {c.assay_identity_rejected
+                            ? lang === 'zh'
+                              ? '湿实验记录因仅能靠文件名词干匹配而被拒'
+                              : 'Wet-lab record refused: bare-stem match only'
+                            : lang === 'zh'
+                              ? '湿实验 Assay: N/A'
+                              : 'Wet-Lab Assay: N/A'}
                         </span>
                       )}
                     </div>

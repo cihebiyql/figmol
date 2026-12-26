@@ -367,7 +367,15 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         return {
             "folder": res["folder"],
             "scanned_count": res["scanned_count"],
+            # Truncation and sidecar-warning honesty must survive the hand-picked projection: a caller
+            # reading only `scanned_count` would otherwise take it for the whole folder.
+            "discovered_count": res["discovered_count"],
+            "files_truncated": res["files_truncated"],
             "succeeded_count": res["succeeded_count"],
+            "sidecar_warning_count": res["sidecar_warning_count"],
+            "sidecar_warning_total": res["sidecar_warning_total"],
+            "sidecar_warnings_truncated": res["sidecar_warnings_truncated"],
+            "sidecar_warnings": res["sidecar_warnings"],
             "hotspots": res["hotspots"],
             "top_candidates": res["candidates"][:20],
             "exported_files": out_files,

@@ -13,7 +13,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -322,6 +322,9 @@ class _SidecarMatch(NamedTuple):
     rec: dict[str, Any] | None
     strength: int
     src_label: str | None
+    # Set when a record for this candidate exists but was refused because only bare-stem evidence
+    # could reach it. Carried on the match so the ROW can say so, not just the capped warning list.
+    rejected_bare_stem_src: str | None = None
 
 
 class _SidecarLayerIndex:
@@ -404,7 +407,9 @@ class _SidecarLayerIndex:
             # A record whose own id names a directory has already stated where it belongs; letting it also
             # match a same-stem candidate in an unrelated directory contradicts the record itself.
             id_named_a_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
-            if self.allow_bare_stem_fallback and not id_named_a_dir:
+            if not id_named_a_dir:
+                # Populated even when the fallback is off, so a rejection can be REPORTED rather than
+                # being indistinguishable from "no such record" (`rejected_stem_hits` is the trace).
                 self._put_stem(stem, rec, src_label)
 
     def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
@@ -431,6 +436,16 @@ class _SidecarLayerIndex:
         ):
             if hit:  # truthiness mirrors the original `a or b or c` ladder (an empty record is not a hit)
                 return _SidecarMatch(hit, strength, src)
+        if not self.allow_bare_stem_fallback and fpath.stem in self.stem_map:
+            # A record for this stem exists but may only be reached by bare-stem evidence, which this
+            # layer refuses. Say so: otherwise "rejected" looks exactly like "never existed".
+            self._warn(
+                self.stem_src.get(fpath.stem, "assay sidecar"),
+                f"{ASSAY_BARE_STEM_REJECTED}: record '{fpath.stem}' would only match "
+                f"'{_rel_posix_or_name(fpath, base)}' by bare filename stem; wet-lab measurements require "
+                f"an exact relative-path or same-directory match, so it was NOT attached",
+            )
+            return _SidecarMatch(None, _MATCH_NONE, None, self.stem_src.get(fpath.stem))
         if not (allow_bare_stem and self.allow_bare_stem_fallback) or fpath.stem in self.ambiguous_stem:
             return _SidecarMatch(None, _MATCH_NONE, None)
         stem_hit = self.stem_map.get(fpath.stem)
@@ -447,44 +462,98 @@ def _is_present(v: Any) -> bool:
 # ---------------------------------------------------------------------------------------------
 # Assay layer merge vocabulary.
 #
-# Two invariants, both deliberately expressed as general rules rather than per-field patches:
-#   (1) STRICTNESS FLOOR -- no source, at any match strength, may relax a FAIL/False into a pass.
-#       Enforced for every gate field by `_apply_strictness_floors`, which runs LAST and overrides
-#       whatever the strength-based merge decided.
+# Two invariants, both expressed as general rules rather than per-field patches:
+#
+#   (1) STRICTNESS FLOOR -- `_resolve_assay_gate` is the SINGLE EXIT for every pass/fail judgement.
+#       It is handed the raw layer records (every one that matched, including records whose values
+#       were suppressed and including the surviving layer when the other collided), scans every
+#       alias of every gate field in every layer regardless of value type, and returns an immutable
+#       verdict. Nothing downstream re-derives a verdict from the merged record, so there is no
+#       second place a FAIL can be relaxed, renamed past, or dropped.
+#
 #   (2) IDENTITY AMBIGUITY -- when two equally-strong records contradict each other on a scientific
 #       field, the system does not know which measurement belongs to this construct. Mirroring
 #       `_put_rel`/`_put_dir`, the field is DROPPED rather than tie-broken, and the ambiguity is
-#       reported in-row (not only in the bounded global warning list).
+#       reported in-row (not only in the bounded global warning list). No conclusion may depend on
+#       which file happened to be the "base" layer or on traversal order.
 # ---------------------------------------------------------------------------------------------
 
-# Bookkeeping/provenance: differing here is not a scientific contradiction (notes, who ran it, when,
-# which plate). Record identity keys are listed too -- they are how the record was matched, not a claim.
+# Pure bookkeeping/provenance: differing here is not a scientific contradiction and nothing downstream
+# reads it as a claim (notes, who ran it, when, which schema version).
 _NON_SCIENTIFIC_ASSAY_FIELDS = frozenset({
     "assay_note", "note", "notes", "comment", "comments", "remark", "remarks", "description",
     "operator", "analyst", "author", "owner", "experimenter", "submitted_by", "reviewer", "lab",
     "timestamp", "date", "datetime", "created_at", "updated_at", "run_date", "measured_at", "run_id",
     "schema", "schema_version", "version", "source", "generator", "instrument", "batch",
     "candidate_id", "construct_id", "name", "stem", "filename", "design", "pose_id", "rel_path",
-    "ligand_id", "complex_cif", "plate", "well",
+    "ligand_id", "complex_cif",
 })
 
-# Gate fields where False is a floor: enforced jointly, never relaxed by a stronger source.
-_STRICTNESS_FLOOR_BOOL_FIELDS = ("fdr_pass", "k_off_identifiable")
-# Gate fields carrying a QC verdict token: the strictest verdict seen in ANY layer is the floor.
-_STRICTNESS_FLOOR_QC_FIELDS = ("assay_status", "overall_qc", "status", "qc_status")
+# Identity fields: they say WHICH physical sample/well the measurement refers to. A difference is not
+# a scientific contradiction, but a weaker source silently rewriting one changes what the number means,
+# so strength governs and every divergence leaves a trace. Compared as exact strings only -- numeric
+# normalisation would make well 'A01' and 'A1', or plate '01' and '1', look identical.
+_IDENTITY_ASSAY_FIELDS = frozenset({
+    "plate", "well", "barcode", "sample_id", "specimen_id", "tube", "position", "location",
+})
+
+# Gate fields. Every alias of each is scanned, in every layer, by `_resolve_assay_gate` only.
+# Adding a synonym here is the ONLY way to extend the gate -- renaming a field cannot route past it.
+_GATE_BOOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "fdr_pass": ("fdr_pass", "fdr_passed", "fdr_ok", "passes_fdr", "fdr"),
+    "k_off_identifiable": ("k_off_identifiable", "koff_identifiable", "k_off_ok", "koff_ok"),
+}
+# QC verdict fields are one logical gate: a FAIL under ANY of these names is the floor, so swapping
+# `assay_status` for `status` or `overall_qc` cannot smuggle a pass past it.
+_GATE_QC_ALIASES: tuple[str, ...] = (
+    "assay_status", "status", "overall_qc", "qc_status", "qc", "assay_qc", "overall_status", "qc_verdict",
+)
 
 # Concentration-scale readouts where a sub-2x spread is within ordinary assay reproducibility: two
 # reports of the same measurement rather than two different measurements. Never silently averaged --
 # averaging across unknown experimental conditions is itself an assumption.
 _REPLICATE_FOLD_FIELDS = frozenset({
-    "kd_nm", "Kd_nM", "ki_nm", "Ki_nM", "ic50_nm", "IC50_nM",
-    "ec50_nm", "EC50_nM", "xc50_nm", "kd_nm_upper_bound",
+    "kd_nm", "ki_nm", "ic50_nm", "ec50_nm", "xc50_nm", "kd_nm_upper_bound",
 })
 _REPLICATE_TOLERANCE_FOLD = 2.0
+# The potency cut the dry/wet concordance label turns on. Named, not duplicated, so "do the two
+# replicates fall on opposite sides of a decision?" is asked against the real decision boundary.
+_WET_STRONG_AFFINITY_NM = 100.0
 
 ASSAY_IDENTITY_AMBIGUOUS = "ambiguous_assay_identity"
 ASSAY_REPLICATE_DISAGREEMENT = "replicate_disagreement"
 ASSAY_WEAK_MATCH_SUPPRESSED = "weak_match_suppressed"
+ASSAY_IDENTITY_FIELD_DIVERGENCE = "identity_field_divergence"
+ASSAY_KEY_ALIAS_NORMALIZED = "assay_key_alias_normalized"
+ASSAY_BARE_STEM_REJECTED = "wetlab_bare_stem_match_rejected"
+
+
+def _canonical_assay_key(key: Any) -> str:
+    """Fold a sidecar field name to its canonical form so `Kd_nM` and `kd_nm` can never both carry a value.
+
+    Case/whitespace only -- deliberately NOT a unit or semantic rewrite. Without it, two layers quoting
+    the same quantity under differently-cased aliases bypass conflict detection entirely and the reader
+    silently gets whichever one the downstream lookup happens to try first.
+    """
+    return str(key).strip().casefold()
+
+
+def _canonicalize_assay_record(rec: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return the record keyed canonically, plus a trace of every alias that was folded or collided."""
+    out: dict[str, Any] = {}
+    trace: list[dict[str, Any]] = []
+    for raw_key, v in rec.items():
+        canon = _canonical_assay_key(raw_key)
+        if canon != str(raw_key):
+            trace.append({"raw_key": str(raw_key)[:48], "canonical_key": canon[:48], "collision": canon in out})
+        if canon in out and _is_present(out[canon]) and _is_present(v) and out[canon] != v:
+            # Same quantity quoted twice under different aliases inside ONE record: not resolvable here.
+            trace.append({"raw_key": str(raw_key)[:48], "canonical_key": canon[:48], "collision": True})
+            out[canon] = None
+            continue
+        if canon not in out or _is_present(v):
+            out[canon] = v
+    return out, trace
 
 
 def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
@@ -495,6 +564,9 @@ def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
         return "same"
     if isinstance(ov_v, str) and isinstance(bs_v, str) and ov_v.strip().casefold() == bs_v.strip().casefold():
         return "same"
+    if key in _IDENTITY_ASSAY_FIELDS:
+        # Exact-string only: '01' and '1', or 'A01' and 'A1', are different wells, not the same number.
+        return "identity_divergence"
     f_ov, f_bs = _safe_float(ov_v), _safe_float(bs_v)
     if f_ov is not None and f_bs is not None:
         if f_ov == f_bs:
@@ -505,8 +577,137 @@ def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
             and f_bs > 0.0
             and max(f_ov, f_bs) / min(f_ov, f_bs) <= _REPLICATE_TOLERANCE_FOLD
         ):
+            # Within reproducibility -- unless the pair straddles the decision the value feeds, in which
+            # case picking either one picks the conclusion, which is the thing that must not happen.
+            if (f_ov <= _WET_STRONG_AFFINITY_NM) != (f_bs <= _WET_STRONG_AFFINITY_NM):
+                return "conflict"
             return "replicate"
     return "conflict"
+
+
+def _replicate_consensus(key: str, a: Any, b: Any) -> Any:
+    """Role-free pick for two values inside the replicate window: the more conservative (weaker) one.
+
+    Never the "base layer" one -- that depends on which file is which, so renaming a file would move the
+    number. Never an average either: averaging across unknown experimental conditions is an assumption.
+    For a concentration readout, larger means weaker binding, i.e. the smaller claim.
+    """
+    f_a, f_b = _safe_float(a), _safe_float(b)
+    if f_a is None or f_b is None:
+        return a if f_b is None else b
+    if key in _REPLICATE_FOLD_FIELDS:
+        return a if f_a >= f_b else b
+    return a if f_a >= f_b else b
+
+
+class _AssayGate(NamedTuple):
+    """Immutable output of the single strictness-floor exit. Nothing downstream may re-derive these."""
+
+    qc_status: str | None
+    qc_pass: bool | None
+    status_token: str | None
+    fdr_pass: bool | None
+    k_off_identifiable: bool | None
+    alarms: tuple[str, ...]
+    floor_sources: tuple[str, ...]
+
+
+def _gate_verdict_tokens(value: Any) -> str | None:
+    """Read a QC verdict out of a field whatever its type: token string, boolean, or 0/1."""
+    tok = _classify_qc_token(value)
+    if tok is not None:
+        return tok
+    as_bool = _safe_bool(value, None)
+    if as_bool is True:
+        return "PASS"
+    if as_bool is False:
+        return "FAIL"
+    return None
+
+
+def _resolve_assay_gate(layers: Sequence[dict[str, Any] | None], *, extra_alarms: Sequence[str] = ()) -> _AssayGate:
+    """THE single exit for every assay pass/fail judgement. Call once, per candidate, over ALL layers.
+
+    Every gate alias is read from every supplied layer, regardless of value type, and the strictest
+    verdict seen anywhere wins. Because it consumes the raw layer records rather than the merged
+    record, no merge decision -- suppression, conflict drop, ambiguity, or single-layer shortcut --
+    can hide a FAIL from it. `_AssayGate` is a NamedTuple so the verdict cannot be edited afterwards.
+    """
+    real_layers = [layer for layer in layers if isinstance(layer, dict) and layer is not _AMBIGUOUS_SIDECAR]
+
+    qc_seen: list[tuple[str, str, Any]] = []  # (verdict, field, verbatim value)
+    for layer in real_layers:
+        for field in _GATE_QC_ALIASES:
+            if field not in layer:
+                continue
+            verdict = _gate_verdict_tokens(layer.get(field))
+            if verdict is not None:
+                qc_seen.append((verdict, field, layer.get(field)))
+
+    qc_status: str | None = None
+    floor_sources: list[str] = []
+    if qc_seen:
+        qc_status = max((v for v, _f, _raw in qc_seen), key=lambda t: _QC_SEVERITY[t])
+
+    bools: dict[str, bool | None] = {}
+    for canon, aliases in _GATE_BOOL_ALIASES.items():
+        observed: list[bool] = []
+        for layer in real_layers:
+            for field in aliases:
+                if field not in layer:
+                    continue
+                parsed = _safe_bool(layer.get(field), None)
+                if parsed is None:
+                    # A gate field holding a verdict token ('REJECT') is still a gate reading.
+                    tok = _classify_qc_token(layer.get(field))
+                    parsed = False if tok == "FAIL" else (True if tok == "PASS" else None)
+                if parsed is not None:
+                    observed.append(parsed)
+                    if parsed is False:
+                        floor_sources.append(f"bool:{field}")
+        bools[canon] = all(observed) if observed else None
+
+    alarms = sorted(set(extra_alarms) | {
+        a for layer in real_layers for a in _safe_str_list(layer.get("qc_alarms"))
+    })
+    fdr_pass = bools.get("fdr_pass")
+    if fdr_pass is False and "fdr_failed" not in alarms:
+        alarms = sorted({*alarms, "fdr_failed"})
+    # An unidentifiable off-rate is a value suppression, not a QC failure of the assay -- so it does NOT
+    # force FAIL. It must still be visible: otherwise the Kd simply disappears from a row reading PASS.
+    if bools.get("k_off_identifiable") is False:
+        alarms = sorted({*alarms, "k_off_unidentifiable"})
+    # An FDR failure is a QC failure; the floor is the strictest reading across every gate.
+    if fdr_pass is False:
+        qc_status = "FAIL"
+    qc_pass: bool | None = (
+        False if qc_status == "FAIL" else (True if qc_status in ("PASS", "WARN") else None)
+    )
+    # Any unresolved identity is unresolved uncertainty: it may never read as a pass.
+    if ASSAY_IDENTITY_AMBIGUOUS in alarms and qc_pass is not False:
+        qc_pass = None
+
+    # Pick the displayed token only AFTER the final verdict is settled, so the human-readable status can
+    # never read 'PASS' on a row the gate failed (an FDR failure, for instance, overrides a PASS token).
+    token_s: str | None = None
+    for verdict, field, raw in qc_seen:
+        if verdict == qc_status:
+            floor_sources.append(f"qc:{field}")
+            if isinstance(raw, str) and raw.strip():
+                token_s = raw.strip()[:48]
+            break
+    if token_s is None:
+        token_s = qc_status
+
+    return _AssayGate(
+        qc_status=qc_status,
+        qc_pass=qc_pass,
+        status_token=token_s or qc_status,
+        fdr_pass=fdr_pass,
+        k_off_identifiable=bools.get("k_off_identifiable"),
+        alarms=tuple(alarms),
+        floor_sources=tuple(sorted(set(floor_sources))),
+    )
 
 
 def _format_assay_conflicts(conflicts: Any) -> str:
@@ -536,42 +737,6 @@ def _conflict_value(v: Any) -> Any:
     return repr(v)[:64]
 
 
-def _apply_strictness_floors(
-    merged: dict[str, Any],
-    overlay: dict[str, Any],
-    base_rec: dict[str, Any],
-) -> None:
-    """Enforce invariant (1): a FAIL/False present in ANY layer survives, whatever the match strengths were.
-
-    This runs after the strength-based merge precisely so that "a stronger source wins" can never become
-    "a stronger source relaxed a gate". Applies uniformly to every gate field -- booleans, QC verdict
-    tokens and the alarm list -- instead of patching fields one at a time.
-    """
-    for field in _STRICTNESS_FLOOR_BOOL_FIELDS:
-        vals = [_safe_bool(layer.get(field), None) for layer in (overlay, base_rec)]
-        present = [b for b in vals if b is not None]
-        if present:
-            merged[field] = all(present)  # any False in any layer is the floor
-
-    for field in _STRICTNESS_FLOOR_QC_FIELDS:
-        tokens = [_classify_qc_token(layer.get(field)) for layer in (overlay, base_rec)]
-        seen = [t for t in tokens if t is not None]
-        if not seen:
-            continue
-        strictest = max(seen, key=lambda t: _QC_SEVERITY[t])
-        current = _classify_qc_token(merged.get(field))
-        if current is None or _QC_SEVERITY[strictest] > _QC_SEVERITY[current]:
-            # Keep the verbatim token that carried the strictest verdict so the row stays traceable.
-            for layer, tok in ((overlay, tokens[0]), (base_rec, tokens[1])):
-                if tok == strictest:
-                    merged[field] = layer.get(field)
-                    break
-
-    alarms = sorted(set(_safe_str_list(overlay.get("qc_alarms")) + _safe_str_list(base_rec.get("qc_alarms"))))
-    if alarms:
-        merged["qc_alarms"] = sorted(set(_safe_str_list(merged.get("qc_alarms")) + alarms))
-
-
 def _merge_assay_layers(
     overlay: dict[str, Any] | None,
     base_rec: dict[str, Any] | None,
@@ -583,45 +748,83 @@ def _merge_assay_layers(
     base_src: str | None = None,
     warn: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Field-level merge of AssayLink `*_wetlab_overlay.json` and `assay_link.json` without losing complementary fields.
+    """Field-level merge of the AssayLink overlay and base layers. Merges VALUES only -- never verdicts.
 
-    `overlay_strength` / `base_strength` are `_MATCH_*` tiers from `_SidecarLayerIndex.lookup_match`.
+    Every pass/fail judgement is left to `_resolve_assay_gate`, the single strictness-floor exit, which
+    the caller runs over the raw layer records. That split is the point: no path through this function
+    -- suppression, conflict drop, collision, or single-layer shortcut -- can reach the verdict.
 
-    Three rules, in order of precedence:
+    Value rules, in order of precedence:
       * a field resolved by a weaker (fuzzier) identity match never overrides one resolved by a stronger
         match -- and the discarded weak value is reported, not dropped in silence;
       * at EQUAL strength a genuine scientific contradiction yields NO value for that field plus an
         explicit `ambiguous_assay_identity` status, mirroring how `_put_rel`/`_put_dir` drop colliding
-        records instead of tie-breaking them. A sub-2x spread on a concentration readout counts as a
-        replicate, not a contradiction: the value stands but is flagged `replicate_disagreement`;
-      * `_apply_strictness_floors` then runs last, so no layer at any strength can relax a gate.
+        records instead of tie-breaking them;
+      * a sub-2x spread on a concentration readout is a replicate: the more conservative (weaker) of the
+        two values stands -- chosen by magnitude, never by which file was the base layer -- and is
+        flagged. If the pair straddles the potency cut the value feeds, picking either one would pick the
+        conclusion, so it degrades to a contradiction and yields no value;
+      * identity fields (plate/well/barcode) are compared as exact strings and obey match strength, so a
+        weaker source cannot quietly rewrite which sample the number refers to.
     """
-    if overlay is _AMBIGUOUS_SIDECAR or base_rec is _AMBIGUOUS_SIDECAR:
-        return None
+    ov_ambiguous = overlay is _AMBIGUOUS_SIDECAR
+    bs_ambiguous = base_rec is _AMBIGUOUS_SIDECAR
     if overlay is None and base_rec is None:
         return None
-    if overlay is None:
-        return dict(base_rec) if base_rec is not None else None
-    if base_rec is None:
-        return dict(overlay)
+
+    alias_trace: list[dict[str, Any]] = []
+    if ov_ambiguous or bs_ambiguous:
+        # A colliding record in one layer claimed this candidate: its contents were dropped at index
+        # level, so no value here is trustworthy. Return a VALUE-EMPTY record rather than None -- the
+        # caller still runs the gate over the surviving layer, so a FAIL there cannot disappear.
+        return {
+            "assay_identity_status": ASSAY_IDENTITY_AMBIGUOUS,
+            "qc_alarms": [ASSAY_IDENTITY_AMBIGUOUS],
+            "assay_conflicts": [{
+                "field": "*",
+                "kind": ASSAY_IDENTITY_AMBIGUOUS,
+                "kept": None,
+                "overlay_value": "<colliding records>" if ov_ambiguous else None,
+                "overlay_source": overlay_src,
+                "overlay_match_tier": _MATCH_TIER_NAMES.get(overlay_strength),
+                "base_value": "<colliding records>" if bs_ambiguous else None,
+                "base_source": base_src,
+                "base_match_tier": _MATCH_TIER_NAMES.get(base_strength),
+            }],
+        }
+
+    if overlay is None or base_rec is None:
+        single = overlay if base_rec is None else base_rec
+        assert single is not None
+        merged_single, trace = _canonicalize_assay_record(single)
+        if trace:
+            merged_single["assay_key_normalizations"] = trace[:6]
+            merged_single["qc_alarms"] = sorted(
+                set(_safe_str_list(merged_single.get("qc_alarms")) + [ASSAY_KEY_ALIAS_NORMALIZED])
+            )
+        return merged_single
+
+    overlay_c, ov_trace = _canonicalize_assay_record(overlay)
+    base_c, bs_trace = _canonicalize_assay_record(base_rec)
+    alias_trace = ov_trace + bs_trace
 
     # Start from overlay, then layer present base fields on top -- but only where base is not the weaker match.
-    merged: dict[str, Any] = dict(overlay)
+    merged: dict[str, Any] = dict(overlay_c)
     conflicts: list[dict[str, Any]] = []
-    for k, v in base_rec.items():
+    for key, v in base_c.items():
         if not _is_present(v):
             continue
-        key = str(k)
-        ov_v = overlay.get(k)
+        ov_v = overlay_c.get(key)
         if not _is_present(ov_v):
-            merged[k] = v
+            merged[key] = v
             continue
         verdict = _classify_assay_disagreement(key, ov_v, v)
         if verdict == "same":
-            merged[k] = v
+            merged[key] = v
             continue
-        # Gate fields are settled by `_apply_strictness_floors` below, never by a tie-break here.
-        if key in _STRICTNESS_FLOOR_BOOL_FIELDS or key in _STRICTNESS_FLOOR_QC_FIELDS:
+        # Gate fields never get a value tie-break here; `_resolve_assay_gate` settles them from the
+        # raw layers. Leaving them untouched means a rename or a type change cannot route past it.
+        if key in _GATE_QC_ALIASES or any(key in aliases for aliases in _GATE_BOOL_ALIASES.values()):
             continue
         entry: dict[str, Any] = {
             "field": key[:48],
@@ -636,52 +839,65 @@ def _merge_assay_layers(
             # Identity specificity decides, but the suppressed value stays visible to the reader.
             stronger_is_base = base_strength > overlay_strength
             if stronger_is_base:
-                merged[k] = v
+                merged[key] = v
             entry["kind"] = ASSAY_WEAK_MATCH_SUPPRESSED
             entry["kept"] = "base" if stronger_is_base else "overlay"
             entry["suppressed"] = "overlay" if stronger_is_base else "base"
             conflicts.append(entry)
             continue
+        if verdict == "identity_divergence":
+            # Equal strength, and we cannot tell which sample is meant. Drop it rather than assert a well.
+            merged.pop(key, None)
+            entry["kind"] = ASSAY_IDENTITY_FIELD_DIVERGENCE
+            entry["kept"] = None
+            conflicts.append(entry)
+            continue
         if verdict == "replicate":
-            merged[k] = v
+            kept_value = _replicate_consensus(key, ov_v, v)
+            merged[key] = kept_value
             entry["kind"] = ASSAY_REPLICATE_DISAGREEMENT
-            entry["kept"] = "base"
+            entry["kept"] = "conservative"
+            entry["kept_value"] = _conflict_value(kept_value)
             conflicts.append(entry)
             continue
         # Equal strength + genuine contradiction: the system does not know which measurement is this
         # construct's. Publish no value -- a wrong-but-plausible number is worse than an honest gap.
-        merged.pop(k, None)
+        merged.pop(key, None)
         entry["kind"] = ASSAY_IDENTITY_AMBIGUOUS
         entry["kept"] = None
         conflicts.append(entry)
 
+    alarm_tokens: list[str] = []
+    if alias_trace:
+        merged["assay_key_normalizations"] = alias_trace[:6]
+        alarm_tokens.append(ASSAY_KEY_ALIAS_NORMALIZED)
     if conflicts:
         conflicts.sort(key=lambda c: (str(c["kind"]), str(c["field"])))
         merged["assay_conflicts"] = conflicts[:6]
         kinds = {str(c["kind"]) for c in conflicts}
-        alarm_tokens = sorted(kinds)
-        merged["qc_alarms"] = sorted(set(_safe_str_list(merged.get("qc_alarms")) + alarm_tokens))
+        alarm_tokens.extend(sorted(kinds))
         if ASSAY_IDENTITY_AMBIGUOUS in kinds:
+            # Note: a diverging plate/well is NOT escalated to full identity ambiguity. We decline to
+            # assert one well over the other, and we leave a trace, but the measurements still stand.
             merged["assay_identity_status"] = ASSAY_IDENTITY_AMBIGUOUS
-        if warn is not None:
-            warn(
-                base_src or overlay_src or "assay sidecar",
-                f"assay identity/merge issue for candidate '{candidate_id}': "
-                + "; ".join(
-                    f"{c['kind']} on {c['field']} -- {c['overlay_value']!r} "
-                    f"(overlay '{c['overlay_source'] or '?'}', {c['overlay_match_tier']}) vs "
-                    f"{c['base_value']!r} (base '{c['base_source'] or '?'}', {c['base_match_tier']})"
-                    for c in conflicts[:4]
-                ),
-            )
-
-    # Invariant (1): gates are resolved jointly and strictly, after and above any strength decision.
-    _apply_strictness_floors(merged, overlay, base_rec)
+    if alarm_tokens:
+        merged["qc_alarms"] = sorted(set(_safe_str_list(merged.get("qc_alarms")) + alarm_tokens))
+    if conflicts and warn is not None:
+        warn(
+            base_src or overlay_src or "assay sidecar",
+            f"assay identity/merge issue for candidate '{candidate_id}': "
+            + "; ".join(
+                f"{c['kind']} on {c['field']} -- {c['overlay_value']!r} "
+                f"(overlay '{c['overlay_source'] or '?'}', {c['overlay_match_tier']}) vs "
+                f"{c['base_value']!r} (base '{c['base_source'] or '?'}', {c['base_match_tier']})"
+                for c in conflicts[:4]
+            ),
+        )
 
     # Merge notes if distinct
     notes = [
         str(x).strip()
-        for x in (base_rec.get("assay_note") or base_rec.get("note"), overlay.get("assay_note") or overlay.get("note"))
+        for x in (base_c.get("assay_note") or base_c.get("note"), overlay_c.get("assay_note") or overlay_c.get("note"))
         if isinstance(x, str) and x.strip()
     ]
     if notes:
@@ -1255,41 +1471,36 @@ def triage_folder(
         )
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
-            k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
-            fdr_ok = _safe_bool(a_meta.get("fdr_pass"), None)
-            alarms = _safe_str_list(a_meta.get("qc_alarms"))
-            if fdr_ok is False and "fdr_failed" not in alarms:
-                alarms.append("fdr_failed")
-
-            raw_status_s = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
-            raw_ov_qc_s = str(a_meta.get("overall_qc") or "").strip()[:48] or None
-            qc_cls_1 = _classify_qc_token(raw_status_s)
-            qc_cls_2 = _classify_qc_token(raw_ov_qc_s)
-            qc_candidates = [c for c in (qc_cls_1, qc_cls_2) if c is not None]
-            qc_status = max(qc_candidates, key=lambda c: _QC_SEVERITY[c]) if qc_candidates else None
-            if fdr_ok is False:
-                qc_status = "FAIL"
-            qc_pass: bool | None = (
-                False if qc_status == "FAIL" else (True if qc_status in ("PASS", "WARN") else None)
-            )
-            a_status = raw_status_s or qc_status or raw_ov_qc_s
-
-            # An unresolved identity is an unresolved uncertainty: it must not read as a pass.
             identity_status = a_meta.get("assay_identity_status")
-            identity_ambiguous = identity_status == ASSAY_IDENTITY_AMBIGUOUS
-            if identity_ambiguous and qc_pass is not False:
-                qc_pass = None
             a_conflicts = a_meta.get("assay_conflicts")
             a_conflicts = a_conflicts if isinstance(a_conflicts, list) else []
+            a_key_norms = a_meta.get("assay_key_normalizations")
+            a_key_norms = a_key_norms if isinstance(a_key_norms, list) else []
 
-            raw_kd = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
+            # ---- THE single strictness-floor exit. Called once, over the RAW layer records (so a
+            # suppressed, dropped or collided value cannot hide a FAIL) plus the merge's own alarms.
+            # Everything below reads `gate.*`; no verdict is re-derived from `a_meta` anywhere.
+            gate = _resolve_assay_gate(
+                (ov_match.rec, bs_match.rec),
+                extra_alarms=_safe_str_list(a_meta.get("qc_alarms")),
+            )
+            k_off_ok = gate.k_off_identifiable if gate.k_off_identifiable is not None else True
+            fdr_ok = gate.fdr_pass
+            alarms = list(gate.alarms)
+            qc_status = gate.qc_status
+            qc_pass = gate.qc_pass
+            a_status = gate.status_token
+
+            # Keys arrive canonicalised by `_canonicalize_assay_record`, so `Kd_nM`-style aliases are
+            # already folded (and a cross-alias collision already reported) -- no alias fallback here.
+            raw_kd = _safe_float(a_meta.get("kd_nm"))
             kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
             kd_ub = _safe_float(a_meta.get("kd_nm_upper_bound"))
             if kd_ub is not None and kd_ub <= 0:
                 kd_ub = None
-            raw_ic50 = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
-            raw_ec50 = _safe_float(a_meta.get("ec50_nm") if "ec50_nm" in a_meta else a_meta.get("EC50_nM"))
-            raw_ki = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
+            raw_ic50 = _safe_float(a_meta.get("ic50_nm"))
+            raw_ec50 = _safe_float(a_meta.get("ec50_nm"))
+            raw_ki = _safe_float(a_meta.get("ki_nm"))
 
             if a_meta.get("xc50_nm") is not None:
                 xc_val = _safe_float(a_meta.get("xc50_nm"))
@@ -1376,6 +1587,9 @@ def triage_folder(
                     "base_source": bs_match.src_label,
                     "assay_identity_status": identity_status if isinstance(identity_status, str) else None,
                     "assay_conflicts": a_conflicts,
+                    # Which raw field names were folded, and which gate reading set the floor.
+                    "assay_key_normalizations": a_key_norms,
+                    "qc_floor_sources": list(gate.floor_sources),
                 }
         mfam = prov["model_family"]
         model_family_counts[mfam] = model_family_counts.get(mfam, 0) + 1
@@ -1467,6 +1681,16 @@ def triage_folder(
             "veto_reasons": _safe_str_list(ledger_rec.get("reasons")),
             "note": str(ledger_rec.get("note", ""))[:400],
             "assay_feedback": assay_summary,
+            # A wet-lab record existed for this stem but was refused for want of path evidence. Without
+            # this the row is indistinguishable from one that simply has no measurement.
+            "assay_identity_rejected": (
+                ASSAY_BARE_STEM_REJECTED
+                if (ov_match.rejected_bare_stem_src or bs_match.rejected_bare_stem_src)
+                else None
+            ),
+            "assay_identity_rejected_source": (
+                ov_match.rejected_bare_stem_src or bs_match.rejected_bare_stem_src
+            ),
         }
         row["composite_score"] = _composite_triage_score(row, anchor_total=len(anchor_norm))
         row["scoring_scale"] = (
