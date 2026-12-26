@@ -12,7 +12,6 @@ import json
 import math
 import re
 import unicodedata
-from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -425,21 +424,56 @@ class _ScannedStructures:
                 continue
         return fpath.name
 
+    def _unscanned_namesakes(self, scoped_rel: str, resolved: str) -> list[str]:
+        """Same-named files present on disk but absent from the scanned set.
+
+        A uniqueness verdict reached without them was decided on an incomplete set, so the caller
+        must say so rather than resolve uniquely in silence.
+        """
+        pp = PurePosixPath(scoped_rel)
+        probe_dir = self.base / pp.parent if pp.parent.as_posix() != "." else self.base
+        try:
+            if not probe_dir.is_dir():
+                return []
+            entries = [e for e in probe_dir.iterdir() if e.is_file() and e.stem == pp.stem]
+        except OSError:
+            return []
+        out = []
+        for e in entries:
+            key = _ScannedStructures.key_for(e, self.base)
+            if key not in self.keys and key != resolved:
+                out.append(key)
+        return sorted(out)
+
     def resolve(self, scoped_rel: str) -> tuple[str, list[str], str]:
         """Resolve an identifier to exactly one scanned structure.
 
         Returns `(status, candidates, detail)` with status `unique`, `ambiguous`, `unscanned` or
-        `none`. Only `unique` may ever produce a value.
+        `none`. Only `unique` may ever produce a value; a non-empty `detail` on a `unique` verdict
+        is a caveat the caller must still report.
         """
         pp = PurePosixPath(scoped_rel)
         parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+
+        def _unique(hit: str) -> tuple[str, list[str], str]:
+            missing = self._unscanned_namesakes(scoped_rel, hit)
+            if missing:
+                why = self.truncation or "they are outside the scanned set"
+                return (
+                    "unique",
+                    [hit],
+                    f"resolved to '{hit}', but same-named file(s) {', '.join(missing[:4])} were NOT "
+                    f"scanned ({why}) and so took no part in the uniqueness decision",
+                )
+            return "unique", [hit], ""
+
         # 1. The identifier names a scanned file exactly.
         if scoped_rel in self.keys:
-            return "unique", [scoped_rel], ""
+            return _unique(scoped_rel)
         # 2. An extension-less identifier completed inside the directory it named.
         same_dir = self.by_dir_name.get((parent, pp.name), [])
         if len(same_dir) == 1:
-            return "unique", same_dir, ""
+            return _unique(same_dir[0])
         if len(same_dir) > 1:
             return "ambiguous", same_dir, f"matches {len(same_dir)} scanned structures ({', '.join(same_dir[:4])})"
         # 3. It names a concrete file that exists but was not scanned. Substituting a same-named
@@ -453,9 +487,20 @@ class _ScannedStructures:
         if not pp.suffix:
             bare = self.by_name.get(pp.name, [])
             if len(bare) == 1:
-                return "unique", bare, ""
+                return _unique(bare[0])
             if len(bare) > 1:
                 return "ambiguous", bare, f"matches {len(bare)} scanned structures ({', '.join(bare[:4])})"
+        else:
+            # The name matches but the extension does not: say which, so this does not read as
+            # "the file is missing" when the real problem is the declared extension.
+            other_ext = self.by_name.get(pp.stem, [])
+            if other_ext:
+                return (
+                    "none",
+                    [],
+                    f"declared extension '{pp.suffix}' does not match the scanned file(s) with that "
+                    f"name ({', '.join(other_ext[:4])})",
+                )
         return "none", [], "matches no scanned structure"
 
 
@@ -483,7 +528,7 @@ class _SidecarLayerIndex:
         self,
         layer_name: str,
         warnings_out: list[dict[str, str]],
-        scan: _ScannedStructures | None = None,
+        scan: _ScannedStructures,
     ) -> None:
         self.layer_name = layer_name
         self.warnings_out = warnings_out
@@ -614,13 +659,6 @@ class _SidecarLayerIndex:
                 f"{self.layer_name}: identifier '{raw_id[:64]}' normalized to an empty path (record skipped)",
             )
             return False
-        if self.scan is None:
-            # No scanned-structure context: index by the literal identifier. Reached only by direct
-            # unit construction; `triage_folder` always supplies the scan.
-            self._register(rec, src_label, f"'{scoped_rel}'")
-            self._put_rel(scoped_rel, rec, src_label)
-            return True
-
         status, candidates, detail = self.scan.resolve(scoped_rel)
         alias_note = "; no alternative identifier on this record"
         alias_rel: str | None = None
@@ -644,11 +682,17 @@ class _SidecarLayerIndex:
         # ignored. Treating a differing alias as a conflict here was wrong: a FigDock pose's
         # `ligand_id` names a LIGAND, and a folder may legitimately hold a structure stem-named
         # after it, so flagging that coincidence withheld correctly-paired docking scores.
+        if detail:
+            # A unique verdict reached on an incomplete set still has to be visible.
+            self._warn(
+                src_label,
+                f"{self.layer_name}: {record_label} {id_key}='{raw_id[:64]}' {detail}",
+            )
         self._register(rec, src_label, f"'{candidates[0]}'")
         self._put_rel(candidates[0], rec, src_label)
         return True
 
-    def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
+    def lookup(self, fpath: Path, base: Path) -> dict[str, Any] | None:
         rel_p = _ScannedStructures.key_for(fpath, base)
         if rel_p in self.ambiguous_rel:
             return _AMBIGUOUS_SIDECAR
@@ -1011,7 +1055,6 @@ def detect_model_provenance_and_metrics(
     cpx: CanonicalComplex,
     bindcraft_index: _SidecarLayerIndex | None = None,
     base: Path | None = None,
-    allow_bare_stem: bool = True,
 ) -> dict[str, Any]:
     """Identify upstream generative model (Boltz-2 / BoltzGen / Foundry RFD3 / BindCraft / Chai-1 / Protenix-v1 / AF3) & sidecar scores."""
     stem = fpath.stem
@@ -1041,7 +1084,7 @@ def detect_model_provenance_and_metrics(
 
     # 1. BindCraft CSV table match (scoped & collision-safe)
     if bindcraft_index is not None:
-        bc = bindcraft_index.lookup(fpath, base or fpath.parent, allow_bare_stem=allow_bare_stem)
+        bc = bindcraft_index.lookup(fpath, base or fpath.parent)
         if bc is not None and bc is not _AMBIGUOUS_SIDECAR:
             meta["model_family"] = "bindcraft"
             if bc.get("iptm") is not None:
@@ -1309,7 +1352,6 @@ def triage_folder(
         if len(_all_unique) > len(unique_files)
         else None
     )
-    stem_counts = Counter(p.stem for p in unique_files)
     # Sidecars are loaded AFTER the scan so every identifier can be resolved against the structures
     # that were actually scanned -- the only set a sidecar row may legitimately denote.
     scan_ctx = _ScannedStructures(
@@ -1345,12 +1387,11 @@ def triage_folder(
             errors.append({"file": fpath.name, "error": str(exc)})
             continue
 
-        allow_bare = stem_counts.get(fpath.stem, 0) == 1
         prov = detect_model_provenance_and_metrics(
-            fpath, cpx, bindcraft_index=bindcraft_index, base=base, allow_bare_stem=allow_bare
+            fpath, cpx, bindcraft_index=bindcraft_index, base=base
         )
         # Merge optional FigDock triage_bundle.json metadata safely (path/dir-scoped, zero duplicate-stem collisions!)
-        b_meta = bundle_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        b_meta = bundle_index.lookup(fpath, base)
         if isinstance(b_meta, dict) and b_meta is not _AMBIGUOUS_SIDECAR:
             if prov["model_family"] in ("experimental", "ai_generic") and str(b_meta.get("generator") or b_meta.get("source") or "").lower().startswith("figdock"):
                 prov["model_family"] = "figdock"
@@ -1377,8 +1418,8 @@ def triage_folder(
 
         # Merge optional AssayLink v0.2.0 (`*_wetlab_overlay.json` + `assay_link.json`) at field level!
         # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
-        ov_meta = assay_overlay_index.lookup(fpath, base, allow_bare_stem=allow_bare)
-        bs_meta = assay_base_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        ov_meta = assay_overlay_index.lookup(fpath, base)
+        bs_meta = assay_base_index.lookup(fpath, base)
         a_meta = _merge_assay_layers(ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):

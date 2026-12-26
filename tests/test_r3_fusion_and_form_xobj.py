@@ -24,6 +24,7 @@ from figmol.engine import StudioEngine
 from figmol.science.batch_triage import (
     _composite_triage_score,
     _safe_bool,
+    _ScannedStructures,
     _SidecarLayerIndex,
     export_triage_csv,
     sanitize_csv_cell,
@@ -277,14 +278,20 @@ def test_adversarial_sidecar_collisions_overlay_merge_qc_fdr_and_csv_exporters(t
 
     # Claude Final Sign-Off P1-A: identical sidecar rows carrying NaN floats MUST NOT trigger false ambiguity drops!
     nan_warnings: list[dict[str, str]] = []
-    nan_idx = _SidecarLayerIndex("assay_base", nan_warnings)
+    # `_SidecarLayerIndex` requires the scanned-structure set: identifier uniqueness is resolved
+    # against it, so there is no construction that skips the uniqueness gate.
+    nan_dir = tmp_path / "nan_layer"
+    nan_dir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", nan_dir / "nan_hit.cif")
+    nan_scan = _ScannedStructures(nan_dir, ["nan_hit.cif"], None)
+    nan_idx = _SidecarLayerIndex("assay_base", nan_warnings, nan_scan)
     nan_rec_1 = {"candidate_id": "nan_hit", "kd_nm": float("nan"), "ic50_nm": 14.2}
     nan_rec_2 = {"candidate_id": "nan_hit", "kd_nm": float("nan"), "ic50_nm": 14.2}
-    nan_idx.add_record("nan_hit", nan_rec_1, tmp_path, tmp_path, "a.json")
-    nan_idx.add_record("nan_hit", nan_rec_2, tmp_path, tmp_path, "b.json")
+    nan_idx.add_record("nan_hit", nan_rec_1, nan_dir, nan_dir, "a.json")
+    nan_idx.add_record("nan_hit", nan_rec_2, nan_dir, nan_dir, "b.json")
     assert nan_idx.ambiguous_rel == set() and nan_idx.ambiguous_dir == set() and nan_idx.ambiguous_stem == set()
     assert not nan_warnings
-    assert nan_idx.rel_map["nan_hit"]["ic50_nm"] == 14.2
+    assert nan_idx.rel_map["nan_hit.cif"]["ic50_nm"] == 14.2
 
     # Finite-safe scoring & boolean coercion (Codex #13)
     assert _safe_bool(float("nan")) is None

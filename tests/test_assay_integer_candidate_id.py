@@ -8,6 +8,7 @@ still reported success and downstream dry/wet concordance silently fell back to 
 
 from __future__ import annotations
 
+import inspect
 import json
 import shutil
 from pathlib import Path
@@ -15,6 +16,8 @@ from pathlib import Path
 from figmol.science.batch_triage import (
     _SIDECAR_WARNING_LIMIT,
     _resolve_sidecar_path,
+    _SidecarLayerIndex,
+    detect_model_provenance_and_metrics,
     triage_folder,
 )
 
@@ -610,3 +613,52 @@ def test_no_field_combination_can_turn_an_undecided_identity_back_into_a_value(t
             )
     # rel_path x7 + complex_cif x7 + filename x3 (design/pose_id/ligand_id rank below it).
     assert checked == 17, f"expected 17 undecided combinations, exercised {checked}"
+
+
+# --- Round-6: no inert switches, and semantic collapses must explain themselves ----------
+
+
+def test_lookup_has_no_inert_allow_bare_stem_switch():
+    """Bare-name resolution moved to ingest, so a `allow_bare_stem` knob would be a lie.
+
+    A parameter that is still accepted but no longer does anything is worse than none: the next
+    reader assumes it still gates something.
+    """
+    assert "allow_bare_stem" not in inspect.signature(_SidecarLayerIndex.lookup).parameters
+    assert "allow_bare_stem" not in inspect.signature(detect_model_provenance_and_metrics).parameters
+
+
+def test_sidecar_layer_index_requires_the_scanned_structure_set():
+    """There must be no construction that skips the uniqueness gate."""
+    param = inspect.signature(_SidecarLayerIndex.__init__).parameters["scan"]
+    assert param.default is inspect.Parameter.empty, "scan is optional again, which re-opens the bypass"
+
+
+def test_unique_resolution_reports_same_named_files_left_out_of_the_scan(tmp_path: Path):
+    """A uniqueness verdict reached without a same-named sibling must say so, not resolve silently."""
+    tdir = _single_record_folder(
+        tmp_path, "namesake_unscanned", {"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, {"candidate_id": "x", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir, max_files=1)
+    # The value still applies -- the id did pin exactly one SCANNED structure -- but the caveat
+    # must be visible, because the decision was made on an incomplete set.
+    assert _value_carriers(res, tdir) == ["x.cif"]
+    caveats = [w for w in res["sidecar_warnings"] if "took no part in the uniqueness decision" in w["error"]]
+    assert len(caveats) == 1, f"the silent unique resolve was not explained: {res['sidecar_warnings']}"
+    assert "x.mmcif" in caveats[0]["error"]
+    assert "NOT" in caveats[0]["error"] and "max_files=1" in caveats[0]["error"]
+
+
+def test_extension_mismatch_is_named_rather_than_reported_as_a_missing_file(tmp_path: Path):
+    """`x.cif` declared while only `x.mmcif` was scanned is an extension problem, and must read so."""
+    tdir = _single_record_folder(
+        tmp_path, "ext_mismatch", {"x.mmcif": "5O45.cif"}, {"rel_path": "x.cif", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == []
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1
+    msg = undecided[0]["error"]
+    assert "declared extension '.cif' does not match" in msg, f"read as a missing file instead: {msg}"
+    assert "x.mmcif" in msg, "the scanned file that does share the name is not named"
+    assert "matches no scanned structure" not in msg
