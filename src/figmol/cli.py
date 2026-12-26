@@ -154,24 +154,45 @@ def triage(
         "--affinity-threshold-nm",
         help="Override the declared Kd/Ki potency line for this project or batch (default 100 nM, recorded as threshold_source=user)",
     ),
-    functional_threshold_nm: float | None = typer.Option(
+    ec50_criterion: str | None = typer.Option(
         None,
-        "--functional-threshold-nm",
-        help="Declare an EC50 functional-potency criterion (absent by default; never pooled into dry-wet concordance)",
+        "--ec50-criterion",
+        help=(
+            "Declare a SCOPED EC50 criterion as JSON, e.g. "
+            '\'{"value_nm": 50, "readout": "cAMP accumulation", "cell_system": "HEK293-GPCR"}\'. '
+            "No default exists; a bare number is rejected, because a criterion only means something "
+            "together with the readout and cell system it was set for."
+        ),
+    ),
+    ambiguous_band_factor: float | None = typer.Option(
+        None,
+        "--ambiguous-band-factor",
+        help="Soft-zone width for the ambiguous band (default 10x; 3x is the defensible floor if you want to be more decisive)",
     ),
 ) -> None:
     """Batch-triage a folder of predicted/experimental complexes by ipSAE, pDockQ2, ΔSASA, clashes & IFP heatmap."""
     from figmol.science.batch_triage import export_triage_csv, triage_folder
 
     anchor_list = [x.strip() for x in anchors.split(",")] if anchors else None
-    res = triage_folder(
-        folder,
-        anchor_residues=anchor_list,
-        max_files=max_files,
-        recursive=recursive,
-        affinity_threshold_nm=affinity_threshold_nm,
-        functional_threshold_nm=functional_threshold_nm,
-    )
+    # Surface a rejected policy override as a clean CLI error, not a traceback. The failure itself
+    # must stay loud: silently falling back to the default would report `source="default"` for a
+    # value the user did in fact supply.
+    try:
+        criterion = json.loads(ec50_criterion) if ec50_criterion else None
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"--ec50-criterion must be valid JSON: {exc}") from exc
+    try:
+        res = triage_folder(
+            folder,
+            anchor_residues=anchor_list,
+            max_files=max_files,
+            recursive=recursive,
+            affinity_threshold_nm=affinity_threshold_nm,
+            ec50_criterion=criterion,
+            ambiguous_band_factor=ambiguous_band_factor,
+        )
+    except (ValueError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
     tbl = Table(title=f"FigMOL Batch Pose Triage ({res['succeeded_count']}/{res['scanned_count']})")
     tbl.add_column("#", justify="right", style="cyan bold")
     tbl.add_column("Candidate")

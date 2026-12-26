@@ -14,13 +14,16 @@ import test from 'node:test';
 
 import type { TriageCandidate } from '../types/studio.ts';
 import {
+  AMBIGUOUS_REASON_META,
   ASSESSMENT_META,
   CONCORDANCE_META,
   PENDING_BADGE_CLASS,
   assessmentGroupRank,
   compareByAssessment,
   compareByWetAffinity,
+  headlineConcordance,
   isPendingAssessment,
+  pendingCaveat,
   wetReadout,
 } from './wetPotency.ts';
 
@@ -186,4 +189,109 @@ test('an exact value outranks an upper bound at the same number', () => {
   const exact = cand({ rank: 2, name: 'exact', wet_affinity_value_nm: 100, wet_affinity_censored: false });
   const bound = cand({ rank: 1, name: 'bound', wet_affinity_value_nm: 100, wet_affinity_censored: true });
   assert.equal([bound, exact].sort(compareByWetAffinity)[0].name, 'exact');
+});
+
+// --- Round-3 rulings -------------------------------------------------------
+
+test('the neutral channel covers every non-judgeable backend status', () => {
+  // Each of these is a statement about a missing or untrustworthy INPUT, never about the candidate.
+  for (const status of [
+    'implausible_context',
+    'conversion_context_conflict',
+    'inhibition_mode_not_comparable',
+  ]) {
+    assert.ok(isPendingAssessment(status), `${status} must render in the neutral channel`);
+    assert.ok(!(status in CONCORDANCE_META), `${status} must NOT be a concordance value`);
+    assert.equal(assessmentGroupRank(cand({ wet_assessment_status: status as never }))[0], 1);
+  }
+});
+
+test('an untrustworthy conversion context is not told to "add [S] and Km"', () => {
+  // Those fields ARE present; the problem is that they cannot be believed.
+  assert.match(ASSESSMENT_META.context_incomplete.en, /add \[S\] & Km/i);
+  assert.ok(!/add /i.test(ASSESSMENT_META.implausible_context.en));
+  assert.match(ASSESSMENT_META.implausible_context.en, /implausible/i);
+  assert.match(ASSESSMENT_META.conversion_context_conflict.en, /pick one/i);
+  assert.match(ASSESSMENT_META.inhibition_mode_not_comparable.en, /not comparable/i);
+});
+
+test('grey-band copy names the convention, not the measurement', () => {
+  // The threshold is a convention, not a physical boundary: even a perfect 105 vs 95 nM is not a
+  // meaningful distinction, and the wording must not imply the lab measured badly.
+  assert.match(ASSESSMENT_META.ambiguous_band.en, /not a meaningful distinction/i);
+  assert.ok(AMBIGUOUS_REASON_META.soft_zone);
+  assert.ok(AMBIGUOUS_REASON_META.reported_ci_crosses_threshold);
+  assert.ok(AMBIGUOUS_REASON_META.ci_and_soft_zone);
+});
+
+test('wetReadout exposes the evidence tier of a derived Ki', () => {
+  const derived = wetReadout(
+    cand({
+      wet_affinity_metric: 'Ki',
+      wet_affinity_reported_metric: 'IC50',
+      wet_affinity_value_nm: 0.85,
+      wet_affinity_is_derived: true,
+      wet_assumed_competitive: true,
+      wet_potency_call: 'strong',
+      wet_assessment_status: 'assessed',
+    }),
+  );
+  assert.ok(derived);
+  assert.equal(derived.isDerived, true);
+  assert.equal(derived.assumedCompetitive, true);
+
+  const measured = wetReadout(
+    cand({ wet_affinity_metric: 'Kd', wet_affinity_value_nm: 0.85, wet_potency_call: 'strong' }),
+  );
+  assert.ok(measured);
+  assert.equal(measured.isDerived, false);
+  assert.equal(measured.assumedCompetitive, false);
+});
+
+test('the single displayed concordance number is always the direct tier', () => {
+  // A derived Ki carries the IC50 error, the Km error, the accuracy of [S] and the competitive
+  // assumption, and Cheng-Prusoff shifts a whole batch in one direction rather than adding noise.
+  const summary = {
+    total_candidates: 10,
+    by_status: {},
+    concordance_denominator: 8,
+    concordance_rate_direct: { n: 2, concordant: 1, discordant: 1, rate: 0.5 },
+    concordance_rate_including_derived: { n: 8, concordant: 7, discordant: 1, rate: 0.875 },
+    headline_rate_key: 'concordance_rate_direct' as const,
+    direct_count: 2,
+    derived_count: 6,
+    assumed_competitive_count: 3,
+    functional_only_count: 0,
+    not_assessed_count: 2,
+    mode_blocked_count: 1,
+    gated_count: 0,
+    unmeasured_count: 0,
+    disclosure: 'n=2 direct',
+  };
+  const h = headlineConcordance(summary);
+  assert.equal(h.tier, 'direct');
+  assert.equal(h.rate, 0.5, 'must not show the flattering 0.875 mixed-denominator number');
+  assert.equal(h.n, 2, 'the headline n must be the direct n, not the pooled one');
+  assert.notEqual(h.n, summary.concordance_rate_including_derived.n);
+  assert.deepEqual(headlineConcordance(undefined), { rate: null, n: 0, tier: 'none' });
+});
+
+test('the tooltip caveat matches the actual reason', () => {
+  // "No threshold declared does NOT mean weak" is simply wrong for a grey-band row, where a
+  // threshold does exist and the value merely is not distinguishable from it.
+  assert.match(pendingCaveat('threshold_undeclared', 'en'), /No threshold declared/);
+  assert.match(pendingCaveat('ambiguous_band', 'en'), /Not distinguishable/);
+  assert.ok(!/No threshold declared/.test(pendingCaveat('ambiguous_band', 'en')));
+  assert.match(pendingCaveat('censored_above_threshold', 'en'), /upper bound/i);
+  assert.match(pendingCaveat('implausible_context', 'en'), /Not converted/);
+  assert.match(pendingCaveat('inhibition_mode_not_comparable', 'en'), /Not comparable/);
+  // Every branch still ends in the same reassurance: this is not a weak-binding verdict.
+  for (const st of [
+    'threshold_undeclared', 'ambiguous_band', 'censored_above_threshold',
+    'context_incomplete', 'implausible_context', 'conversion_context_conflict',
+    'inhibition_mode_not_comparable', null,
+  ]) {
+    assert.match(pendingCaveat(st, 'en'), /does NOT mean weak/);
+    assert.match(pendingCaveat(st, 'zh'), /不等于弱结合/);
+  }
 });

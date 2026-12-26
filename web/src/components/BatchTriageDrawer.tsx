@@ -24,6 +24,8 @@ import {
   compareByAssessment,
   compareByWetAffinity,
   hasRealAssay,
+  headlineConcordance,
+  pendingCaveat,
   isPendingAssessment,
   wetReadout,
 } from '../lib/wetPotency';
@@ -394,8 +396,28 @@ export function BatchTriageDrawer({
                     className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ink-secondary)]"
                   >
                     {lang === 'zh'
-                      ? `已判定 ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} 个因缺阈值或实验上下文未判定`
-                      : `Assessed ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} not assessed (no threshold or assay context)`}
+                      ? `已判定 ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} 个因缺阈值、实验上下文或抑制模式未判定`
+                      : `Assessed ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} not assessed (no threshold, assay context or comparable mode)`}
+                  </span>
+                )}
+                {/* Only ONE number may be shown, and it must be the direct tier: a mixed
+                    denominator is not homogeneous in evidence quality, and Cheng-Prusoff shifts a
+                    whole batch in one direction rather than merely adding noise. */}
+                {triageData.wet_assessment_summary && (
+                  <span
+                    data-testid="triage-concordance-direct"
+                    title={triageData.wet_assessment_summary.disclosure}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ink-secondary)]"
+                  >
+                    {(() => {
+                      const h = headlineConcordance(triageData.wet_assessment_summary);
+                      const incl = triageData.wet_assessment_summary.concordance_rate_including_derived;
+                      const pct = h.rate == null ? 'n/a' : `${Math.round(h.rate * 100)}%`;
+                      const inclPct = incl.rate == null ? 'n/a' : `${Math.round(incl.rate * 100)}%`;
+                      return lang === 'zh'
+                        ? `一致率(实测) ${pct} n=${h.n} · 含推导 ${inclPct} n=${incl.n}`
+                        : `Concordance (direct) ${pct} n=${h.n} · incl. derived ${inclPct} n=${incl.n}`;
+                    })()}
                   </span>
                 )}
                 {triageData.wet_potency_policy && (
@@ -915,6 +937,22 @@ export function BatchTriageDrawer({
                           <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
                             {wetAff ? wetAff.label : 'Kd/IC50 N/A'}
                           </span>
+                          {/* Evidence tier, shown on the row so a derived Ki is never mistaken for
+                              a measurement when scanning the list. */}
+                          {wetAff?.isDerived && (
+                            <span
+                              data-testid={`triage-derived-${c.name}`}
+                              title={
+                                lang === 'zh'
+                                  ? '经 Cheng-Prusoff 推导，不计入头条一致率'
+                                  : 'Cheng-Prusoff derived; excluded from the headline concordance rate'
+                              }
+                              className={`px-1.5 py-0.5 rounded font-semibold ${PENDING_BADGE_CLASS}`}
+                            >
+                              {lang === 'zh' ? '推导值' : 'derived'}
+                              {wetAff.assumedCompetitive ? (lang === 'zh' ? '·假定竞争性' : ' · assumed competitive') : ''}
+                            </span>
+                          )}
                           {c.assay_feedback.tm_c != null && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
                               Tm {c.assay_feedback.tm_c.toFixed(1)}°C
@@ -938,12 +976,7 @@ export function BatchTriageDrawer({
                             <span
                               data-testid={`triage-pending-${c.name}`}
                               data-assessment-status={c.wet_assessment_status}
-                              title={
-                                (c.wet_assessment_detail ?? '') +
-                                (lang === 'zh'
-                                  ? ' 【未设阈值不等于弱结合】'
-                                  : ' [No threshold declared does NOT mean weak]')
-                              }
+                              title={(c.wet_assessment_detail ?? '') + pendingCaveat(c.wet_assessment_status, lang)}
                               className={`px-1.5 py-0.5 rounded font-semibold ${PENDING_BADGE_CLASS}`}
                             >
                               {wetAff ? `${wetAff.label} · ` : ''}

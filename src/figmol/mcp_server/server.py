@@ -341,13 +341,16 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         max_files: int = 100,
         session_id: str = "default",
         affinity_threshold_nm: float | None = None,
-        functional_threshold_nm: float | None = None,
+        ec50_criterion: dict[str, Any] | None = None,
+        ambiguous_band_factor: float | None = None,
     ) -> dict[str, Any]:
         """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap.
 
-        `affinity_threshold_nm` overrides the declared Kd/Ki potency line (default 100 nM);
-        `functional_threshold_nm` declares an EC50 criterion, which is absent by default and is never
-        pooled into dry-wet concordance. Both are echoed back in `result["wet_potency_policy"]`.
+        `affinity_threshold_nm` overrides the declared Kd/Ki potency line (default 100 nM).
+        `ec50_criterion` declares a SCOPED EC50 criterion -- {"value_nm", "readout", "cell_system"} --
+        which is absent by default, rejects a bare number, and is never pooled into dry-wet
+        concordance. `ambiguous_band_factor` is the soft-zone width (default 10x, floor 3x). All are
+        echoed back in `result["wet_potency_policy"]`.
         """
         from figmol.science.batch_triage import export_triage_csv
         from figmol.science.batch_triage import triage_folder as _triage_folder
@@ -362,7 +365,8 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
                 anchor_residues=anchor_residues,
                 max_files=max_files,
                 affinity_threshold_nm=affinity_threshold_nm,
-                functional_threshold_nm=functional_threshold_nm,
+                ec50_criterion=ec50_criterion,
+                ambiguous_band_factor=ambiguous_band_factor,
             )
         out_files: dict[str, str] = {}
         if out_dir:
@@ -377,6 +381,11 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             "folder": res["folder"],
             "scanned_count": res["scanned_count"],
             "succeeded_count": res["succeeded_count"],
+            # Both blocks are promised by this docstring and by docs/WET_LAB_POTENCY_POLICY.md, so
+            # they must actually be returned: a caller seeing only `top_candidates` cannot tell which
+            # threshold was applied, nor that the headline concordance rate has a reduced denominator.
+            "wet_potency_policy": res["wet_potency_policy"],
+            "wet_assessment_summary": res["wet_assessment_summary"],
             "hotspots": res["hotspots"],
             "top_candidates": res["candidates"][:20],
             "exported_files": out_files,

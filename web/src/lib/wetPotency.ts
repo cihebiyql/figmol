@@ -11,7 +11,7 @@
  *     so it never shares a channel, a colour, or a terminal sort bucket with a verdict.
  */
 
-import type { TriageCandidate } from '../types/studio';
+import type { TriageCandidate, TriageResponse } from '../types/studio';
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'special' | 'muted';
 
@@ -36,10 +36,22 @@ export const CONCORDANCE_META: Record<string, { zh: string; en: string; group: n
  */
 export const ASSESSMENT_META: Record<string, { zh: string; en: string; rank: number }> = {
   context_incomplete: { zh: '可换算·待补实验参数', en: 'Convertible - add [S] & Km', rank: 0 },
-  ambiguous_band: { zh: '灰带·实验上不可区分', en: 'Grey band - not distinguishable', rank: 1 },
-  assessed_functional: { zh: '功能效价·已单独判定', en: 'Functional potency (separate)', rank: 2 },
-  threshold_undeclared: { zh: '功能效价判据未设定', en: 'No criterion declared', rank: 3 },
-  censored_above_threshold: { zh: '仅知上界·无法判定', en: 'Upper bound only', rank: 4 },
+  // A context WAS supplied but cannot be trusted, so "add [S] and Km" would be the wrong advice.
+  implausible_context: { zh: '换算参数不合理·未换算', en: 'Implausible context - not converted', rank: 1 },
+  conversion_context_conflict: { zh: '两套换算参数冲突·需人工定夺', en: 'Two contexts conflict - pick one', rank: 2 },
+  ambiguous_band: { zh: '灰带·不构成有意义区分', en: 'Grey band - not a meaningful distinction', rank: 3 },
+  // Only a competitive inhibitor's Ki is the same quantity as Kd; this is an admission gate.
+  inhibition_mode_not_comparable: { zh: '抑制模式不可比·不进亲和力通道', en: 'Inhibition mode not comparable', rank: 4 },
+  assessed_functional: { zh: '功能效价·已单独判定', en: 'Functional potency (separate)', rank: 5 },
+  threshold_undeclared: { zh: '功能效价判据未设定', en: 'No criterion declared', rank: 6 },
+  censored_above_threshold: { zh: '仅知上界·无法判定', en: 'Upper bound only', rank: 7 },
+};
+
+/** Why a value landed in the ambiguous band. The band is a UNION, never a fallback. */
+export const AMBIGUOUS_REASON_META: Record<string, { zh: string; en: string }> = {
+  soft_zone: { zh: '阈值软区内', en: 'inside the soft zone' },
+  reported_ci_crosses_threshold: { zh: '报告区间跨过阈值', en: 'reported interval crosses the threshold' },
+  ci_and_soft_zone: { zh: '区间跨阈值且落在软区', en: 'interval crosses the threshold and inside the soft zone' },
 };
 
 /** Dashed, low-contrast outline: visually "pending", not "warning" and not "failed". */
@@ -65,6 +77,10 @@ export interface WetReadout {
   call: string | null;
   label: string;
   pending: boolean;
+  /** Cheng-Prusoff derived Ki: carries a wider error budget AND a systematic-shift risk. */
+  isDerived: boolean;
+  /** Inhibition mode was not reported and competition was assumed. */
+  assumedCompetitive: boolean;
 }
 
 /** Read the backend's already-resolved wet readout. Does no metric selection of its own. */
@@ -80,7 +96,23 @@ export function wetReadout(c: TriageCandidate): WetReadout | null {
     call: c.wet_potency_call ?? c.functional_potency_call ?? null,
     label: c.wet_affinity_label ?? `${metric}=${fmtNm(value)}`,
     pending: isPendingAssessment(c.wet_assessment_status),
+    isDerived: Boolean(c.wet_affinity_is_derived),
+    assumedCompetitive: Boolean(c.wet_assumed_competitive),
   };
+}
+
+/**
+ * Pick the concordance rate to display. When only one number can be shown it must be the DIRECT
+ * one: a derived Ki carries the IC50 error, the Km error, the accuracy of [S] and the assumption of
+ * competitive inhibition, and Cheng-Prusoff shifts a whole batch in one direction rather than just
+ * adding noise, so a mixed denominator is not homogeneous in evidence quality.
+ */
+export function headlineConcordance(
+  summary: TriageResponse['wet_assessment_summary'],
+): { rate: number | null; n: number; tier: 'direct' | 'none' } {
+  if (!summary) return { rate: null, n: 0, tier: 'none' };
+  const direct = summary.concordance_rate_direct;
+  return { rate: direct?.rate ?? null, n: direct?.n ?? 0, tier: 'direct' };
 }
 
 /** `[band, rankWithinBand]`: 0 conclusive, 1 awaiting an input, 2 gate failure, 3 unpaired. */
@@ -138,4 +170,29 @@ export function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
     Boolean(af.qc_status && af.qc_status.trim()) ||
     Boolean(af.qc_alarms && af.qc_alarms.length > 0)
   );
+}
+
+/**
+ * Caveat appended to a pending row's tooltip. It must match the actual reason: telling someone that
+ * "no threshold declared does not mean weak" is wrong for a grey-band row, where a threshold very
+ * much exists and the value simply is not distinguishable from it.
+ */
+export function pendingCaveat(status: string | null | undefined, lang: 'zh' | 'en'): string {
+  const zh = lang === 'zh';
+  switch (status) {
+    case 'threshold_undeclared':
+      return zh ? ' 【未设阈值不等于弱结合】' : ' [No threshold declared does NOT mean weak]';
+    case 'ambiguous_band':
+      return zh ? ' 【不可区分不等于弱结合】' : ' [Not distinguishable does NOT mean weak]';
+    case 'censored_above_threshold':
+      return zh ? ' 【仅知上界不等于弱结合】' : ' [An upper bound alone does NOT mean weak]';
+    case 'context_incomplete':
+    case 'implausible_context':
+    case 'conversion_context_conflict':
+      return zh ? ' 【未换算不等于弱结合】' : ' [Not converted does NOT mean weak]';
+    case 'inhibition_mode_not_comparable':
+      return zh ? ' 【不可比不等于弱结合】' : ' [Not comparable does NOT mean weak]';
+    default:
+      return zh ? ' 【未判定不等于弱结合】' : ' [Not assessed does NOT mean weak]';
+  }
 }

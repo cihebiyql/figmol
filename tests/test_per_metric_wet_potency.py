@@ -27,18 +27,26 @@ from pathlib import Path
 from figmol.science.batch_triage import (
     AFFINITY_THRESHOLD_DEFAULT_NM,
     AMBIGUOUS_BAND_FACTOR,
+    AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
     CHENG_PRUSOFF_DERIVATION,
+    COMPETITIVE_MODE,
     FUNCTIONAL_METRICS,
     NOT_ASSESSED_STATUSES,
     WET_POTENCY_THRESHOLD_NM,
+    Ec50Criterion,
     WetPotencyPolicy,
+    _band_call,
     _wet_potency_readout,
     cheng_prusoff_ki_nm,
+    classify_inhibition_mode,
     export_triage_csv,
     triage_folder,
 )
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
+
+# A declared EC50 criterion always carries its scope; a bare number is rejected by design.
+_EC50_CRITERION = {"value_nm": 10.0, "readout": "cAMP accumulation", "cell_system": "HEK293-GPCR"}
 
 # One identical number, fed in under four different metric identities.
 SHARED_VALUE_NM = 0.85
@@ -155,7 +163,8 @@ def test_grey_band_replaces_the_single_hard_cut(tmp_path: Path):
         assert rows[name]["wet_assessment_status"] == "ambiguous_band"
         # Ambiguity is not a conclusion, so it must not occupy the concordance column.
         assert rows[name]["dry_wet_concordance"] is None
-        assert "not distinguishable" in (rows[name]["wet_assessment_detail"] or "")
+        assert "not a meaningful distinction" in (rows[name]["wet_assessment_detail"] or "")
+        assert rows[name]["wet_ambiguous_reason"] == "soft_zone"
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +193,11 @@ def test_cheng_prusoff_field_contract():
     assert cheng_prusoff_ki_nm({"ic50_nm": 8.5, "tracer_conc_nM": 36.0}) is None
     assert cheng_prusoff_ki_nm({"ic50_nm": 8.5}) is None
     assert cheng_prusoff_ki_nm({"substrate_conc_uM": 90.0, "km_uM": 10.0}) is None
-    # A zero or negative Km would divide by nothing meaningful.
-    assert cheng_prusoff_ki_nm({"ic50_nm": 8.5, "substrate_conc_uM": 90.0, "km_uM": 0.0}) is None
+    # A zero or negative Km does not divide into anything meaningful -- and is REFUSED explicitly
+    # rather than silently returning nothing, so the caller can say why no conversion happened.
+    zero_km = cheng_prusoff_ki_nm({"ic50_nm": 8.5, "substrate_conc_uM": 90.0, "km_uM": 0.0})
+    assert zero_km is not None and zero_km["refused"] is True
+    assert zero_km["code"] == "implausible_context"
 
 
 def test_ic50_with_context_is_converted_and_judged_without_faking_a_measured_ki(tmp_path: Path):
@@ -288,7 +300,7 @@ def test_declared_functional_criterion_judges_ec50_in_its_own_channel(tmp_path: 
         {"candidate_id": "pose_ec50", "ec50_nm": 0.85, "assay_status": "PASS"},
         {"candidate_id": "pose_kd", "kd_nm": 0.85, "assay_status": "PASS"},
     ]
-    res = triage_folder(_build_batch(tmp_path, assays), functional_threshold_nm=10.0)
+    res = triage_folder(_build_batch(tmp_path, assays), ec50_criterion=_EC50_CRITERION)
     rows = _rows_by_name(res)
     ec50 = rows["pose_ec50"]
     assert ec50["functional_potency_call"] == "strong"
@@ -520,7 +532,7 @@ def test_assessment_summary_states_the_denominator(tmp_path: Path):
     assert summary["by_status"]["threshold_undeclared"] == 1
     assert summary["by_status"]["ambiguous_band"] == 1
     assert "not assessed" in summary["disclosure"]
-    assert "denominator of 1" in summary["disclosure"]
+    assert "n=1" in summary["disclosure"]
     # The naive denominator must be discoverable as wrong.
     assert summary["concordance_denominator"] != summary["total_candidates"]
 
@@ -560,7 +572,7 @@ def test_wet_potency_readout_unit_contract():
 
     ec50_declared = _wet_potency_readout(
         {"affinity_metric": "EC50", "ec50_nm": 0.85},
-        WetPotencyPolicy.resolve(functional_threshold_nm=10.0),
+        WetPotencyPolicy.resolve(ec50_criterion=_EC50_CRITERION),
     )
     assert ec50_declared is not None
     assert ec50_declared["call"] == "strong"
@@ -586,3 +598,513 @@ def test_policy_rejects_nonsensical_overrides():
         pass
     else:
         raise AssertionError("ambiguous_band_factor < 1 must be rejected")
+
+
+# ---------------------------------------------------------------------------
+# 9. Kd/Ki share one line; the Ki gate is the inhibition MODE, not a number
+# ---------------------------------------------------------------------------
+
+
+def test_ki_shares_the_kd_line_and_the_config_slot_stays_empty():
+    """For a competitive inhibitor, Ki IS the Kd of the inhibitor-target complex -- same number.
+
+    Giving Ki a different threshold would assert that "strong binding" means something different for
+    Ki than for Kd, which is false. What differs is the error budget, and that lives in the
+    ambiguous band and in the direct/derived concordance split, never in the threshold.
+    """
+    pol = WetPotencyPolicy()
+    assert pol.threshold_for("Ki") == pol.threshold_for("Kd")
+    # The configuration slot exists so the question stays answered, and its emptiness IS the answer.
+    assert pol.ki_threshold_nm is None
+    d = pol.as_dict()
+    assert d["ki_threshold_nm"] is None
+    assert "same thermodynamic quantity" in d["ki_threshold_note"]
+    assert "inhibition mode" in d["ki_threshold_note"]
+    # Overriding the one line moves Kd and Ki together, which is the point.
+    user = WetPotencyPolicy.resolve(affinity_threshold_nm=1.0)
+    assert user.threshold_for("Ki") == user.threshold_for("Kd") == (1.0, "user")
+
+
+def test_inhibition_mode_classification():
+    """Unreported is `(None, True)`; an unrecognized token is reported-but-unverifiable."""
+    for tok in ("competitive", "Competitive", "ATP-competitive", "substrate competitive"):
+        assert classify_inhibition_mode(tok) == (COMPETITIVE_MODE, True)
+    assert classify_inhibition_mode("non-competitive") == ("non_competitive", True)
+    assert classify_inhibition_mode("noncompetitive") == ("non_competitive", True)
+    assert classify_inhibition_mode("uncompetitive") == ("uncompetitive", True)
+    assert classify_inhibition_mode("mixed") == ("mixed", True)
+    assert classify_inhibition_mode(None) == (None, True)
+    assert classify_inhibition_mode("  ") == (None, True)
+    # Reported but unverifiable is NOT the same as unreported and must not be assumed away.
+    mode, recognized = classify_inhibition_mode("partially_noncomp_ish")
+    assert recognized is False and mode == "partially_noncomp_ish"
+
+
+def test_inhibition_mode_gate_three_branches(tmp_path: Path):
+    """competitive -> admitted; non/un/mixed -> refused; unreported -> admitted but flagged."""
+    assays = [
+        {"candidate_id": "ki_comp", "ki_nm": 0.85, "inhibition_mode": "competitive", "assay_status": "PASS"},
+        {"candidate_id": "ki_noncomp", "ki_nm": 0.85, "inhibition_mode": "non-competitive", "assay_status": "PASS"},
+        {"candidate_id": "ki_uncomp", "ki_nm": 0.85, "inhibition_mode": "uncompetitive", "assay_status": "PASS"},
+        {"candidate_id": "ki_mixed", "ki_nm": 0.85, "inhibition_mode": "mixed", "assay_status": "PASS"},
+        {"candidate_id": "ki_silent", "ki_nm": 0.85, "assay_status": "PASS"},
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    rows = _rows_by_name(res)
+
+    # Branch 1: declared competitive -> normal admission to the affinity channel.
+    comp = rows["ki_comp"]
+    assert comp["wet_potency_call"] == "strong"
+    assert comp["wet_assessment_status"] == "assessed"
+    assert comp["wet_inhibition_mode"] == "competitive"
+    assert comp["wet_assumed_competitive"] is False
+    assert comp["dry_wet_concordance"] in _CONCLUSIVE
+
+    # Branch 2: the quoted Ki may be Ki'/alpha*Ki for the ES complex -- refused outright.
+    for name in ("ki_noncomp", "ki_uncomp", "ki_mixed"):
+        r = rows[name]
+        assert r["wet_potency_call"] is None, f"{name} must not reach the affinity channel"
+        assert r["wet_assessment_status"] == "inhibition_mode_not_comparable"
+        assert r["dry_wet_concordance"] is None
+        assert "ES complex" in r["wet_assessment_detail"]
+
+    # Branch 3: unreported -> treated as competitive, but separately peelable.
+    silent = rows["ki_silent"]
+    assert silent["wet_potency_call"] == "strong"
+    assert silent["wet_assumed_competitive"] is True
+    assert silent["wet_inhibition_mode"] == "competitive"
+    assert res["wet_assessment_summary"]["assumed_competitive_count"] == 1
+    assert res["wet_assessment_summary"]["mode_blocked_count"] == 3
+
+    # Kd carries no inhibition mode and is unaffected by the gate.
+    kd_res = triage_folder(_build_batch(tmp_path, [{"candidate_id": "kd", "kd_nm": 0.85, "assay_status": "PASS"}], name="kd_only"))
+    kd_row = _rows_by_name(kd_res)["kd"]
+    assert kd_row["wet_potency_call"] == "strong" and kd_row["wet_assumed_competitive"] is False
+
+
+def test_inhibition_mode_gate_applies_to_derived_ki(tmp_path: Path):
+    """Cheng-Prusoff assumes competition, so the gate must apply to a derived Ki too."""
+    assays = [
+        {
+            "candidate_id": "derived_noncomp",
+            "ic50_nm": 8.5,
+            "substrate_conc_uM": 90.0,
+            "km_uM": 10.0,
+            "inhibition_mode": "non-competitive",
+            "assay_status": "PASS",
+        }
+    ]
+    r = _rows_by_name(triage_folder(_build_batch(tmp_path, assays)))["derived_noncomp"]
+    assert r["wet_assessment_status"] == "inhibition_mode_not_comparable"
+    assert r["wet_potency_call"] is None
+
+
+# ---------------------------------------------------------------------------
+# 10. EC50 criterion must carry its scope; no defaults and no "soft defaults"
+# ---------------------------------------------------------------------------
+
+
+def test_ec50_criterion_requires_scope():
+    """A bare number is rejected: a criterion only means something with its readout and cell system."""
+    crit = Ec50Criterion.parse(_EC50_CRITERION)
+    assert crit is not None
+    assert crit.value_nm == 10.0 and crit.readout == "cAMP accumulation"
+    assert "cAMP accumulation" in crit.scope_label() and "HEK293-GPCR" in crit.scope_label()
+    assert Ec50Criterion.parse(None) is None
+
+    # The whole round started because an unsourced `100` was inherited across three releases.
+    # Accepting a bare number here would manufacture the next inherited constant.
+    for bare in (10.0, 50, 0.85):
+        try:
+            Ec50Criterion.parse(bare)
+        except ValueError as exc:
+            assert "declare its scope" in str(exc)
+        else:
+            raise AssertionError(f"a bare {bare!r} must be rejected")
+
+    for partial in (
+        {"value_nm": 10.0},
+        {"value_nm": 10.0, "readout": "cAMP"},
+        {"value_nm": 10.0, "cell_system": "HEK293"},
+        {"readout": "cAMP", "cell_system": "HEK293"},
+        {"value_nm": 0, "readout": "cAMP", "cell_system": "HEK293"},
+        {"value_nm": 10.0, "readout": "  ", "cell_system": "HEK293"},
+    ):
+        try:
+            Ec50Criterion.parse(partial)
+        except ValueError as exc:
+            assert "missing required scope field" in str(exc)
+        else:
+            raise AssertionError(f"{partial!r} must be rejected")
+
+
+def test_ec50_criterion_scope_reaches_the_output(tmp_path: Path):
+    """The declared scope must travel to the policy block and into the row's detail text."""
+    assays = [{"candidate_id": "pose_ec50", "ec50_nm": 0.85, "assay_status": "PASS"}]
+    res = triage_folder(_build_batch(tmp_path, assays), ec50_criterion=_EC50_CRITERION)
+    assert res["wet_potency_policy"]["ec50_criterion"] == _EC50_CRITERION
+    detail = _rows_by_name(res)["pose_ec50"]["wet_assessment_detail"]
+    assert "cAMP accumulation" in detail and "HEK293-GPCR" in detail
+
+
+def test_no_soft_default_for_ec50_at_any_magnitude(tmp_path: Path):
+    """No undeclared criterion may sneak back in as a hedge like "probably inactive above 10 uM"."""
+    assays = [
+        {"candidate_id": "ec50_tiny", "ec50_nm": 0.001, "assay_status": "PASS"},
+        {"candidate_id": "ec50_huge", "ec50_nm": 50_000.0, "assay_status": "PASS"},
+    ]
+    rows = _rows_by_name(triage_folder(_build_batch(tmp_path, assays)))
+    for name in ("ec50_tiny", "ec50_huge"):
+        r = rows[name]
+        assert r["wet_potency_call"] is None
+        assert r["functional_potency_call"] is None
+        assert r["wet_assessment_status"] == "threshold_undeclared"
+        text = (r["wet_assessment_detail"] or "").lower()
+        for hedge in ("probably", "likely", "presumed", "inactive"):
+            assert hedge not in text, f"{name} detail must not hedge a verdict: {text!r}"
+
+
+# ---------------------------------------------------------------------------
+# 11. Ambiguous band is a UNION, not a fallback
+# ---------------------------------------------------------------------------
+
+
+def test_band_union_rule_and_boundaries():
+    """`ambiguous` iff the reported interval crosses the threshold OR the value is in the soft zone."""
+    # Soft zone alone.
+    assert _band_call(50.0, 100.0, 10.0) == ("strong", None)
+    assert _band_call(100.0, 100.0, 10.0) == ("strong", None)
+    assert _band_call(100.1, 100.0, 10.0) == ("ambiguous", "soft_zone")
+    assert _band_call(999.0, 100.0, 10.0) == ("ambiguous", "soft_zone")
+    assert _band_call(1000.0, 100.0, 10.0) == ("weak", None)
+
+    # Reported interval alone: a value well below the line whose interval still straddles it.
+    assert _band_call(50.0, 100.0, 10.0, (20.0, 400.0)) == ("ambiguous", "reported_ci_crosses_threshold")
+    # And a value well above the soft zone whose interval straddles the line.
+    assert _band_call(5000.0, 100.0, 10.0, (80.0, 9000.0)) == ("ambiguous", "reported_ci_crosses_threshold")
+    # A tight interval that does not cross leaves the soft-zone answer untouched.
+    assert _band_call(50.0, 100.0, 10.0, (45.0, 55.0)) == ("strong", None)
+    assert _band_call(5000.0, 100.0, 10.0, (4800.0, 5200.0)) == ("weak", None)
+    # Both arms firing is reported as such.
+    assert _band_call(300.0, 100.0, 10.0, (90.0, 500.0)) == ("ambiguous", "ci_and_soft_zone")
+
+
+def test_band_union_removes_the_perverse_incentive():
+    """Reporting an interval may only ever WIDEN the ambiguous zone, never narrow it.
+
+    A fallback rule ("interval if present, else the soft zone") would hand labs that report no error
+    the wider band and penalise labs that report error carefully -- the sloppier the report, the
+    harder it becomes to call a candidate weak. That inversion must not exist.
+    """
+    for value in (0.5, 50.0, 100.0, 300.0, 999.0, 1000.0, 5000.0):
+        no_ci, _ = _band_call(value, 100.0, 10.0)
+        for interval in ((value * 0.5, value * 2.0), (value * 0.99, value * 1.01), (1.0, 1e6)):
+            with_ci, _ = _band_call(value, 100.0, 10.0, interval)
+            if no_ci == "ambiguous":
+                assert with_ci == "ambiguous", (
+                    f"reporting an interval must never rescue {value} nM out of the ambiguous band"
+                )
+            if with_ci != "ambiguous":
+                assert with_ci == no_ci, "a non-crossing interval must not change a decisive call"
+
+
+def test_reported_interval_flows_from_the_sidecar_to_the_call(tmp_path: Path):
+    """A lab that reports a straddling interval gets `ambiguous` even at a nominally strong value."""
+    assays = [
+        {"candidate_id": "kd_tight", "kd_nm": 50.0, "ci_low_nm": 45.0, "ci_high_nm": 55.0, "assay_status": "PASS"},
+        {"candidate_id": "kd_wide", "kd_nm": 50.0, "ci_low_nm": 20.0, "ci_high_nm": 400.0, "assay_status": "PASS"},
+        {"candidate_id": "kd_none", "kd_nm": 50.0, "assay_status": "PASS"},
+    ]
+    rows = _rows_by_name(triage_folder(_build_batch(tmp_path, assays)))
+    assert rows["kd_tight"]["wet_potency_call"] == "strong"
+    assert rows["kd_none"]["wet_potency_call"] == "strong"
+    wide = rows["kd_wide"]
+    assert wide["wet_potency_call"] == "ambiguous"
+    assert wide["wet_ambiguous_reason"] == "reported_ci_crosses_threshold"
+    assert wide["wet_affinity_ci_low_nm"] == 20.0 and wide["wet_affinity_ci_high_nm"] == 400.0
+    assert "crosses" in wide["wet_assessment_detail"]
+
+
+def test_band_factor_is_named_overridable_and_written_back(tmp_path: Path):
+    """The soft-zone width gets the same treatment as the threshold: named, overridable, echoed."""
+    assert AMBIGUOUS_BAND_FACTOR == 10.0
+    assert AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR == 3.0
+    assays = [{"candidate_id": "kd_mid", "kd_nm": 500.0, "assay_status": "PASS"}]
+    default_res = triage_folder(_build_batch(tmp_path, assays, name="band_default"))
+    assert _rows_by_name(default_res)["kd_mid"]["wet_potency_call"] == "ambiguous"
+    assert default_res["wet_potency_policy"]["ambiguous_band_source"] == "default"
+    assert default_res["wet_potency_policy"]["ambiguous_band_defensible_floor"] == 3.0
+
+    # At the defensible 3x floor, 500 nM is past 300 nM and becomes decisively weak.
+    tight = triage_folder(_build_batch(tmp_path, assays, name="band_floor"), ambiguous_band_factor=3.0)
+    assert _rows_by_name(tight)["kd_mid"]["wet_potency_call"] == "weak"
+    assert tight["wet_potency_policy"]["ambiguous_band_factor"] == 3.0
+    assert tight["wet_potency_policy"]["ambiguous_band_source"] == "user"
+    assert "union" in tight["wet_potency_policy"]["ambiguous_band_rule"]
+
+
+# ---------------------------------------------------------------------------
+# 12. Derived Ki is counted at its own tier, never silently pooled
+# ---------------------------------------------------------------------------
+
+
+def test_concordance_reported_at_two_evidence_tiers(tmp_path: Path):
+    """Headline = direct Kd/Ki only; derived Ki is secondary, and both carry their own n."""
+    assays = [
+        {"candidate_id": "direct_kd", "kd_nm": 0.85, "assay_status": "PASS"},
+        {"candidate_id": "direct_ki", "ki_nm": 0.85, "inhibition_mode": "competitive", "assay_status": "PASS"},
+        {
+            "candidate_id": "derived_a",
+            "ic50_nm": 8.5,
+            "substrate_conc_uM": 90.0,
+            "km_uM": 10.0,
+            "inhibition_mode": "competitive",
+            "assay_status": "PASS",
+        },
+        {
+            "candidate_id": "derived_b",
+            "ic50_nm": 8.5,
+            "tracer_conc_nM": 36.0,
+            "tracer_kd_nM": 4.0,
+            "assay_status": "PASS",
+        },
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    rows = _rows_by_name(res)
+    summary = res["wet_assessment_summary"]
+
+    assert rows["direct_kd"]["wet_affinity_is_derived"] is False
+    assert rows["derived_a"]["wet_affinity_is_derived"] is True
+    # The measured field stays empty -- that design is what makes tiered counting possible.
+    assert rows["derived_a"]["assay_feedback"]["ki_nm"] is None
+
+    direct = summary["concordance_rate_direct"]
+    including = summary["concordance_rate_including_derived"]
+    assert direct["n"] == 2, "only the two directly measured rows belong to the headline claim"
+    assert including["n"] == 4
+    assert direct["n"] != including["n"], "the two tiers must not be the same denominator"
+    assert summary["direct_count"] == 2 and summary["derived_count"] == 2
+    assert summary["headline_rate_key"] == "concordance_rate_direct"
+    # `derived_b` reported no inhibition mode, so it is separately peelable.
+    assert summary["assumed_competitive_count"] == 1
+    assert rows["derived_b"]["wet_assumed_competitive"] is True
+    assert "state the split" in summary["disclosure"]
+    assert f"n={direct['n']}" in summary["disclosure"]
+
+
+def test_derived_rows_keep_their_conversion_inputs_auditable(tmp_path: Path):
+    """[S], Km, tracer and tracer Kd must survive to the export so the conversion can be re-checked."""
+    assays = [
+        {
+            "candidate_id": "derived",
+            "ic50_nm": 8.5,
+            "substrate_conc_uM": 90.0,
+            "km_uM": 10.0,
+            "inhibition_mode": "competitive",
+            "assay_status": "PASS",
+        }
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    row = _csv_by_name(res)["derived"]
+    assert row["wet_affinity_is_derived"] == "True"
+    assert row["assay_substrate_conc_uM"] == "90.0" and row["assay_km_uM"] == "10.0"
+    assert row["assay_inhibition_mode"] == "competitive"
+    assert row["wet_affinity_derived_from"] == CHENG_PRUSOFF_DERIVATION
+    conv = _rows_by_name(res)["derived"]["wet_affinity_conversion"]
+    assert conv["context"] == {"substrate_conc_uM": 90.0, "km_uM": 10.0}
+    assert conv["shift_factor"] == 10.0
+
+
+# ---------------------------------------------------------------------------
+# 13. Conversion sanity: absurd context, conflicting context
+# ---------------------------------------------------------------------------
+
+
+def test_implausible_conversion_context_is_refused_not_computed(tmp_path: Path):
+    """`Km=1e-9` used to yield `Ki=1.25e-8 nM` and sail through as `strong`. It must not convert."""
+    assays = [
+        {
+            "candidate_id": "absurd_km",
+            "ic50_nm": 8.5,
+            "substrate_conc_uM": 90.0,
+            "km_uM": 1e-9,
+            "assay_status": "PASS",
+        },
+        {
+            "candidate_id": "absurd_tracer",
+            "ic50_nm": 8.5,
+            "tracer_conc_nM": 1e12,
+            "tracer_kd_nM": 4.0,
+            "assay_status": "PASS",
+        },
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    rows = _rows_by_name(res)
+    for name in ("absurd_km", "absurd_tracer"):
+        r = rows[name]
+        assert r["wet_potency_call"] is None, f"{name} must not produce a verdict"
+        assert r["wet_affinity_is_derived"] is False
+        assert r["wet_assessment_status"] == "implausible_context"
+        assert r["dry_wet_concordance"] is None
+        assert "implausibl" in (r["wet_assessment_detail"] or "")
+        # The advice must NOT be "add [S] and Km" -- those fields are present but untrustworthy.
+        assert "Add [S] and Km" not in (r["wet_assessment_detail"] or "")
+    assert res["wet_assessment_summary"]["concordance_rate_direct"]["n"] == 0
+    assert _csv_by_name(res)["absurd_km"]["wet_conversion_refusal_code"] == "implausible_context"
+
+
+def test_conflicting_conversion_contexts_are_never_resolved_silently(tmp_path: Path):
+    """Carrying both contexts is itself evidence of a data problem; a human must decide."""
+    assays = [
+        {
+            "candidate_id": "both_ctx",
+            "ic50_nm": 8.5,
+            "substrate_conc_uM": 90.0,
+            "km_uM": 10.0,
+            "tracer_conc_nM": 36.0,
+            "tracer_kd_nM": 4.0,
+            "assay_status": "PASS",
+        }
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    r = _rows_by_name(res)["both_ctx"]
+    assert r["wet_potency_call"] is None
+    assert r["wet_assessment_status"] == "conversion_context_conflict"
+    assert r["wet_affinity_is_derived"] is False
+    detail = r["wet_assessment_detail"]
+    # Both candidate answers must be stated so the discrepancy is visible.
+    assert "Enzyme inhibition would give" in detail and "competition binding would give" in detail
+    refusal = r["wet_conversion_refusal"]
+    assert refusal["candidates"]["enzyme_inhibition"]["shift_factor"] == 10.0
+    assert refusal["candidates"]["competition_binding"]["shift_factor"] == 10.0
+
+
+# ---------------------------------------------------------------------------
+# 14. A failed override must never be recorded as `default`
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_override_values_are_rejected_not_swallowed(tmp_path: Path):
+    """`nan` / `"abc"` / `""` must raise; silently claiming `source="default"` hides the failure."""
+    for bad in (float("nan"), "abc", "", float("inf")):
+        for kwargs in ({"affinity_threshold_nm": bad}, {"ambiguous_band_factor": bad}):
+            try:
+                WetPotencyPolicy.resolve(**kwargs)
+            except ValueError as exc:
+                assert "not a finite number" in str(exc)
+                assert "omit" in str(exc), "the message must say how to ask for the default"
+            else:
+                raise AssertionError(f"{kwargs!r} must be rejected, not silently defaulted")
+
+    # Zero is a different error (supplied, finite, but out of range) and must also not default.
+    for kwargs, frag in (
+        ({"affinity_threshold_nm": 0}, "must be > 0"),
+        ({"ambiguous_band_factor": 0}, "must be >= 1"),
+    ):
+        try:
+            WetPotencyPolicy.resolve(**kwargs)
+        except ValueError as exc:
+            assert frag in str(exc)
+        else:
+            raise AssertionError(f"{kwargs!r} must be rejected")
+
+    # And the whole scan must fail rather than silently producing default-labelled output.
+    assays = [{"candidate_id": "pose", "kd_nm": 0.85, "assay_status": "PASS"}]
+    folder = _build_batch(tmp_path, assays, name="bad_override")
+    try:
+        triage_folder(folder, affinity_threshold_nm=float("nan"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("triage_folder must propagate an invalid override")
+
+
+# ---------------------------------------------------------------------------
+# 15. API surfaces must return what their docs promise
+# ---------------------------------------------------------------------------
+
+
+def test_all_three_api_surfaces_return_the_documented_policy_blocks(tmp_path: Path):
+    """The MCP tool dropped both blocks while its docstring claimed to echo them back.
+
+    Documentation that does not match behaviour is itself the defect, so this checks the native
+    call, the REST endpoint and the MCP transport agree on the promised field set.
+    """
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from figmol.mcp_server.server import build_mcp_server
+    from figmol.server.app import create_app
+
+    promised = ("wet_potency_policy", "wet_assessment_summary")
+    assays = [{"candidate_id": "pose", "kd_nm": 0.85, "assay_status": "PASS"}]
+    folder = _build_batch(tmp_path, assays, name="mcp_batch")
+
+    native = triage_folder(folder)
+    for key in promised:
+        assert key in native, f"triage_folder must return {key}"
+
+    app = create_app()
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": app.state.session_token}
+    rest = client.post("/api/batch/triage", json={"folder": str(folder)}, headers=hdr).json()
+    for key in promised:
+        assert key in rest, f"REST /api/batch/triage must return {key}"
+
+    mcp = build_mcp_server()
+    result = asyncio.run(mcp.call_tool("triage_folder", {"folder": str(folder)}))
+    payload = json.loads(result.content[0].text)
+    for key in promised:
+        assert key in payload, f"MCP triage_folder must return {key}, as its docstring promises"
+
+    for source in (native, rest, payload):
+        assert source["wet_potency_policy"]["affinity_threshold_nm"] == 100.0
+        assert source["wet_potency_policy"]["ki_threshold_nm"] is None
+        assert source["wet_assessment_summary"]["headline_rate_key"] == "concordance_rate_direct"
+
+
+def test_rest_and_mcp_reject_invalid_overrides(tmp_path: Path):
+    """A zero or unparseable override must fail loudly on every surface, never default silently."""
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from figmol.mcp_server.server import build_mcp_server
+    from figmol.server.app import create_app
+
+    assays = [{"candidate_id": "pose", "kd_nm": 0.85, "assay_status": "PASS"}]
+    folder = _build_batch(tmp_path, assays, name="bad_override_api")
+
+    app = create_app()
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": app.state.session_token}
+    resp = client.post(
+        "/api/batch/triage",
+        json={"folder": str(folder), "affinity_threshold_nm": 0},
+        headers=hdr,
+    )
+    assert resp.status_code == 400
+    assert "must be > 0" in resp.json()["detail"]
+
+    # MCP surfaces the rejection as a tool error rather than returning default-labelled output.
+    mcp = build_mcp_server()
+    try:
+        asyncio.run(mcp.call_tool("triage_folder", {"folder": str(folder), "affinity_threshold_nm": 0}))
+    except Exception as exc:  # noqa: BLE001 - the transport wraps the ValueError
+        chain = []
+        cur: BaseException | None = exc
+        while cur is not None:
+            chain.append(str(cur))
+            cur = cur.__cause__ or cur.__context__
+        assert any("must be > 0" in c for c in chain), chain
+    else:
+        raise AssertionError("MCP must reject a zero threshold, not silently fall back to the default")
+
+    # A bare EC50 number is rejected the same way, with advice on what to pass instead.
+    bare = client.post(
+        "/api/batch/triage",
+        json={"folder": str(folder), "ec50_criterion": 50},
+        headers=hdr,
+    )
+    assert bare.status_code in (400, 422)

@@ -214,11 +214,11 @@ def _classify_qc_token(raw: Any) -> str | None:
 # ---------------------------------------------------------------------------
 # Wet-lab potency policy
 # ---------------------------------------------------------------------------
-# There is exactly ONE numeric threshold in FigMOL, and it acts ONLY on directly comparable
-# equilibrium constants (Kd / Ki). Assay dependence is NOT modelled by a per-assay lookup table --
-# a table of {SPR: 50, FP: 200, ...} would just relocate the guesswork into configuration. Instead
-# each record carries its own experimental context and that context enters an explicit conversion
-# (see `cheng_prusoff_ki_nm`), so "which experiment this depended on" is written in the data.
+# There is exactly ONE numeric threshold in FigMOL, and it acts on directly comparable equilibrium
+# constants (Kd / Ki). Assay dependence is NOT modelled by a per-assay lookup table -- a table of
+# {SPR: 50, FP: 200, ...} would just relocate the guesswork into configuration. Instead each record
+# carries its own experimental context and that context enters either an explicit conversion
+# (`cheng_prusoff_ki_nm`) or an explicit gate (`classify_inhibition_mode`).
 AFFINITY_METRICS: tuple[str, ...] = ("Kd", "Ki")
 FUNCTIONAL_METRICS: tuple[str, ...] = ("EC50",)
 
@@ -232,65 +232,219 @@ FUNCTIONAL_METRICS: tuple[str, ...] = ("EC50",)
 AFFINITY_THRESHOLD_DEFAULT_NM = 100.0
 AFFINITY_THRESHOLD_BASIS = "small-molecule lead-like / de novo mini-binder hit gate"
 
-# Measured Kd reproducibility across batches and labs is typically 2-3x, so 95 nM and 105 nM are
-# experimentally indistinguishable and a single hard cut manufactures a distinction the data cannot
-# support. Calls therefore use a band: <= threshold is strong, >= threshold * AMBIGUOUS_BAND_FACTOR
-# is weak, and anything in between is `ambiguous` -- explicitly not discriminable.
+# Kd and Ki share this one line, and that is CORRECT rather than an approximation. For a competitive
+# inhibitor, Ki IS the dissociation constant of the inhibitor-target complex: the inhibitor binds at
+# the substrate site, and its Ki for the free enzyme is by definition the Kd of that inhibitor.
+# Giving Ki a different number would assert that "strong binding" means something different for Ki
+# than for Kd, which is false.
+#
+# What genuinely differs is the ERROR BUDGET, not the central quantity: a Ki arrives by a dirtier
+# route (the inhibition mode must be correctly identified, Km must be accurate, and a Cheng-Prusoff
+# conversion drags in the errors of [S] and Km as well), so its confidence interval is wider while
+# its centre is unchanged. "Wider interval" is expressed by the ambiguous band and by the direct vs
+# derived split in the concordance summary -- never by moving the threshold.
+#
+# The real gate for Ki is the INHIBITION MODE, which is an admission question, not a threshold
+# question: see `classify_inhibition_mode`. `WetPotencyPolicy.ki_threshold_nm` exists as a
+# deliberately EMPTY configuration slot -- see the docstring there before filling it in.
+
+# Soft-zone width for the ambiguous band. 10x is a judgement call, not a derived quantity; 3x is the
+# defensible floor (the commonly cited order of magnitude for cross-platform / cross-lab Kd
+# reproducibility) for projects that want to be more decisive. What matters is that this floor
+# exists, is named, is overridable and is written back into the output -- exactly the requirements
+# placed on the threshold itself.
 AMBIGUOUS_BAND_FACTOR = 10.0
+AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR = 3.0
 
 # EC50 is permanently excluded from the affinity channel and has NO conversion to affinity: receptor
 # reserve, signal amplification, intrinsic activity and permeability all sit in between and each is
-# an unknown. A functional-potency gate for EC50 exists only when a project explicitly declares one
-# via `triage_folder(functional_threshold_nm=...)`, and EC50 is NEVER pooled with Kd/Ki in any
-# dry-wet concordance statistic.
-FUNCTIONAL_THRESHOLD_DEFAULT_NM: float | None = None
+# an unknown. A functional gate exists ONLY when a project declares a scoped `Ec50Criterion`; there
+# is deliberately NO default value of any kind. See `Ec50Criterion`.
+FUNCTIONAL_THRESHOLD_DEFAULT_NM: None = None
 
 # Back-compat view for callers that only need the resolved affinity cut per metric.
 WET_POTENCY_THRESHOLD_NM: dict[str, float] = {m: AFFINITY_THRESHOLD_DEFAULT_NM for m in AFFINITY_METRICS}
 
 CHENG_PRUSOFF_DERIVATION = "IC50 via Cheng-Prusoff"
 
+# Only a competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex.
+COMPETITIVE_MODE = "competitive"
+# For these modes the reported "Ki" may be the constant of the ES complex (Ki' / alpha*Ki) rather
+# than a dissociation constant for the free target. It is not comparable to Kd and its error is not
+# quantifiable, so it is refused admission to the affinity channel outright.
+NON_COMPARABLE_INHIBITION_MODES: tuple[str, ...] = ("non_competitive", "uncompetitive", "mixed")
+
+_INHIBITION_MODE_ALIASES: dict[str, str] = {
+    "competitive": COMPETITIVE_MODE,
+    "comp": COMPETITIVE_MODE,
+    "atp_competitive": COMPETITIVE_MODE,
+    "substrate_competitive": COMPETITIVE_MODE,
+    "non_competitive": "non_competitive",
+    "noncompetitive": "non_competitive",
+    "allosteric": "non_competitive",
+    "uncompetitive": "uncompetitive",
+    "mixed": "mixed",
+    "mixed_type": "mixed",
+}
+
+
+def classify_inhibition_mode(raw: Any) -> tuple[str | None, bool]:
+    """Normalize a reported inhibition mode to `(mode, recognized)`.
+
+    `(None, True)` means nothing was reported -- the caller then proceeds under an explicit
+    `assumed_competitive` flag. `(raw_token, False)` means something was reported that cannot be
+    verified as competitive, which is NOT the same as unreported and must not be assumed away.
+    """
+    if raw is None:
+        return None, True
+    tok = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    while "__" in tok:
+        tok = tok.replace("__", "_")
+    if not tok:
+        return None, True
+    canon = _INHIBITION_MODE_ALIASES.get(tok)
+    if canon is not None:
+        return canon, True
+    return tok[:32], False
+
+
+def _require_override(name: str, raw: Any) -> float | None:
+    """`None` means "not supplied". Anything else MUST parse to a finite number, or this raises.
+
+    Silently falling back to the default on `nan` / `"abc"` / `""` loses the user's input twice: the
+    value never takes effect, and the output then claims `source="default"`, so there is no way to
+    discover that the override failed.
+    """
+    if raw is None:
+        return None
+    val = _safe_float(raw)
+    if val is None or not math.isfinite(val):
+        raise ValueError(
+            f"{name} was supplied as {raw!r}, which is not a finite number. "
+            f"Pass a positive number, or omit {name} entirely to use the declared default."
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class Ec50Criterion:
+    """A declared EC50 functional criterion. Every field is REQUIRED -- the scope is the point.
+
+    This whole review round started because an unsourced `100` was inherited across three releases.
+    Shipping a default EC50 value would simply manufacture the next inherited constant, so there is
+    none. But requiring a declaration creates friction, and friction tempts people to type any
+    number just to stop the UI saying "not assessed". The answer is not to relax the requirement but
+    to make a declaration carry its own scope: a bare number is rejected, and `readout` plus
+    `cell_system` must say which functional readout and which cell system the number applies to.
+    That both discourages careless reuse and makes figure captions self-describing.
+
+    Explicitly forbidden: any "soft default", e.g. flagging EC50 > 10 uM as "probably inactive in
+    most functional contexts". That is still an undeclared criterion, only reworded.
+    """
+
+    value_nm: float
+    readout: str
+    cell_system: str
+
+    @classmethod
+    def parse(cls, raw: Any) -> Ec50Criterion | None:
+        """Build from a mapping; `None` passes through. A bare number is rejected, with the reason."""
+        if raw is None:
+            return None
+        if isinstance(raw, Ec50Criterion):
+            return raw
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            raise ValueError(
+                "ec50_criterion must declare its scope, not just a number: pass "
+                "{'value_nm': <nM>, 'readout': <which functional readout>, 'cell_system': <which cells>}"
+            )
+        if not isinstance(raw, dict):
+            raise TypeError(f"ec50_criterion must be a mapping with value_nm/readout/cell_system, got {type(raw).__name__}")
+        value = _safe_float(raw.get("value_nm"))
+        readout = str(raw.get("readout") or "").strip()
+        cell_system = str(raw.get("cell_system") or "").strip()
+        missing = [
+            name
+            for name, ok in (("value_nm", value is not None and value > 0), ("readout", bool(readout)), ("cell_system", bool(cell_system)))
+            if not ok
+        ]
+        if missing:
+            raise ValueError(
+                f"ec50_criterion is missing required scope field(s): {', '.join(missing)}. "
+                "An EC50 criterion only means something together with the readout and cell system it was set for."
+            )
+        assert value is not None  # narrowed by the `missing` check above
+        return cls(value_nm=value, readout=readout[:120], cell_system=cell_system[:120])
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"value_nm": self.value_nm, "readout": self.readout, "cell_system": self.cell_system}
+
+    def scope_label(self) -> str:
+        return f"{_fmt_nm(self.value_nm)} nM ({self.readout}, {self.cell_system})"
+
 
 @dataclass(frozen=True)
 class WetPotencyPolicy:
-    """Resolved, self-describing potency policy for one triage run.
-
-    `affinity_threshold_nm` gates Kd / Ki (and Ki derived from IC50). `functional_threshold_nm`
-    gates EC50 and is `None` unless the project declared one, in which case EC50 is reported with
-    its value and an explicit "no functional criterion declared" status.
-    """
+    """Resolved, self-describing potency policy for one triage run."""
 
     affinity_threshold_nm: float = AFFINITY_THRESHOLD_DEFAULT_NM
     affinity_threshold_source: str = "default"
     affinity_threshold_basis: str = AFFINITY_THRESHOLD_BASIS
-    functional_threshold_nm: float | None = None
-    functional_threshold_source: str = "undeclared"
+    ec50_criterion: Ec50Criterion | None = None
     ambiguous_band_factor: float = AMBIGUOUS_BAND_FACTOR
+    ambiguous_band_source: str = "default"
+    # DELIBERATELY EMPTY -- do not fill this in.
+    #
+    # This slot is kept so the question stays answered rather than re-opened, and its emptiness is
+    # the answer. A competitive inhibitor's Ki is the same thermodynamic quantity as Kd, so Kd and Ki
+    # share `affinity_threshold_nm` and that is correct, not an approximation. What differs is the
+    # error budget, which belongs to the ambiguous band and to the direct/derived concordance split.
+    # The admission question for Ki is the inhibition mode, handled by `classify_inhibition_mode`.
+    #
+    # One project-level exception, which this slot is still NOT the right tool for: when the design
+    # goal is occupancy in the presence of a physiological competitor, the practical meanings of Kd
+    # and Ki diverge. ATP-competitive kinase inhibitors are the standard case -- intracellular [ATP]
+    # of 1-5 mM is far above Km_ATP, so a 100 nM Ki corresponds to much weaker apparent cellular
+    # potency. That is a project-level consideration and is handled by overriding the one
+    # `affinity_threshold_nm`, never by globally splitting Ki from Kd.
+    ki_threshold_nm: None = None
 
     @classmethod
     def resolve(
         cls,
         affinity_threshold_nm: float | None = None,
-        functional_threshold_nm: float | None = None,
+        ec50_criterion: Any = None,
         ambiguous_band_factor: float | None = None,
     ) -> WetPotencyPolicy:
         """Build a policy, marking every threshold as `default` / `user` / `undeclared`."""
-        aff = _safe_float(affinity_threshold_nm)
+        # An override that was SUPPLIED but cannot be parsed (nan, "abc", "") must never be swallowed
+        # and must never be reported back as `default` -- that would tell the user the project
+        # convention was applied when in fact their value was dropped on the floor.
+        aff = _require_override("affinity_threshold_nm", affinity_threshold_nm)
         if aff is not None and aff <= 0:
             raise ValueError(f"affinity_threshold_nm must be > 0, got {affinity_threshold_nm!r}")
-        fun = _safe_float(functional_threshold_nm)
-        if fun is not None and fun <= 0:
-            raise ValueError(f"functional_threshold_nm must be > 0, got {functional_threshold_nm!r}")
-        band = _safe_float(ambiguous_band_factor)
+        band = _require_override("ambiguous_band_factor", ambiguous_band_factor)
         if band is not None and band < 1.0:
-            raise ValueError(f"ambiguous_band_factor must be >= 1, got {ambiguous_band_factor!r}")
+            raise ValueError(
+                f"ambiguous_band_factor must be >= 1, got {ambiguous_band_factor!r}"
+                f" (default {AMBIGUOUS_BAND_FACTOR:g}x; {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x is the defensible floor)"
+            )
         return cls(
             affinity_threshold_nm=aff if aff is not None else AFFINITY_THRESHOLD_DEFAULT_NM,
             affinity_threshold_source="user" if aff is not None else "default",
-            functional_threshold_nm=fun,
-            functional_threshold_source="user" if fun is not None else "undeclared",
+            ec50_criterion=Ec50Criterion.parse(ec50_criterion),
             ambiguous_band_factor=band if band is not None else AMBIGUOUS_BAND_FACTOR,
+            ambiguous_band_source="user" if band is not None else "default",
         )
+
+    @property
+    def functional_threshold_nm(self) -> float | None:
+        """The declared EC50 value, or `None`. There is deliberately no default."""
+        return self.ec50_criterion.value_nm if self.ec50_criterion else None
+
+    @property
+    def functional_threshold_source(self) -> str:
+        return "user" if self.ec50_criterion else "undeclared"
 
     def threshold_for(self, metric: str) -> tuple[float | None, str]:
         """Return `(threshold_nm, threshold_source)` for a metric; `(None, 'undeclared')` if ungated."""
@@ -307,10 +461,20 @@ class WetPotencyPolicy:
             "affinity_threshold_source": self.affinity_threshold_source,
             "affinity_threshold_basis": self.affinity_threshold_basis,
             "affinity_threshold_applies_to": list(AFFINITY_METRICS),
+            # Intentionally null; see the field comment on `WetPotencyPolicy.ki_threshold_nm`.
+            "ki_threshold_nm": None,
+            "ki_threshold_note": (
+                "Intentionally empty: a competitive inhibitor's Ki is the same thermodynamic quantity as Kd, "
+                "so both use affinity_threshold_nm. Ki is gated by inhibition mode, not by a separate number."
+            ),
+            "ec50_criterion": self.ec50_criterion.as_dict() if self.ec50_criterion else None,
             "functional_threshold_nm": self.functional_threshold_nm,
             "functional_threshold_source": self.functional_threshold_source,
             "functional_threshold_applies_to": list(FUNCTIONAL_METRICS),
             "ambiguous_band_factor": self.ambiguous_band_factor,
+            "ambiguous_band_source": self.ambiguous_band_source,
+            "ambiguous_band_defensible_floor": AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+            "ambiguous_band_rule": "union: reported CI crosses the threshold OR value inside the soft zone",
             "ic50_conversion": CHENG_PRUSOFF_DERIVATION,
         }
 
@@ -320,8 +484,30 @@ def _fmt_nm(value: float) -> str:
     return f"{value:g}"
 
 
+# Plausibility envelopes for Cheng-Prusoff inputs. These are not precision limits -- they are
+# absurdity filters. A `km_uM` of 1e-9 (one femtomolar Km) produced a Ki of 1.25e-8 nM that sailed
+# through as `strong`; a conversion that cannot be sanity-checked must not be performed at all.
+# The default direction is deliberate: when in doubt, DO NOT convert.
+_PLAUSIBLE_CONC_UM = (1e-3, 1e5)      # 1 nM .. 100 mM, as uM
+_PLAUSIBLE_CONC_NM = (1e-3, 1e8)      # 1 fM .. 100 mM, as nM
+# [S]/Km and [L*]/Kd* run from ~1x to >100x in practice; 1e4 is already far outside any real design.
+_PLAUSIBLE_SHIFT_FACTOR = 1e4
+
+
+def _implausible(name: str, value: float, bounds: tuple[float, float], unit: str) -> str | None:
+    """Return a human-readable reason if `value` is outside its plausibility envelope."""
+    lo, hi = bounds
+    if value <= 0:
+        return f"{name} must be > 0, got {value:g} {unit}"
+    if value < lo:
+        return f"{name}={value:g} {unit} is implausibly small (below {lo:g} {unit}); check the units"
+    if value > hi:
+        return f"{name}={value:g} {unit} is implausibly large (above {hi:g} {unit}); check the units"
+    return None
+
+
 def cheng_prusoff_ki_nm(assay: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert a reported IC50 to Ki via Cheng-Prusoff when the record carries its assay context.
+    """Convert a reported IC50 to Ki via Cheng-Prusoff when the record carries a SANE assay context.
 
     IC50 is not a property of the molecule: it is a joint product of the molecule and the assay
     design. The shift factor in the bracket is set by the tracer / substrate concentration the
@@ -333,56 +519,143 @@ def cheng_prusoff_ki_nm(assay: dict[str, Any]) -> dict[str, Any] | None:
       * enzyme inhibition      `substrate_conc_uM` + `km_uM`   -> Ki = IC50 / (1 + [S]/Km)
       * competition binding    `tracer_conc_nM` + `tracer_kd_nM` -> Ki = IC50 / (1 + [L*]/Kd*)
 
-    Returns `None` when the IC50 or the full context of either mode is missing -- in that case the
-    caller must keep reporting the IC50 verbatim and make no call. The returned Ki is tagged with
-    `derived_from` and is NEVER written into the measured `ki_nm` field.
+    Both forms assume COMPETITIVE inhibition; the caller gates on that separately.
+
+    Returns `None` when there is no usable context at all. When a context is present but cannot be
+    trusted, returns `{"refused": True, "reason": ..., "code": ...}` so the caller can state WHY
+    nothing was converted instead of silently reporting the raw IC50:
+
+      * `implausible_context` -- a parameter is outside its plausibility envelope, or the resulting
+        shift factor is absurd. Converting anyway would produce a confidently wrong number.
+      * `conversion_context_conflict` -- BOTH contexts are supplied. A record carrying enzyme AND
+        competition-binding parameters is itself evidence of a data problem (mis-entered, or two
+        experiments merged), so FigMOL refuses to pick one silently and reports what each would give.
+
+    The returned Ki is tagged with `derived_from` and is NEVER written into the measured `ki_nm`.
     """
     ic50 = _safe_float(assay.get("ic50_nm"))
     if ic50 is None or ic50 <= 0:
         return None
 
-    sub_um = _safe_float(assay.get("substrate_conc_uM") if "substrate_conc_uM" in assay else assay.get("substrate_conc_um"))
-    km_um = _safe_float(assay.get("km_uM") if "km_uM" in assay else assay.get("km_um"))
-    tracer_nm = _safe_float(assay.get("tracer_conc_nM") if "tracer_conc_nM" in assay else assay.get("tracer_conc_nm"))
-    tracer_kd_nm = _safe_float(assay.get("tracer_kd_nM") if "tracer_kd_nM" in assay else assay.get("tracer_kd_nm"))
+    sub_um = _pick_first_float(assay.get("substrate_conc_uM"), assay.get("substrate_conc_um"))
+    km_um = _pick_first_float(assay.get("km_uM"), assay.get("km_um"))
+    tracer_nm = _pick_first_float(assay.get("tracer_conc_nM"), assay.get("tracer_conc_nm"))
+    tracer_kd_nm = _pick_first_float(assay.get("tracer_kd_nM"), assay.get("tracer_kd_nm"))
 
-    mode: str | None = None
-    shift: float | None = None
-    context: dict[str, float] = {}
-    # Enzyme inhibition is checked first: when both contexts are supplied the substrate form is the
-    # one that matches an IC50 measured in a turnover assay.
-    if sub_um is not None and km_um is not None and sub_um >= 0 and km_um > 0:
-        mode = "enzyme_inhibition"
-        shift = 1.0 + (sub_um / km_um)
-        context = {"substrate_conc_uM": sub_um, "km_uM": km_um}
-    elif tracer_nm is not None and tracer_kd_nm is not None and tracer_nm >= 0 and tracer_kd_nm > 0:
-        mode = "competition_binding"
-        shift = 1.0 + (tracer_nm / tracer_kd_nm)
-        context = {"tracer_conc_nM": tracer_nm, "tracer_kd_nM": tracer_kd_nm}
-
-    if mode is None or shift is None or shift <= 0 or not math.isfinite(shift):
+    has_enzyme = sub_um is not None and km_um is not None
+    has_binding = tracer_nm is not None and tracer_kd_nm is not None
+    if not has_enzyme and not has_binding:
         return None
-    ki = ic50 / shift
-    if not math.isfinite(ki) or ki <= 0:
+
+    def _build(mode: str, numer: float, denom: float, context: dict[str, float]) -> dict[str, Any] | str:
+        checks = (
+            _implausible(*(("substrate_conc_uM", numer, _PLAUSIBLE_CONC_UM, "uM") if mode == "enzyme_inhibition" else ("tracer_conc_nM", numer, _PLAUSIBLE_CONC_NM, "nM"))),
+            _implausible(*(("km_uM", denom, _PLAUSIBLE_CONC_UM, "uM") if mode == "enzyme_inhibition" else ("tracer_kd_nM", denom, _PLAUSIBLE_CONC_NM, "nM"))),
+        )
+        bad = [c for c in checks if c]
+        if bad:
+            return "; ".join(bad)
+        shift = 1.0 + (numer / denom)
+        if not math.isfinite(shift) or shift <= 0 or shift > _PLAUSIBLE_SHIFT_FACTOR:
+            return (
+                f"the resulting Cheng-Prusoff shift factor {shift:g}x is implausible"
+                f" (above {_PLAUSIBLE_SHIFT_FACTOR:g}x); check that the two values share a consistent scale"
+            )
+        ki = ic50 / shift
+        if not math.isfinite(ki) or ki <= 0:
+            return f"the converted Ki ({ki:g} nM) is not a usable number"
+        return {
+            "ki_nm": ki,
+            "shift_factor": shift,
+            "mode": mode,
+            "derived_from": CHENG_PRUSOFF_DERIVATION,
+            "source_metric": "IC50",
+            "source_value_nm": ic50,
+            "context": context,
+        }
+
+    enzyme: dict[str, Any] | str | None = None
+    if sub_um is not None and km_um is not None:
+        enzyme = _build("enzyme_inhibition", sub_um, km_um, {"substrate_conc_uM": sub_um, "km_uM": km_um})
+    binding: dict[str, Any] | str | None = None
+    if tracer_nm is not None and tracer_kd_nm is not None:
+        binding = _build("competition_binding", tracer_nm, tracer_kd_nm, {"tracer_conc_nM": tracer_nm, "tracer_kd_nM": tracer_kd_nm})
+
+    # Both contexts present: never choose silently -- say what each would give and let a human decide.
+    if has_enzyme and has_binding:
+        def _describe(res: dict[str, Any] | str | None, label: str) -> str:
+            if isinstance(res, dict):
+                return f"{label} would give Ki~{_fmt_nm(res['ki_nm'])} nM ({_fmt_nm(res['shift_factor'])}x)"
+            return f"{label} is unusable ({res})"
+
+        return {
+            "refused": True,
+            "code": "conversion_context_conflict",
+            "reason": (
+                "This record carries BOTH an enzyme-inhibition context (substrate_conc_uM + km_uM) and a"
+                " competition-binding context (tracer_conc_nM + tracer_kd_nM), which usually means the"
+                f" fields were mis-entered or two experiments were merged. {_describe(enzyme, 'Enzyme inhibition')};"
+                f" {_describe(binding, 'competition binding')}. Remove the context that does not apply."
+            ),
+            "candidates": {
+                "enzyme_inhibition": enzyme if isinstance(enzyme, dict) else None,
+                "competition_binding": binding if isinstance(binding, dict) else None,
+            },
+        }
+
+    result = enzyme if has_enzyme else binding
+    if isinstance(result, dict):
+        return result
+    return {"refused": True, "code": "implausible_context", "reason": f"Cheng-Prusoff conversion refused: {result}"}
+
+
+def reported_interval_nm(assay: dict[str, Any]) -> tuple[float, float] | None:
+    """Read a reported confidence interval in nM, if the lab supplied one."""
+    lo = _pick_first_float(assay.get("ci_low_nm"), assay.get("ci_low_nM"), assay.get("value_ci_low_nm"))
+    hi = _pick_first_float(assay.get("ci_high_nm"), assay.get("ci_high_nM"), assay.get("value_ci_high_nm"))
+    if lo is None or hi is None or lo <= 0 or hi <= 0:
         return None
-    return {
-        "ki_nm": ki,
-        "shift_factor": shift,
-        "mode": mode,
-        "derived_from": CHENG_PRUSOFF_DERIVATION,
-        "source_metric": "IC50",
-        "source_value_nm": ic50,
-        "context": context,
-    }
+    return (lo, hi) if lo <= hi else (hi, lo)
 
 
-def _band_call(value_nm: float, threshold_nm: float, band_factor: float) -> str:
-    """Three-way banded call: `strong` / `ambiguous` / `weak` (never a single hard cut)."""
-    if value_nm <= threshold_nm:
-        return "strong"
-    if value_nm >= threshold_nm * band_factor:
-        return "weak"
-    return "ambiguous"
+def _band_call(
+    value_nm: float,
+    threshold_nm: float,
+    band_factor: float,
+    interval_nm: tuple[float, float] | None = None,
+) -> tuple[str, str | None]:
+    """Banded call as a UNION of two independent questions. Returns `(call, ambiguous_reason)`.
+
+    Two things get conflated and must not be:
+
+    1. **Measurement uncertainty** -- "is this value distinguishable from the threshold?" That is
+       answered by the error the experiment actually reported, and the correct phrasing is "does the
+       confidence interval cross the threshold?".
+    2. **Softness of the threshold itself** -- "does a 2x difference in Kd mean anything for which
+       design to push forward?" This has nothing to do with measurement error. The threshold is a
+       convention, not a physical boundary, so even a perfectly measured 105 nM against 95 nM is not
+       a meaningful distinction at a 100 nM convention line.
+
+    So the rule is a UNION, never a fallback:
+        ambiguous  iff  the reported interval crosses the threshold  OR  the value is in the soft
+        zone -- whichever is wider.
+
+    A fallback rule ("use the interval if reported, otherwise fall back to the soft zone") would
+    give labs that report no error the WIDER ambiguous band and penalise labs that report error
+    carefully with a narrower one: the sloppier the report, the harder it becomes to call a
+    candidate weak. The union removes that inversion -- reporting an interval can only ever widen
+    the ambiguous zone, never narrow it.
+    """
+    soft_high = threshold_nm * band_factor
+    ci_crosses = interval_nm is not None and interval_nm[0] <= threshold_nm <= interval_nm[1]
+    in_soft_zone = threshold_nm < value_nm < soft_high
+    if ci_crosses and in_soft_zone:
+        return "ambiguous", "ci_and_soft_zone"
+    if ci_crosses:
+        return "ambiguous", "reported_ci_crosses_threshold"
+    if in_soft_zone:
+        return "ambiguous", "soft_zone"
+    return ("strong" if value_nm <= threshold_nm else "weak"), None
 
 
 def _wet_potency_readout(
@@ -398,10 +671,11 @@ def _wet_potency_readout(
       `reported_value_nm` the value as reported (differs from `value_nm` after a conversion);
       `censored`          whether the value is an upper bound rather than a point estimate;
       `label`             metric-qualified label, never a bare number;
-      `call`              `strong` / `ambiguous` / `weak`, or `None` when nothing can be judged;
-      `status`            `assessed` / `ambiguous_band` / `threshold_undeclared` / `context_incomplete`;
+      `call`              `strong` / `ambiguous` / `weak` / `indeterminate`, or `None`;
+      `status`            see `NOT_ASSESSED_STATUSES` plus `assessed` / `assessed_functional`;
       `detail`            actionable sentence naming the MISSING INPUT, never a verdict on the candidate;
-      `threshold_nm`, `threshold_source`, `derived_from`, `conversion`.
+      `inhibition_mode`, `assumed_competitive`, `interval_nm`, `ambiguous_reason`,
+      `threshold_nm`, `threshold_source`, `derived_from`, `conversion`, `is_derived`.
     """
     if not isinstance(assay, dict):
         return None
@@ -422,9 +696,17 @@ def _wet_potency_readout(
     derived_from: str | None = None
     conversion: dict[str, Any] | None = None
     detail: str | None = None
+    interval = reported_interval_nm(assay)
 
+    conversion_refusal: dict[str, Any] | None = None
     if reported == "IC50":
         cp = cheng_prusoff_ki_nm(assay)
+        if isinstance(cp, dict) and cp.get("refused"):
+            # A context was supplied but cannot be trusted. Reporting the raw IC50 with a bare
+            # "add [S] and Km" message would be misleading, since those fields ARE present.
+            conversion_refusal = cp
+            cp = None
+            detail = str(cp_reason) if (cp_reason := conversion_refusal.get("reason")) else None
         if cp is not None:
             # Judged on the converted Ki, but the label and `reported_metric` keep the IC50 identity
             # so nothing downstream can mistake this for a measured Ki.
@@ -438,8 +720,30 @@ def _wet_potency_readout(
                 "source_metric": cp["source_metric"],
                 "source_value_nm": cp["source_value_nm"],
             }
-        else:
+            # Cheng-Prusoff divides by a constant, so a reported IC50 interval scales with it.
+            if interval is not None:
+                shift = float(cp["shift_factor"])
+                interval = (interval[0] / shift, interval[1] / shift)
+        elif conversion_refusal is None:
             detail = "Add [S] and Km (substrate_conc_uM + km_uM), or tracer and tracer Kd (tracer_conc_nM + tracer_kd_nM), to convert to Ki via Cheng-Prusoff"
+
+    # Inhibition-mode gate. This is an ADMISSION question, not a threshold question: only a
+    # competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex and
+    # therefore the same quantity as Kd. Applies to reported Ki and to Ki derived from an IC50,
+    # since Cheng-Prusoff assumes competition too.
+    inhibition_mode, mode_recognized = classify_inhibition_mode(
+        assay.get("inhibition_mode") if "inhibition_mode" in assay else assay.get("inhibition_type")
+    )
+    assumed_competitive = False
+    mode_blocks_affinity = False
+    if metric == "Ki":
+        if inhibition_mode is None:
+            # Unreported: proceed as competitive, but flag it so it can be peeled out of any
+            # statistic separately rather than silently inflating the denominator.
+            assumed_competitive = True
+            inhibition_mode = COMPETITIVE_MODE
+        elif not mode_recognized or inhibition_mode in NON_COMPARABLE_INHIBITION_MODES:
+            mode_blocks_affinity = True
 
     threshold, threshold_source = pol.threshold_for(metric)
     rel = "<=" if censored else "="
@@ -451,13 +755,30 @@ def _wet_potency_readout(
     else:
         label = f"{reported}{rel}{_fmt_nm(reported_value)} nM"
 
-    if threshold is None:
-        call = None
+    call: str | None = None
+    ambiguous_reason: str | None = None
+    if mode_blocks_affinity:
+        status = "inhibition_mode_not_comparable"
+        if mode_recognized:
+            detail = (
+                f"Reported inhibition mode is {inhibition_mode}; the quoted Ki may be the constant of the"
+                " ES complex (Ki' / alpha*Ki) rather than a dissociation constant for the free target,"
+                " so it is not comparable to Kd and its error is not quantifiable"
+            )
+        else:
+            detail = (
+                f"Inhibition mode {inhibition_mode!r} is not recognized, so competition cannot be"
+                f" verified. Report one of: {COMPETITIVE_MODE}, {', '.join(NON_COMPARABLE_INHIBITION_MODES)}"
+            )
+    elif threshold is None:
         if metric in FUNCTIONAL_METRICS:
             status = "threshold_undeclared"
-            detail = detail or f"No functional-potency criterion declared for {metric}; declare one to enable a call"
+            detail = detail or (
+                f"No functional-potency criterion declared for {metric}; declare an ec50_criterion"
+                " with value_nm, readout and cell_system to enable a call"
+            )
         elif reported == "IC50":
-            status = "context_incomplete"
+            status = str(conversion_refusal["code"]) if conversion_refusal else "context_incomplete"
         else:
             status = "threshold_undeclared"
             detail = detail or f"No threshold declared for {metric}"
@@ -472,19 +793,29 @@ def _wet_potency_readout(
             f" {_fmt_nm(threshold)} nM line; the true value may be far stronger. Report a point estimate to decide"
         )
     else:
-        call = _band_call(value, threshold, pol.ambiguous_band_factor)
+        call, ambiguous_reason = _band_call(value, threshold, pol.ambiguous_band_factor, interval)
         if call == "ambiguous":
             status = "ambiguous_band"
-            detail = (
-                f"{_fmt_nm(value)} nM sits between the {_fmt_nm(threshold)} nM line and"
-                f" {_fmt_nm(threshold * pol.ambiguous_band_factor)} nM; measured affinity repeats to only 2-3x,"
-                " so strong and weak are not distinguishable here"
-            )
+            soft_high = threshold * pol.ambiguous_band_factor
+            if ambiguous_reason == "soft_zone":
+                detail = (
+                    f"{_fmt_nm(value)} nM sits inside the soft zone between the {_fmt_nm(threshold)} nM"
+                    f" convention line and {_fmt_nm(soft_high)} nM; that line is a convention, not a physical"
+                    " boundary, so this is not a meaningful distinction"
+                )
+            elif interval is not None:
+                detail = (
+                    f"The reported interval {_fmt_nm(interval[0])}-{_fmt_nm(interval[1])} nM crosses the"
+                    f" {_fmt_nm(threshold)} nM line, so this value is not distinguishable from the threshold"
+                )
+                if ambiguous_reason == "ci_and_soft_zone":
+                    detail += f", and it also sits inside the soft zone up to {_fmt_nm(soft_high)} nM"
         elif metric in FUNCTIONAL_METRICS:
             # A declared functional criterion yields a functional call, tracked under its own status
             # so it is structurally impossible to pool EC50 into an affinity concordance rate.
             status = "assessed_functional"
-            detail = f"Judged against the declared {metric} functional criterion; excluded from dry-wet concordance"
+            scope = pol.ec50_criterion.scope_label() if pol.ec50_criterion else f"{_fmt_nm(threshold)} nM"
+            detail = f"Judged against the declared {metric} criterion {scope}; excluded from dry-wet concordance"
         else:
             status = "assessed"
 
@@ -502,6 +833,12 @@ def _wet_potency_readout(
         "threshold_source": threshold_source,
         "derived_from": derived_from,
         "conversion": conversion,
+        "is_derived": derived_from is not None,
+        "inhibition_mode": inhibition_mode if metric == "Ki" else None,
+        "assumed_competitive": assumed_competitive,
+        "interval_nm": list(interval) if interval else None,
+        "ambiguous_reason": ambiguous_reason,
+        "conversion_refusal": conversion_refusal,
         "is_functional": metric in FUNCTIONAL_METRICS,
     }
 
@@ -511,28 +848,81 @@ NOT_ASSESSED_STATUSES: tuple[str, ...] = (
     "ambiguous_band",
     "censored_above_threshold",
     "context_incomplete",
+    "conversion_context_conflict",
+    "implausible_context",
+    "inhibition_mode_not_comparable",
     "threshold_undeclared",
 )
 
+# A dry-wet pair agrees when dry and wet point the same way.
+_CONCORDANT_VALUES = ("concordant_hit", "concordant_inactive")
+_DISCORDANT_VALUES = ("dry_false_positive", "wet_surprise")
+
+
+def _concordance_rate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Agreement rate over an explicitly listed set of rows, always carrying its own `n`."""
+    agree = sum(1 for r in rows if r.get("dry_wet_concordance") in _CONCORDANT_VALUES)
+    disagree = sum(1 for r in rows if r.get("dry_wet_concordance") in _DISCORDANT_VALUES)
+    n = agree + disagree
+    return {
+        "n": n,
+        "concordant": agree,
+        "discordant": disagree,
+        "rate": (agree / n) if n else None,
+    }
+
 
 def _summarize_wet_assessment(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Count assessment outcomes so nobody computes a concordance rate on a quietly shrunken denominator."""
+    """Count assessment outcomes and report concordance at two evidence tiers.
+
+    A concordance rate is a headline number, so its denominator must be HOMOGENEOUS in evidence
+    quality. A Ki derived via Cheng-Prusoff carries the IC50 measurement error, the Km measurement
+    error, the accuracy of [S], AND the assumption that inhibition is competitive. Worse, the
+    conversion produces a SYSTEMATIC SHIFT rather than just extra noise: if one batch's [S]/Km is
+    wrong by 2x, every derived Ki in that batch moves ~2x in the SAME direction, and a subset of the
+    denominator shifting as a block can manufacture apparent agreement or apparent divergence
+    wholesale.
+
+    Excluding derived values entirely is equally wrong: it discards real information and creates a
+    selection effect, because "happens to have direct binding data" correlates with how well
+    resourced the experiment was -- a biased denominator again.
+
+    So both are reported, each with its own `n`:
+      * `concordance_rate_direct`            -- directly measured Kd/Ki. THE headline claim.
+      * `concordance_rate_including_derived` -- plus Cheng-Prusoff derived Ki. Secondary.
+    When only one number can be shown, show the direct one.
+    """
     counts = Counter(str(r.get("wet_assessment_status") or "unmeasured") for r in rows)
     not_assessed = sum(counts[s] for s in NOT_ASSESSED_STATUSES)
-    assessed = counts.get("assessed", 0)
+    assessed_rows = [r for r in rows if r.get("wet_assessment_status") == "assessed"]
+    direct_rows = [r for r in assessed_rows if not r.get("wet_affinity_is_derived")]
+    derived_rows = [r for r in assessed_rows if r.get("wet_affinity_is_derived")]
+    direct = _concordance_rate(direct_rows)
+    including = _concordance_rate(assessed_rows)
+    assumed_competitive = sum(1 for r in rows if r.get("wet_assumed_competitive"))
     return {
         "total_candidates": len(rows),
         "by_status": dict(sorted(counts.items())),
         # EC50 judged against a declared functional criterion is reported separately and is NEVER
         # pooled with Kd/Ki, so it is excluded from the concordance denominator by construction.
-        "concordance_denominator": assessed,
+        "concordance_denominator": len(assessed_rows),
+        "concordance_rate_direct": direct,
+        "concordance_rate_including_derived": including,
+        "headline_rate_key": "concordance_rate_direct",
+        "direct_count": len(direct_rows),
+        "derived_count": len(derived_rows),
+        "assumed_competitive_count": assumed_competitive,
         "functional_only_count": counts.get("assessed_functional", 0),
         "not_assessed_count": not_assessed,
+        "mode_blocked_count": counts.get("inhibition_mode_not_comparable", 0),
         "gated_count": counts.get("gated", 0),
         "unmeasured_count": counts.get("unmeasured", 0),
         "disclosure": (
-            f"{not_assessed} candidate(s) were not assessed for lack of a declared threshold or assay context; "
-            f"dry-wet concordance rates must use a denominator of {assessed}, not {len(rows)}."
+            f"{not_assessed} candidate(s) were not assessed for lack of a declared threshold, assay context "
+            f"or a comparable inhibition mode. Headline dry-wet concordance uses directly measured Kd/Ki only "
+            f"(n={direct['n']}); including Cheng-Prusoff derived Ki gives n={including['n']} "
+            f"({len(derived_rows)} derived, {assumed_competitive} assumed competitive). "
+            "Any figure or caption showing these must state the split."
         ),
     }
 
@@ -1211,19 +1601,21 @@ def triage_folder(
     epitope_jaccard_threshold: float = 0.45,
     ledger_path: Path | None = None,
     affinity_threshold_nm: float | None = None,
-    functional_threshold_nm: float | None = None,
+    ec50_criterion: dict[str, Any] | None = None,
     ambiguous_band_factor: float | None = None,
 ) -> dict[str, Any]:
     """Scan a heterogeneous folder of Boltz-2/BoltzGen/RFD3/BindCraft/Chai-1/Protenix-v1/AF3/PDB complexes.
 
-    `affinity_threshold_nm` overrides the declared project convention for Kd / Ki (and for Ki derived
-    from IC50) for this project or batch; `functional_threshold_nm` declares an EC50 criterion, which
-    is absent by default. Both are written back into every row and into `result["wet_potency_policy"]`
-    so any downstream figure can state which line it used.
+    `affinity_threshold_nm` overrides the one declared convention for Kd / Ki (and for Ki derived from
+    IC50) for this project or batch. `ec50_criterion` declares a SCOPED EC50 criterion
+    (`{"value_nm": ..., "readout": ..., "cell_system": ...}`); there is deliberately no default, and a
+    bare number is rejected. `ambiguous_band_factor` sets the soft-zone width (default 10x; 3x is the
+    defensible floor). All three are written back into every row and into
+    `result["wet_potency_policy"]` so any downstream figure can state which lines it used.
     """
     policy = WetPotencyPolicy.resolve(
         affinity_threshold_nm=affinity_threshold_nm,
-        functional_threshold_nm=functional_threshold_nm,
+        ec50_criterion=ec50_criterion,
         ambiguous_band_factor=ambiguous_band_factor,
     )
     base = Path(folder).expanduser().resolve()
@@ -1381,6 +1773,14 @@ def triage_folder(
                     a_meta.get("tracer_conc_nM"), a_meta.get("tracer_conc_nm")
                 ),
                 "tracer_kd_nM": _pick_first_float(a_meta.get("tracer_kd_nM"), a_meta.get("tracer_kd_nm")),
+                # Admission gate for Ki, kept per record so it is auditable (see
+                # `classify_inhibition_mode`). Unreported stays None and becomes `assumed_competitive`.
+                "inhibition_mode": (
+                    str(a_meta.get("inhibition_mode") or a_meta.get("inhibition_type") or "").strip()[:32] or None
+                ),
+                # Reported confidence interval, one half of the ambiguous-band union.
+                "ci_low_nm": _assay_number(a_meta, "ci_low_nm", "ci_low_nM", "value_ci_low_nm"),
+                "ci_high_nm": _assay_number(a_meta, "ci_high_nm", "ci_high_nM", "value_ci_high_nm"),
             }
 
             affinity_metric: str | None = None
@@ -1564,6 +1964,15 @@ def triage_folder(
         row["wet_potency_threshold_source"] = wet_readout["threshold_source"] if wet_readout else None
         row["wet_affinity_derived_from"] = wet_readout["derived_from"] if wet_readout else None
         row["wet_affinity_conversion"] = wet_readout["conversion"] if wet_readout else None
+        # Derived Ki is kept countable so it can be reported at its own evidence tier and never
+        # silently pooled into the headline concordance rate.
+        row["wet_affinity_is_derived"] = bool(wet_readout["is_derived"]) if wet_readout else False
+        row["wet_inhibition_mode"] = wet_readout["inhibition_mode"] if wet_readout else None
+        row["wet_assumed_competitive"] = bool(wet_readout["assumed_competitive"]) if wet_readout else False
+        row["wet_affinity_ci_low_nm"] = wet_readout["interval_nm"][0] if (wet_readout and wet_readout["interval_nm"]) else None
+        row["wet_affinity_ci_high_nm"] = wet_readout["interval_nm"][1] if (wet_readout and wet_readout["interval_nm"]) else None
+        row["wet_ambiguous_reason"] = wet_readout["ambiguous_reason"] if wet_readout else None
+        row["wet_conversion_refusal"] = wet_readout["conversion_refusal"] if wet_readout else None
         row["functional_potency_call"] = None
 
         # `dry_wet_concordance` carries ONLY statements about the candidate. Anything FigMOL cannot
@@ -1879,9 +2288,12 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "assay_plate", "assay_well", "assay_affinity_metric", "assay_affinity_censored",
         "wet_affinity_metric", "wet_affinity_reported_metric", "wet_affinity_value_nm",
         "wet_affinity_reported_value_nm", "wet_affinity_label", "wet_affinity_derived_from",
-        "wet_potency_call", "functional_potency_call",
+        "wet_potency_call", "functional_potency_call", "wet_ambiguous_reason",
+        "wet_affinity_is_derived", "wet_inhibition_mode", "wet_assumed_competitive",
+        "wet_affinity_ci_low_nm", "wet_affinity_ci_high_nm", "wet_conversion_refusal_code",
         "wet_potency_threshold_nm", "wet_potency_threshold_source",
         "assay_substrate_conc_uM", "assay_km_uM", "assay_tracer_conc_nM", "assay_tracer_kd_nM",
+        "assay_inhibition_mode",
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
         "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
         "assay_status", "assay_note",
@@ -1895,6 +2307,8 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         out_r = dict(row)
         out_r["pb_failed_checks"] = ";".join(_safe_str_list(row.get("pb_failed_checks")))
         out_r["veto_reasons"] = ";".join(_safe_str_list(row.get("veto_reasons")))
+        refusal = row.get("wet_conversion_refusal")
+        out_r["wet_conversion_refusal_code"] = refusal.get("code") if isinstance(refusal, dict) else None
         af = row.get("assay_feedback")
         if isinstance(af, dict):
             out_r["assay_plate"] = af.get("plate")
@@ -1905,6 +2319,7 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
             out_r["assay_km_uM"] = af.get("km_uM")
             out_r["assay_tracer_conc_nM"] = af.get("tracer_conc_nM")
             out_r["assay_tracer_kd_nM"] = af.get("tracer_kd_nM")
+            out_r["assay_inhibition_mode"] = af.get("inhibition_mode")
             out_r["assay_kd_nm"] = af.get("kd_nm")
             out_r["assay_kd_upper_bound_nm"] = af.get("kd_nm_upper_bound")
             out_r["assay_ic50_nm"] = af.get("ic50_nm")

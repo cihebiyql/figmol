@@ -58,32 +58,103 @@ Every row records the line it was judged against, so no figure is ever ambiguous
 The whole policy is echoed once per scan in `result["wet_potency_policy"]`, and both fields are
 exported as CSV columns.
 
-### Known residual
+### Kd and Ki share this line — and that is correct, not an approximation
 
-`Kd` and `Ki` share one line. They are both equilibrium constants, but `Ki` also depends on the
-inhibition mode, so treating them as numerically interchangeable is an approximation we are making
-knowingly. Splitting them needs a project-owner decision, not a code change — the policy object
-already has room for a separate `Ki` entry if that decision is ever made.
+An earlier draft of this document called the shared line "a knowingly made approximation". **That
+was wrong and has been retracted.** For a competitive inhibitor, Ki *is* the dissociation constant
+of the inhibitor–target complex: the inhibitor binds at the substrate site, and its Ki for the free
+enzyme is by definition the Kd of that inhibitor. They are the same thermodynamic quantity. Giving
+Ki a different number would assert that "strong binding" means something different for Ki than for
+Kd, and that proposition is false.
 
-## The grey band
+What genuinely differs is the **error budget**, not the central quantity. A Ki arrives by a dirtier
+route — the inhibition mode must be correctly identified, Km must be accurate, and a Cheng-Prusoff
+conversion drags in the errors of [S] and Km as well — so its confidence interval is wider while its
+centre is unchanged. The right places to express "wider interval" are the ambiguous band and the
+direct-vs-derived concordance split. Not the threshold.
 
-A single hard cut is wrong *independently of its value*: measured `Kd` reproducibility across
-batches and labs is typically 2–3×, so 95 nM and 105 nM are experimentally indistinguishable.
-Calls are banded:
+### Why `ki_threshold_nm` is deliberately left empty
+
+`WetPotencyPolicy.ki_threshold_nm` exists and is always `None`. It is kept precisely so that this
+question stays answered instead of being re-opened every few releases, and **its emptiness is the
+answer, not a gap waiting to be filled.** The policy dict echoes it back as `null` together with
+`ki_threshold_note` explaining why. Do not fill it in.
+
+### The real gate for Ki is the inhibition mode
+
+This is an **admission** question, not a threshold question.
+
+| Reported `inhibition_mode` | Behaviour |
+| --- | --- |
+| `competitive` (incl. `ATP-competitive`, `substrate competitive`) | Admitted to the affinity channel normally. |
+| `non_competitive` / `uncompetitive` / `mixed` | **Refused.** Status `inhibition_mode_not_comparable`. |
+| Not reported | Admitted, but flagged `assumed_competitive` so it can be peeled out of any statistic. |
+| Reported but unrecognized | Refused — "reported but unverifiable" is not the same as "unreported". |
+
+For the refused modes the quoted "Ki" may be the constant of the ES complex (`Ki′` / `αKi`) rather
+than a dissociation constant for the free target. It is not comparable to Kd and its error is not
+quantifiable, so no amount of threshold tuning fixes it. The gate applies to a Cheng-Prusoff derived
+Ki too, since that conversion also assumes competition.
+
+### Exception worth recording: physiological competitors
+
+When the design goal is occupancy **in the presence of a physiological competitor**, the practical
+meanings of Kd and Ki diverge. ATP-competitive kinase inhibitors are the standard case:
+intracellular [ATP] of 1–5 mM is far above Km_ATP, so a 100 nM Ki corresponds to much weaker
+apparent cellular potency. This is a **project-level** consideration and is handled by overriding
+the single `affinity_threshold_nm`, never by globally splitting Ki from Kd.
+
+## The ambiguous band is a union, not a fallback
+
+Two different questions get conflated here and must be kept apart:
+
+1. **Measurement uncertainty** — "is this value distinguishable from the threshold?" That is
+   answered by the error the experiment actually reported, and the correct phrasing is *does the
+   confidence interval cross the threshold?*
+2. **Softness of the threshold itself** — "does a 2× difference in Kd mean anything for which design
+   to push forward?" This has nothing to do with measurement error. The threshold is a convention,
+   not a physical boundary, so **even a perfectly measured 105 nM against 95 nM is not a meaningful
+   distinction** at a 100 nM convention line.
+
+So the rule is a **union**:
+
+> `ambiguous` **iff** the reported interval crosses the threshold **or** the value falls inside the
+> soft zone — whichever is wider.
 
 | Condition | `wet_potency_call` |
 | --- | --- |
-| `value <= threshold` | `strong` |
-| `threshold < value < threshold * AMBIGUOUS_BAND_FACTOR` (default 10×) | `ambiguous` |
-| `value >= threshold * AMBIGUOUS_BAND_FACTOR` | `weak` |
+| `value <= threshold` and no interval crossing | `strong` |
+| interval crosses the threshold, **or** `threshold < value < threshold * factor` | `ambiguous` |
+| `value >= threshold * factor` and no interval crossing | `weak` |
 | censored upper bound above the threshold | `indeterminate` |
 
-`ambiguous` and `indeterminate` are **not verdicts**: they do not produce a `dry_wet_concordance`
-value and they do not enter the concordance denominator.
+`wet_ambiguous_reason` records which arm fired: `soft_zone`, `reported_ci_crosses_threshold`, or
+`ci_and_soft_zone`.
 
-`Kd <= 1000 nM` deserves special mention. An upper bound above the line says nothing at all — it is
-equally consistent with 0.1 nM — so it yields `indeterminate`, never `weak`, and never
-`dry_false_positive`.
+### Why not a fallback
+
+A fallback rule — "use the reported interval if there is one, otherwise fall back to a 10× soft
+zone" — hands labs that report **no** error the *wider* ambiguous band and penalises labs that
+report error carefully with a *narrower* one. The sloppier the report, the harder it becomes to call
+a candidate weak. That incentive is backwards. Under the union, reporting an interval can only ever
+widen the ambiguous zone, never narrow it, and the inversion disappears.
+
+### The soft-zone width
+
+`AMBIGUOUS_BAND_FACTOR` defaults to **10×**. That number is a **judgement call, not a derived
+quantity**. The defensible floor is **3×** (`AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR`), the commonly
+cited order of magnitude for cross-platform / cross-lab Kd reproducibility, for projects that want
+to be more decisive.
+
+What matters is not whether the answer is 10 or 3: it is that this bound **exists, has a name, can
+be overridden, and is written back into the output** — exactly the requirements placed on the
+threshold itself. `triage_folder(ambiguous_band_factor=3.0)` records
+`ambiguous_band_source: "user"`.
+
+### Reporting an interval
+
+Put `ci_low_nm` / `ci_high_nm` on the AssayLink record. For a converted IC50 the interval is scaled
+by the same Cheng-Prusoff shift factor as the point estimate.
 
 ## Cheng-Prusoff: making IC50 judgeable
 
@@ -135,11 +206,53 @@ There is **no conversion formula** between EC50 and affinity. Receptor reserve, 
 amplification, intrinsic activity and permeability each sit in between, and each is an unknown.
 
 - EC50 never enters the affinity channel, even when a full Cheng-Prusoff context is attached.
-- With `functional_threshold_nm` declared, EC50 gets a call in `functional_potency_call` — a
-  separate field from `wet_potency_call`, which stays `null` for EC50 by construction.
-- EC50 **never** contributes to `dry_wet_concordance` and is excluded from
-  `wet_assessment_summary["concordance_denominator"]`, so it can never be pooled with Kd/Ki in a
-  concordance rate.
+- With a criterion declared, EC50 gets a call in `functional_potency_call` — a separate field from
+  `wet_potency_call`, which stays `null` for EC50 by construction.
+- EC50 **never** contributes to `dry_wet_concordance` and is excluded from the concordance
+  denominator, so it can never be pooled with Kd/Ki in a concordance rate.
+
+### A declaration must carry its own scope
+
+There is deliberately **no default EC50 value of any kind**. This whole review round started because
+an unsourced `100` was inherited across three releases; shipping a default EC50 number would simply
+manufacture the next inherited constant.
+
+But requiring a declaration creates friction, and friction tempts people to type any number just to
+stop the UI saying "not assessed". The answer is not to relax the requirement — it is to make a
+declaration **carry its own scope**:
+
+```python
+triage_folder(folder, ec50_criterion={
+    "value_nm": 50.0,
+    "readout": "cAMP accumulation",
+    "cell_system": "HEK293-GPCR",
+})
+```
+
+| Field | Required | Why |
+| --- | --- | --- |
+| `value_nm` | yes | The criterion itself. |
+| `readout` | yes | Which functional readout it was set for. |
+| `cell_system` | yes | Which cell system it was set in. |
+
+A bare number is **rejected** with a message telling you what to pass instead. Any missing or blank
+field is rejected by name. This both discourages careless reuse and makes figure captions
+self-describing — the scope travels with the number into `wet_potency_policy.ec50_criterion` and
+into each row's `wet_assessment_detail`.
+
+### Explicitly forbidden: "soft defaults"
+
+Do **not** add hedged pseudo-criteria such as flagging `EC50 > 10 µM` as *"probably inactive in most
+functional contexts"*. That is still an undeclared criterion, only reworded. FigMOL emits no call at
+any magnitude without a declaration, and the detail text contains no "probably" / "likely" /
+"presumed" hedging. There is a regression test asserting exactly this.
+
+### Exception worth recording: antimicrobial MIC breakpoints
+
+EUCAST / CLSI breakpoints *are* a published standard — but they are **MIC, not EC50**, and the
+breakpoints are defined per organism and must cite both the standard and the species. That is not a
+counter-example to the rule; it proves it. Any default must carry its scope, and once it carries its
+scope it is a declaration, not a default.
 
 ## Reporting rules
 
@@ -156,7 +269,10 @@ are facts about the molecule.
 | `assessed_functional` | EC50 judged against a declared criterion; excluded from concordance. |
 | `context_incomplete` | IC50 without Cheng-Prusoff context — **fixable by adding fields**. |
 | `threshold_undeclared` | EC50 with no declared functional criterion. |
-| `ambiguous_band` | Inside the grey band; not experimentally distinguishable. |
+| `ambiguous_band` | Interval crosses the threshold, or the value is in the soft zone. |
+| `implausible_context` | Conversion parameters fail the plausibility check — nothing was converted. |
+| `conversion_context_conflict` | Both conversion contexts supplied; a human must pick one. |
+| `inhibition_mode_not_comparable` | Reported mode is non/un/mixed-competitive, or unrecognized. |
 | `censored_above_threshold` | Only an upper bound, above the line. |
 | `gated` | Assay QC/FDR or PoseBusters gate fired. |
 | `unmeasured` | No wet value reported. |
@@ -181,8 +297,78 @@ or tracer and tracer Kd (`tracer_conc_nM` + `tracer_kd_nM`), to convert to Ki vi
   (`已判定 1/5 · 4 个因缺阈值或实验上下文未判定`), because a concordance rate computed on a quietly
   shrunken denominator is worse than no rate at all.
 
-## Open questions for the project owner
+## Concordance is reported at two evidence tiers
 
-1. Should `Ki` have its own line, separate from `Kd`?
-2. Should any `EC50` functional criterion be declared by default for particular campaigns?
-3. Is 10× the right width for the ambiguous band, or should it track per-assay reported error?
+A concordance rate is a headline number, so **its denominator must be homogeneous in evidence
+quality** or the number means nothing.
+
+A Cheng-Prusoff derived Ki carries the IC50 measurement error, the Km measurement error, the
+accuracy of [S], **and** the assumption that inhibition is competitive. Worse, the conversion
+produces a **systematic shift, not just extra noise**: if one batch's [S]/Km is wrong by 2×, every
+derived Ki in that batch moves ~2× in the *same* direction, and a subset of the denominator shifting
+as a block can manufacture apparent agreement or apparent divergence wholesale.
+
+Excluding derived values entirely is equally wrong: it discards real information and creates a
+selection effect, because "happens to have direct binding data" correlates with how well resourced
+the experiment was — a biased denominator again.
+
+So both are reported, each with its own `n`:
+
+| Key | Denominator | Status |
+| --- | --- | --- |
+| `concordance_rate_direct` | directly measured Kd / Ki | **The headline claim.** |
+| `concordance_rate_including_derived` | plus Cheng-Prusoff derived Ki | Secondary. |
+
+Each is `{n, concordant, discordant, rate}`. `headline_rate_key` names the first one.
+
+- **When only one number can be shown, show the direct one.** The UI enforces this via
+  `headlineConcordance()`.
+- Every derived row keeps its conversion inputs ([S], Km, tracer concentration, tracer Kd) so the
+  conversion can be audited and re-corrected later.
+- Rows whose inhibition mode was not reported additionally carry `assumed_competitive`, counted in
+  `assumed_competitive_count`, so they can be peeled out separately.
+- **If these numbers reach a figure or a paper, the caption must state the split.**
+
+The design that makes this possible — leaving the measured `ki_nm` empty and tagging only the
+derived value with `derived_from` — is deliberate. Do not change it.
+
+## Conversion sanity checks
+
+A conversion that cannot be sanity-checked is not performed. `Km = 1e-9 µM` once produced
+`Ki = 1.25e-8 nM` and sailed through as `strong`; plausibility envelopes now stop that.
+
+| Check | Envelope |
+| --- | --- |
+| `substrate_conc_uM`, `km_uM` | 1e-3 .. 1e5 µM |
+| `tracer_conc_nM`, `tracer_kd_nM` | 1e-3 .. 1e8 nM |
+| resulting shift factor | ≤ 1e4× |
+
+On failure: status `implausible_context`, no conversion, and a reason naming the offending
+parameter. **The default direction is deliberate — when in doubt, do not convert.**
+
+### Both contexts supplied
+
+A record carrying enzyme-inhibition *and* competition-binding parameters is itself evidence of a
+data problem (mis-entered fields, or two experiments merged). FigMOL does **not** silently pick one.
+It emits `conversion_context_conflict` and states what each context would have given, so the
+discrepancy is visible and a human decides.
+
+## Overrides fail loudly
+
+An override that is supplied but unparseable (`nan`, `"abc"`, `""`, `inf`) raises. It is never
+swallowed, and in particular a failed override is **never** recorded as `source: "default"` — that
+would tell the user the project convention was applied when their value had in fact been dropped.
+Omitting a parameter entirely is the only way to ask for the default.
+
+## Settled questions
+
+These were open in an earlier revision and have since been ruled on. Recorded so they are not
+re-litigated:
+
+1. **Should Ki have its own line, separate from Kd?** No. They are the same thermodynamic quantity
+   for a competitive inhibitor. The gate is the inhibition mode; `ki_threshold_nm` stays empty.
+2. **Should any EC50 criterion be declared by default?** No — always an explicit, scoped
+   declaration. No soft defaults either.
+3. **Is 10× the right ambiguous-band width?** 10× is a judgement call and stays the default; 3× is
+   the documented defensible floor. The band is a union of the reported interval and the soft zone,
+   never a fallback between them.

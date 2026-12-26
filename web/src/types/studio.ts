@@ -177,6 +177,17 @@ export interface TriageCandidate {
    * band, `indeterminate` = censored upper bound above the line. `null` = nothing judgeable.
    */
   wet_potency_call?: 'strong' | 'weak' | 'ambiguous' | 'indeterminate' | null;
+  /** Why the value is ambiguous. The band is a UNION of the two tests, never a fallback. */
+  wet_ambiguous_reason?: 'soft_zone' | 'reported_ci_crosses_threshold' | 'ci_and_soft_zone' | null;
+  /** Cheng-Prusoff derived Ki -- counted at its own evidence tier, never pooled into the headline. */
+  wet_affinity_is_derived?: boolean | null;
+  wet_affinity_ci_low_nm?: number | null;
+  wet_affinity_ci_high_nm?: number | null;
+  /** Only a competitive inhibitor's Ki is the same quantity as Kd. Admission gate, not a threshold. */
+  wet_inhibition_mode?: string | null;
+  /** Mode was not reported and competition was assumed; peelable from any statistic. */
+  wet_assumed_competitive?: boolean | null;
+  wet_conversion_refusal?: { code: string; reason: string; candidates?: Record<string, unknown> } | null;
   /** EC50 call against a declared functional criterion. Never pooled into dry-wet concordance. */
   functional_potency_call?: 'strong' | 'weak' | 'ambiguous' | null;
   wet_potency_threshold_nm?: number | null;
@@ -191,6 +202,9 @@ export interface TriageCandidate {
     | 'ambiguous_band'
     | 'censored_above_threshold'
     | 'context_incomplete'
+    | 'conversion_context_conflict'
+    | 'implausible_context'
+    | 'inhibition_mode_not_comparable'
     | 'threshold_undeclared'
     | 'gated'
     | 'unmeasured'
@@ -226,6 +240,13 @@ export interface TriageCandidate {
   ifp: Record<string, string[]>;
 }
 
+export interface ConcordanceRate {
+  n: number;
+  concordant: number;
+  discordant: number;
+  rate: number | null;
+}
+
 export interface TriageResponse {
   folder: string;
   scanned_count: number;
@@ -245,10 +266,18 @@ export interface TriageResponse {
     affinity_threshold_source: 'default' | 'user';
     affinity_threshold_basis: string;
     affinity_threshold_applies_to: string[];
+    /** Always null, deliberately: Kd and Ki are the same quantity for a competitive inhibitor. */
+    ki_threshold_nm: null;
+    ki_threshold_note: string;
+    /** A declared EC50 criterion always carries its scope; there is no default. */
+    ec50_criterion: { value_nm: number; readout: string; cell_system: string } | null;
     functional_threshold_nm: number | null;
     functional_threshold_source: 'user' | 'undeclared';
     functional_threshold_applies_to: string[];
     ambiguous_band_factor: number;
+    ambiguous_band_source: 'default' | 'user';
+    ambiguous_band_defensible_floor: number;
+    ambiguous_band_rule: string;
     ic50_conversion: string;
   };
   /** Explicit denominator disclosure so nobody computes a rate on a quietly shrunken set. */
@@ -256,8 +285,17 @@ export interface TriageResponse {
     total_candidates: number;
     by_status: Record<string, number>;
     concordance_denominator: number;
+    /** THE headline claim: directly measured Kd/Ki only. */
+    concordance_rate_direct: ConcordanceRate;
+    /** Secondary: plus Cheng-Prusoff derived Ki. Never shown alone. */
+    concordance_rate_including_derived: ConcordanceRate;
+    headline_rate_key: 'concordance_rate_direct';
+    direct_count: number;
+    derived_count: number;
+    assumed_competitive_count: number;
     functional_only_count: number;
     not_assessed_count: number;
+    mode_blocked_count: number;
     gated_count: number;
     unmeasured_count: number;
     disclosure: string;
