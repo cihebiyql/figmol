@@ -55,6 +55,12 @@ const CONCORDANCE_META: Record<string, { zh: string; en: string; rank: number; t
   assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', rank: 5, tone: 'danger' },
   // Two equally-strong records contradicted each other: no measurement was published for this pose.
   assay_identity_ambiguous: { zh: '实验身份存疑', en: 'Assay Ambiguous', rank: 5, tone: 'danger' },
+  // Calls resting on a censored bound (slow dissociation): real, but a tier of their own so they never
+  // inflate the headline concordance rate.
+  concordant_hit_censored: { zh: '干湿一致（删失界）', en: 'Hit (censored)', rank: 0.5, tone: 'ok' },
+  wet_surprise_censored: { zh: '湿实验惊喜（删失界）', en: 'Wet Hit (censored)', rank: 1.5, tone: 'special' },
+  // Measured and published, but the tool declines to conclude. NOT the same as never assayed.
+  wet_potency_ambiguous: { zh: '效价未定（已测）', en: 'Potency Unknown', rank: 2.5, tone: 'warn' },
   unpaired: { zh: '未配对', en: 'Unpaired', rank: 6, tone: 'muted' },
 };
 
@@ -72,8 +78,42 @@ function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
     Boolean(af.qc_status && af.qc_status.trim()) ||
     Boolean(af.qc_alarms && af.qc_alarms.length > 0) ||
     Boolean(af.assay_identity_status) ||
-    Boolean(af.assay_conflicts && af.assay_conflicts.length > 0)
+    Boolean(af.assay_conflicts && af.assay_conflicts.length > 0) ||
+    // Evidence we declined to USE is still evidence, and must not render as "never tested".
+    (af.reported_kinetic_kd_nm != null && Number.isFinite(af.reported_kinetic_kd_nm)) ||
+    Boolean(af.unreadable_status_tokens && af.unreadable_status_tokens.length > 0)
   );
+}
+
+/** Explain, in the row, why a measured number is not being used as a potency call. */
+function affinityCaveat(
+  af: NonNullable<TriageCandidate['assay_feedback']>,
+  lang: 'zh' | 'en',
+): { label: string; title: string; tone: 'warn' | 'ok' } | null {
+  if (af.affinity_censored && af.censor_reason) {
+    return {
+      tone: 'ok',
+      label:
+        lang === 'zh'
+          ? `Kd ≤ ${fmtNm(af.kd_nm_upper_bound ?? 0)}（解离过慢，上界）`
+          : `Kd ≤ ${fmtNm(af.kd_nm_upper_bound ?? 0)} (slow off-rate, bound)`,
+      title:
+        lang === 'zh'
+          ? `${af.censor_reason}：拟合出的 k_off 是上界，因此动力学 Kd 是真实 Kd 的上界——至少这么紧，可能更紧。报告值 ${af.reported_kinetic_kd_nm ?? '-'} nM。`
+          : `${af.censor_reason}: the fitted k_off is an upper bound, so the kinetic Kd bounds the true Kd from above - at least this tight, possibly tighter. Reported ${af.reported_kinetic_kd_nm ?? '-'} nM.`,
+    };
+  }
+  if (af.affinity_unavailable_kinetic) {
+    return {
+      tone: 'warn',
+      label:
+        lang === 'zh'
+          ? `动力学 Kd 不可用（报告 ${af.reported_kinetic_kd_nm ?? '-'} nM）`
+          : `Kinetic Kd unusable (reported ${af.reported_kinetic_kd_nm ?? '-'} nM)`,
+      title: af.affinity_unavailable_reason ?? '',
+    };
+  }
+  return null;
 }
 
 /** Human-readable account of an unresolved assay identity, with both candidate values and sources. */
@@ -845,7 +885,20 @@ export function BatchTriageDrawer({
                         {c.name}
                       </span>
                       {c.is_pareto_optimal && (
-                        <span className="px-1 py-0.5 rounded bg-[var(--fm-accent)] text-white text-[9px] font-bold shrink-0">
+                        <span
+                          title={
+                            c.assay_feedback?.qc_pass === false
+                              ? lang === 'zh'
+                                ? 'Pareto 前沿只由干端指标（composite/ΔSASA/冲突）决定，不含湿实验 QC——这一行的实验 QC 未通过'
+                                : 'The Pareto frontier is computed from dry metrics only (composite/ΔSASA/clashes) and ignores wet-lab QC - this row FAILED assay QC'
+                              : undefined
+                          }
+                          className={`px-1 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                            c.assay_feedback?.qc_pass === false
+                              ? 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] line-through'
+                              : 'bg-[var(--fm-accent)] text-white'
+                          }`}
+                        >
                           Pareto
                         </span>
                       )}
@@ -989,6 +1042,45 @@ export function BatchTriageDrawer({
                           <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
                             {wetAff ? wetAff.label : 'Kd/IC50 N/A'}
                           </span>
+                          {c.assay_feedback.affinity_range_nm && (
+                            <span
+                              data-testid={`triage-assay-range-${c.name}`}
+                              title={
+                                lang === 'zh'
+                                  ? `${c.assay_feedback.replicate_n ?? 2} 次重复，发布区间而非挑选其一；槽位里的单值是几何均值`
+                                  : `${c.assay_feedback.replicate_n ?? 2} replicates; the interval is published rather than one value selected (slot value is the geometric mean)`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold"
+                            >
+                              {fmtNm(c.assay_feedback.affinity_range_nm[0])}–{fmtNm(c.assay_feedback.affinity_range_nm[1])}
+                            </span>
+                          )}
+                          {(() => {
+                            const caveat = affinityCaveat(c.assay_feedback!, lang);
+                            return caveat ? (
+                              <span
+                                data-testid={`triage-assay-caveat-${c.name}`}
+                                title={caveat.title}
+                                className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(caveat.tone)}`}
+                              >
+                                {caveat.label}
+                              </span>
+                            ) : null;
+                          })()}
+                          {(c.assay_feedback.unreadable_status_tokens ?? []).length > 0 && (
+                            <span
+                              data-testid={`triage-assay-unreadable-${c.name}`}
+                              title={
+                                (lang === 'zh'
+                                  ? '实验室给出的判定词本工具无法识别，已原样保留，结论按未知处理：'
+                                  : 'The lab gave a verdict this tool cannot classify; kept verbatim, conclusion left unknown: ') +
+                                (c.assay_feedback.unreadable_status_tokens ?? []).join(', ')
+                              }
+                              className={`px-1.5 py-0.5 rounded font-bold ${toneBadgeClass('warn')}`}
+                            >
+                              {lang === 'zh' ? '判定词无法识别' : 'Verdict unreadable'}
+                            </span>
+                          )}
                           {c.assay_feedback.assay_identity_status && (
                             <span
                               data-testid={`triage-assay-ambiguous-${c.name}`}

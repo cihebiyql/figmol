@@ -152,6 +152,26 @@ export interface TriageCandidate {
     fdr_pass?: boolean | null;
     qc_alarms?: string[];
     assay_note?: string | null;
+    /** Provenance: an unresolvable off-rate invalidates the kinetic route to a Kd, not the steady-state one. */
+    kd_method?: 'kinetic' | 'steady_state' | 'equilibrium' | 'unreported' | null;
+    k_off_status?: 'resolved' | 'below_limit' | 'drift' | 'no_convergence' | 'unreported' | null;
+    censor_reason?: string | null;
+    /** The lab's own number, kept even when the tool declines to use it. Never deleted. */
+    reported_kinetic_kd_nm?: number | null;
+    affinity_unavailable_kinetic?: boolean;
+    affinity_unavailable_reason?: string | null;
+    /** Replicate intervals: both measurements, published rather than reduced to a pick. */
+    kd_nm_range?: [number, number] | null;
+    ic50_nm_range?: [number, number] | null;
+    ec50_nm_range?: [number, number] | null;
+    ki_nm_range?: [number, number] | null;
+    affinity_range_nm?: [number, number] | null;
+    replicate_n?: number;
+    replicate_disagreement?: boolean;
+    /** The TOOL's own potency conclusion. `unknown` is a first-class answer, not a fallback to weak. */
+    wet_strength_call?: 'strong' | 'strong_censored' | 'weak' | 'unknown' | null;
+    /** Verdict words the lab gave that the tool could not classify, preserved verbatim. */
+    unreadable_status_tokens?: string[];
     /** How this pose/measurement pairing was established. */
     match_tier?: 'rel_path' | 'rel_path_noext' | 'dir_scoped' | 'bare_stem' | null;
     overlay_match_tier?: string | null;
@@ -185,7 +205,11 @@ export interface TriageCandidate {
     | 'dry_pose_fail'
     | 'assay_qc_fail'
     | 'assay_identity_ambiguous'
+    | 'concordant_hit_censored'
+    | 'wet_surprise_censored'
+    | 'wet_potency_ambiguous'
     | 'unpaired';
+  wet_strength_call?: string | null;
   /** A wet-lab record existed but was refused for want of path evidence (bare stem only). */
   assay_identity_rejected?: string | null;
   assay_identity_rejected_source?: string | null;

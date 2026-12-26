@@ -18,12 +18,14 @@ disagree. The governing rules, all reviewer-mandated:
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 
 import pytest
 
 from figmol.science.batch_triage import (
+    ASSAY_AFFINITY_UNAVAILABLE_KINETIC,
     ASSAY_BARE_STEM_REJECTED,
     ASSAY_IDENTITY_AMBIGUOUS,
     ASSAY_IDENTITY_FIELD_DIVERGENCE,
@@ -180,23 +182,82 @@ def test_bookkeeping_only_differences_are_not_conflicts(tmp_path: Path):
     assert ASSAY_IDENTITY_AMBIGUOUS not in fb["qc_alarms"]
 
 
-def test_within_replicate_spread_is_flagged_not_averaged(tmp_path: Path):
-    """A sub-2x Kd spread is two reports of one measurement: keep a value, flag it, never average."""
+def test_replicate_spread_publishes_an_interval_instead_of_picking(tmp_path: Path):
+    """Two replicates inside the window publish a RANGE. No selection, no arithmetic mean, no extremum.
+
+    Picking the weaker value was a systematic bias toward weak affinity -- for a method whose claim is
+    dry/wet concordance, a bias aimed at its own conclusion -- and a result-dependent selection rule.
+    """
     tdir = tmp_path / "replicate"
     _one_candidate(tdir)
     _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=1.0)
     _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=1.8)
 
     fb = _feedback(tdir)
-    assert fb["kd_nm"] in (1.0, 1.8), "replicate spread was resolved into a value from neither record"
-    assert fb["kd_nm"] != 1.4, "replicate values were silently averaged"
+    # The published contract is the interval: both measurements, in order, with a replicate count.
+    assert fb["kd_nm_range"] == [1.0, 1.8], fb["kd_nm_range"]
+    assert fb["affinity_range_nm"] == [1.0, 1.8]
+    assert fb["replicate_n"] == 2
+    assert fb["replicate_disagreement"] is True
+    # The single-value slot is the GEOMETRIC mean (arithmetic mean 1.4 over-weights the weak replicate;
+    # either extremum is a selection rule).
+    assert fb["kd_nm"] == pytest.approx(math.sqrt(1.0 * 1.8)), fb["kd_nm"]
+    assert fb["kd_nm"] != 1.8 and fb["kd_nm"] != 1.0, "a replicate was selected rather than combined"
+    assert fb["kd_nm"] != pytest.approx(1.4), "replicates were averaged arithmetically"
     assert ASSAY_REPLICATE_DISAGREEMENT in fb["qc_alarms"]
     assert fb["assay_identity_status"] is None  # a replicate is not an identity failure
-    kinds = {c["kind"] for c in fb["assay_conflicts"]}
-    assert kinds == {ASSAY_REPLICATE_DISAGREEMENT}
-    assert {c["overlay_value"] for c in fb["assay_conflicts"]} == {1.0}
+    # Both values stay on the conflict record too, so nothing rests on the slot alone.
+    entry = next(c for c in fb["assay_conflicts"] if c["field"] == "kd_nm")
+    assert entry["kept"] == "geometric_mean" and entry["range"] == [1.0, 1.8]
 
-    # Beyond the replicate window the same pair becomes an identity conflict with no value.
+
+def test_replicates_straddling_the_potency_cut_publish_data_and_withhold_only_the_conclusion(
+    tmp_path: Path,
+):
+    """80 and 130 nM are informative: together they say "about 100 nM, right on the line".
+
+    Suppressing them entirely rendered as "never tested" -- indistinguishable from no experiment, which
+    is the exact failure this whole line of review started from. Withhold the conclusion, not the data.
+    """
+    tdir = tmp_path / "straddle"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=80.0)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=130.0)
+
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    # Data published.
+    assert fb["kd_nm_range"] == [80.0, 130.0]
+    assert fb["kd_nm"] == pytest.approx(math.sqrt(80.0 * 130.0))
+    assert fb["replicate_n"] == 2
+    # Conclusion withheld: the grey band is applied to the whole interval, which crosses the cut.
+    assert fb["wet_strength_call"] == "unknown"
+    assert c["dry_wet_concordance"] == "wet_potency_ambiguous"
+    # Crucially NOT the same as never having been assayed.
+    assert c["dry_wet_concordance"] != "unpaired"
+
+
+def test_replicate_interval_entirely_on_one_side_still_yields_a_conclusion(tmp_path: Path):
+    """The grey band only withholds when the interval actually crosses the cut."""
+    tdir = tmp_path / "straddle_no"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=10.0)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=18.0)
+    fb = _feedback(tdir)
+    assert fb["kd_nm_range"] == [10.0, 18.0]
+    assert fb["wet_strength_call"] == "strong", fb["wet_strength_call"]
+
+    tdir2 = tmp_path / "straddle_no_weak"
+    _one_candidate(tdir2)
+    _write_overlay(tdir2 / "a" / "a_wetlab_overlay.json", "pose", kd_nm=400.0)
+    _write_base(tdir2 / "a" / "assay_link.json", "pose", kd_nm=700.0)
+    fb2 = _feedback(tdir2)
+    assert fb2["wet_strength_call"] == "weak", fb2["wet_strength_call"]
+
+
+def test_beyond_the_replicate_window_is_still_an_identity_conflict(tmp_path: Path):
+    """Outside the reproducibility window the two numbers are not replicates at all."""
     tdir2 = tmp_path / "beyond_replicate"
     _one_candidate(tdir2)
     _write_overlay(tdir2 / "a" / "a_wetlab_overlay.json", "pose", kd_nm=1.0)
@@ -415,10 +476,17 @@ def test_unidentifiable_off_rate_suppresses_the_kd_and_says_so(tmp_path: Path, f
     _write_base(tdir / "a" / "assay_link.json", "pose", **{field: value})
 
     fb = _feedback(tdir)
-    assert fb["kd_nm"] is None, "a Kd survived an unidentifiable off-rate"
-    assert "k_off_unidentifiable" in fb["qc_alarms"], (
+    assert fb["kd_nm"] is None, "a Kd survived a direction-less unidentifiable off-rate"
+    # Legacy boolean only -> no failure mode reported -> the most conservative, direction-less reading.
+    assert fb["k_off_status"] == "unreported", fb["k_off_status"]
+    assert ASSAY_AFFINITY_UNAVAILABLE_KINETIC in fb["qc_alarms"], (
         f"the Kd disappeared with no explanation: alarms={fb['qc_alarms']!r}"
     )
+    # Evidence is never deleted: the lab's own number survives even though we decline to use it.
+    assert fb["reported_kinetic_kd_nm"] == 1.2
+    assert fb["affinity_unavailable_kinetic"] is True
+    # And the CONCLUSION collapses to unknown rather than to weak.
+    assert fb["wet_strength_call"] == "unknown"
 
 
 def test_collision_in_one_layer_does_not_discard_the_other_layers_failure(tmp_path: Path):
@@ -476,22 +544,8 @@ def test_replicate_pick_is_independent_of_which_file_is_the_base_layer(tmp_path:
         _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=bs_kd)
         seen.append(_feedback(tdir)["kd_nm"])
     assert seen[0] == seen[1], f"the replicate value followed the file role: {seen}"
-    # Role-free AND conservative: the weaker (larger) affinity, never an average.
-    assert seen[0] == 1.8, seen
-
-
-def test_replicates_straddling_the_potency_cut_yield_no_value(tmp_path: Path):
-    """Within 2x but on opposite sides of the 100 nM cut: picking either one picks the conclusion."""
-    tdir = tmp_path / "straddle"
-    _one_candidate(tdir)
-    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", kd_nm=80.0)
-    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=140.0)  # 1.75x apart, straddles 100 nM
-
-    res = triage_folder(tdir)
-    fb = res["candidates"][0]["assay_feedback"]
-    assert fb["kd_nm"] is None, f"a conclusion-flipping replicate pair still published {fb['kd_nm']}"
-    assert fb["assay_identity_status"] == ASSAY_IDENTITY_AMBIGUOUS
-    assert res["candidates"][0]["dry_wet_concordance"] == "assay_identity_ambiguous"
+    # Role-free by construction: the geometric mean of the pair, not either endpoint.
+    assert seen[0] == pytest.approx(math.sqrt(1.0 * 1.8)), seen
 
 
 # ----------------------------------------------------------------------------------------------
@@ -639,3 +693,268 @@ def test_strictness_floor_is_reached_from_exactly_one_call_site():
         '_safe_bool(a_meta.get("assay_status")',
     ):
         assert forbidden not in triage_body, f"a verdict is re-derived after the gate: {forbidden}"
+
+
+# ----------------------------------------------------------------------------------------------
+# 9. The off-rate ruling table: three failure modes, two independent routes to a Kd.
+# ----------------------------------------------------------------------------------------------
+
+
+def test_slow_dissociation_becomes_a_censored_upper_bound_and_can_still_call_strong(tmp_path: Path):
+    """`k_off below the resolvable limit` IS evidence of tight binding, not of a bad measurement.
+
+    The fitted k_off is an upper bound, so the kinetic Kd bounds the true Kd from above: at least this
+    tight, possibly tighter. Discarding it (old) or merely warning about it (previous round) threw away
+    the single most valuable fact in a binder-design record.
+    """
+    tdir = tmp_path / "koff_below_limit"
+    _one_candidate(tdir)
+    _write_base(
+        tdir / "a" / "assay_link.json", "pose",
+        kd_nm=50.0, kd_method="kinetic", k_off_status="below_limit", assay_status="PASS",
+    )
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    assert fb["k_off_status"] == "below_limit"
+    # No point estimate, but a bound -- with the reason stated.
+    assert fb["kd_nm"] is None
+    assert fb["kd_nm_upper_bound"] == 50.0
+    assert fb["affinity_censored"] is True
+    assert fb["censor_reason"] == "k_off below resolvable limit"
+    assert fb["reported_kinetic_kd_nm"] == 50.0
+    # A bound of 50 under a 100 nM cut carries real information, so a strength call IS available --
+    # but kept in its own tier so it never inflates the headline concordance rate.
+    assert fb["wet_strength_call"] == "strong_censored"
+    assert c["dry_wet_concordance"].endswith("_censored"), c["dry_wet_concordance"]
+    # The lab's QC verdict is untouched: declining to use a number is not a QC judgement.
+    assert fb["qc_status"] == "PASS" and fb["qc_pass"] is True
+
+
+def test_censored_bound_above_the_cut_is_unknown_not_weak(tmp_path: Path):
+    """`Kd <= 400` under a 100 nM cut says nothing either way. Unknown, not weak."""
+    tdir = tmp_path / "koff_bound_above_cut"
+    _one_candidate(tdir)
+    _write_base(
+        tdir / "a" / "assay_link.json", "pose",
+        kd_nm=400.0, kd_method="kinetic", k_off_status="below_limit",
+    )
+    res = triage_folder(tdir)
+    fb = res["candidates"][0]["assay_feedback"]
+    assert fb["kd_nm_upper_bound"] == 400.0
+    assert fb["wet_strength_call"] == "unknown", fb["wet_strength_call"]
+    assert res["candidates"][0]["dry_wet_concordance"] == "wet_potency_ambiguous"
+
+
+@pytest.mark.parametrize("status", ["drift", "no_convergence"])
+def test_directionless_off_rate_failures_cannot_be_rescued_into_a_bound(tmp_path: Path, status):
+    """Baseline drift and non-convergence have NO known error direction, so no bound can be derived.
+
+    Drift inflates or deflates k_off depending on its sign; non-convergence usually means the 1:1 model
+    itself is wrong, i.e. the quantity does not exist as modelled. The number is still reported.
+    """
+    tdir = tmp_path / f"koff_{status}"
+    _one_candidate(tdir)
+    _write_base(
+        tdir / "a" / "assay_link.json", "pose",
+        kd_nm=12.0, kd_method="kinetic", k_off_status=status, assay_status="PASS",
+    )
+    res = triage_folder(tdir)
+    fb = res["candidates"][0]["assay_feedback"]
+    assert fb["k_off_status"] == status
+    assert fb["kd_nm"] is None, "a direction-less kinetic Kd was published as a point estimate"
+    assert fb["kd_nm_upper_bound"] is None, "a direction-less failure was rescued into a bound"
+    assert fb["affinity_unavailable_kinetic"] is True
+    assert fb["affinity_unavailable_reason"] and status in fb["affinity_unavailable_reason"]
+    # Evidence kept, conclusion withheld, QC verdict untouched.
+    assert fb["reported_kinetic_kd_nm"] == 12.0
+    assert fb["wet_strength_call"] == "unknown"
+    assert fb["qc_status"] == "PASS"
+    assert res["candidates"][0]["dry_wet_concordance"] == "wet_potency_ambiguous"
+
+
+@pytest.mark.parametrize("method", ["steady_state", "equilibrium", "langmuir", "isotherm"])
+def test_steady_state_kd_survives_an_unresolvable_off_rate(tmp_path: Path, method):
+    """A steady-state Kd is fitted from plateau response vs concentration and never touches k_off.
+
+    With slow dissociation it is in fact the method of choice -- so the analyst who could not fit k_off
+    has very likely reported exactly this. The old code wiped it out along with the kinetic Kd.
+    """
+    tdir = tmp_path / f"kd_method_{method}"
+    _one_candidate(tdir)
+    _write_base(
+        tdir / "a" / "assay_link.json", "pose",
+        kd_nm=4.0, kd_method=method, k_off_status="below_limit", assay_status="PASS",
+    )
+    fb = _feedback(tdir)
+    assert fb["kd_nm"] == 4.0, f"a {method} Kd was discarded over an unresolvable off-rate"
+    assert fb["affinity_censored"] is False
+    assert fb["affinity_unavailable_kinetic"] is False
+    assert fb["wet_strength_call"] == "strong"
+
+
+def test_unreported_kd_method_is_treated_as_kinetic(tmp_path: Path):
+    """With no method stated, assume the default SPR/BLI readout -- the conservative reading."""
+    tdir = tmp_path / "kd_method_unreported"
+    _one_candidate(tdir)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=9.0, k_off_status="drift")
+    fb = _feedback(tdir)
+    assert fb["kd_method"] == "unreported"
+    assert fb["kd_nm"] is None
+    assert fb["reported_kinetic_kd_nm"] == 9.0
+
+
+def test_explicit_k_off_status_outranks_a_resolved_legacy_boolean(tmp_path: Path):
+    """A `resolved` claim must not overrule a stated failure, consistent with every other floor."""
+    tdir = tmp_path / "koff_conflict"
+    _one_candidate(tdir)
+    _write_overlay(
+        tdir / "a" / "a_wetlab_overlay.json", "pose",
+        kd_nm=5.0, kd_method="kinetic", k_off_identifiable=True,
+    )
+    _write_base(tdir / "a" / "assay_link.json", "pose", k_off_status="no_convergence")
+    fb = _feedback(tdir)
+    assert fb["k_off_status"] == "no_convergence", fb["k_off_status"]
+    assert fb["kd_nm"] is None
+
+
+# ----------------------------------------------------------------------------------------------
+# 10. The gate must see the same field under ANY spelling (round-4 bypass).
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fail_field",
+    [
+        # Raw spellings that the gate used to match case-sensitively and therefore ignore outright.
+        "QC_STATUS", "Overall_QC", "Assay_Status", "STATUS", "Qc_Verdict", "ASSAY_QC",
+        " overall_qc", "overall_qc ", "  Status  ", "OVERALL_STATUS",
+    ],
+)
+def test_gate_sees_qc_fields_under_any_spelling(tmp_path: Path, fail_field):
+    """A FAIL under any casing or padding must reach the gate, which canonicalises keys itself.
+
+    The gate deliberately reads the RAW layer records (a merge can swallow a FAIL), but raw records
+    carry raw spellings -- so folding has to happen inside the gate. Before that, `QC_STATUS: FAIL`
+    beside any PASS produced a green badge with the Kd still published.
+    """
+    tdir = tmp_path / f"spell_{fail_field.strip().lower()}"
+    _one_candidate(tdir)
+    _write_overlay(
+        tdir / "a" / "a_wetlab_overlay.json", "pose.cif",
+        kd_nm=1.2, assay_status="PASS", overall_qc="PASS", fdr_pass=True,
+    )
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [{"candidate_id": "pose", fail_field: "FAIL"}]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert fb["qc_pass"] is False, (
+        f"a FAIL written as {fail_field!r} was ignored by the gate: "
+        f"qc_status={fb['qc_status']!r} qc_pass={fb['qc_pass']!r}"
+    )
+    assert fb["qc_status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "fail_field,fail_value",
+    [
+        ("FDR_PASS", False), ("Fdr_Pass", "FAIL"), ("fdr_passed", False), (" FDR_OK ", False),
+        ("K_Off_Identifiable", False), ("KOFF_OK", "FAIL"),
+    ],
+)
+def test_gate_sees_boolean_gates_under_any_spelling(tmp_path: Path, fail_field, fail_value):
+    """Same for the boolean gates and their aliases, in any casing, with or without padding."""
+    tdir = tmp_path / f"bspell_{fail_field.strip().lower()}_{fail_value}"
+    _one_candidate(tdir)
+    _write_overlay(
+        tdir / "a" / "a_wetlab_overlay.json", "pose.cif",
+        kd_nm=1.2, assay_status="PASS", fdr_pass=True, k_off_identifiable=True,
+    )
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [{"candidate_id": "pose", fail_field: fail_value}]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    is_fdr = "fdr" in fail_field.strip().lower()
+    if is_fdr:
+        assert fb["fdr_pass"] is False, f"{fail_field!r} was ignored: fdr_pass={fb['fdr_pass']!r}"
+        assert fb["qc_pass"] is False
+    else:
+        assert fb["k_off_status"] == "unreported", f"{fail_field!r} was ignored: {fb['k_off_status']!r}"
+    assert fb["kd_nm"] is None, f"the Kd was still published despite {fail_field!r}={fail_value!r}"
+
+
+def test_k_off_status_is_read_under_any_spelling(tmp_path: Path):
+    """The new provenance fields go through the same canonicalisation as every other gate field."""
+    tdir = tmp_path / "koff_spelling"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "Kd_nM": 50.0, "KD_METHOD": "Kinetic", "K_Off_Status": "Below-Limit"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert fb["k_off_status"] == "below_limit", fb["k_off_status"]
+    assert fb["kd_method"] == "kinetic", fb["kd_method"]
+    assert fb["kd_nm_upper_bound"] == 50.0
+
+
+def test_collision_does_not_hide_a_fail_written_in_the_colliding_records(tmp_path: Path):
+    """Colliding records are unusable as VALUES but must still be readable as GATE readings.
+
+    Dropping them wholesale meant a collision deleted the gate rather than relaxing it, and the badge
+    stayed green.
+    """
+    tdir = tmp_path / "collision_gate_fail"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "a_wetlab_overlay.json", "pose", assay_status="PASS")
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 2.0, "fdr_pass": False},
+            {"candidate_id": "pose", "kd_nm": 888.0, "fdr_pass": False},
+        ]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    fb = res["candidates"][0]["assay_feedback"]
+    assert fb is not None
+    assert fb["kd_nm"] is None
+    assert fb["fdr_pass"] is False, "the FAIL inside the colliding records vanished with them"
+    assert fb["qc_pass"] is False
+    assert res["candidates"][0]["dry_wet_concordance"] == "assay_qc_fail"
+
+
+# ----------------------------------------------------------------------------------------------
+# 11. Verdict words the tool cannot read: keep them, flag them, conclude nothing.
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("token", ["INACTIVE", "NO BINDING", "TOXIC", "OOS", "INCONCLUSIVE", "ON HOLD"])
+def test_unrecognized_verdict_tokens_are_preserved_flagged_and_collapse_the_conclusion(
+    tmp_path: Path, token
+):
+    """The lab spoke in words the tool does not understand. Not discarded, not silence, not consent.
+
+    Forging a FAIL would fabricate a judgement the lab never gave; reading it as PASS was the bypass.
+    So the words survive verbatim, an alarm is raised, and the row's conclusion falls to unknown.
+    """
+    tdir = tmp_path / f"token_{token.replace(' ', '_').lower()}"
+    _one_candidate(tdir)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=5.0, assay_status=token)
+
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    # Preserved verbatim.
+    assert token in (fb["unreadable_status_tokens"] or [""])[0], fb["unreadable_status_tokens"]
+    assert fb["assay_status"] == token, f"the lab's own words were lost: {fb['assay_status']!r}"
+    # Flagged.
+    assert any(a.startswith("unrecognized_qc_token:") and token in a for a in fb["qc_alarms"]), (
+        f"an unreadable verdict raised no alarm: {fb['qc_alarms']!r}"
+    )
+    # Conclusion unknown -- neither a forged FAIL nor a free pass.
+    assert fb["qc_pass"] is None, f"an unreadable verdict resolved to {fb['qc_pass']!r}"
+    assert fb["wet_strength_call"] == "unknown"
+    assert c["dry_wet_concordance"] != "concordant_hit"
