@@ -370,6 +370,11 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             "succeeded_count": res["succeeded_count"],
             "hotspots": res["hotspots"],
             "top_candidates": res["candidates"][:20],
+            # Sidecar warnings must reach MCP clients too: a caller that only sees `succeeded_count`
+            # cannot tell that a whole assay sidecar was skipped.
+            "sidecar_warning_count": res["sidecar_warning_count"],
+            "sidecar_warnings_suppressed": res["sidecar_warnings_suppressed"],
+            "sidecar_warnings": res["sidecar_warnings"],
             "exported_files": out_files,
         }
 

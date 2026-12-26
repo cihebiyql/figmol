@@ -210,6 +210,41 @@ def _classify_qc_token(raw: Any) -> str | None:
     return None
 
 
+_SIDECAR_WARNING_LIMIT = 24
+
+
+class _SidecarWarnings(list[dict[str, str]]):
+    """Bounded sidecar warning buffer that still reports the *true* number of problems.
+
+    Capping the retained entries keeps the payload (and the UI tooltip) from being flooded, but a
+    cap that silently discards the overflow makes a user believe `sidecar_warning_count` problems
+    are all the problems there are. `total` therefore keeps counting past the cap so callers can
+    report "N more not shown".
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.total = 0
+
+    def append(self, item: dict[str, str]) -> None:
+        self.total += 1
+        if len(self) < _SIDECAR_WARNING_LIMIT:
+            super().append(item)
+
+    @property
+    def suppressed(self) -> int:
+        return max(0, self.total - len(self))
+
+
+def _warning_total(warnings_out: list[dict[str, str]]) -> int:
+    """True problem count, including entries dropped by the retention cap."""
+    return getattr(warnings_out, "total", len(warnings_out))
+
+
+# Identifier fields, highest precedence first. `rel_path` / `complex_cif` / `filename` are *path-like*
+# by contract and must be strings; the rest are opaque names that real exporters legitimately emit as
+# JSON/CSV numbers (`"candidate_id": 123`).
+_SIDECAR_PATH_ID_KEYS: frozenset[str] = frozenset({"rel_path", "complex_cif", "filename"})
 _SIDECAR_ID_KEYS: tuple[str, ...] = (
     "rel_path",
     "complex_cif",
@@ -224,14 +259,19 @@ _SIDECAR_ID_KEYS: tuple[str, ...] = (
 )
 
 
-def _coerce_sidecar_raw_id(value: Any) -> tuple[str | None, str | None]:
+def _coerce_sidecar_raw_id(value: Any, *, path_like: bool = False) -> tuple[str | None, str | None]:
     """Coerce a sidecar identifier field to the string form the index expects.
 
     Sidecar ids are path-like strings by contract (see `_normalize_safe_sidecar_id`), but real
     AssayLink/FigDock exports frequently emit a purely numeric `candidate_id` as a JSON/CSV number
     (`123` instead of `"123"`). An integral scalar has exactly one unambiguous string spelling, so it
-    is normalized; anything else (float, bool, list, dict, ...) is *rejected with a reason* rather
-    than blanket-stringified, which would mask genuinely malformed records.
+    is normalized; anything else (non-integral float, bool, list, dict, ...) is *rejected with a
+    reason* rather than blanket-stringified, which would mask genuinely malformed records.
+
+    `path_like=True` marks a field that must be a real relative path (`rel_path`, `complex_cif`,
+    `filename`). A bare number is never a valid path, so coercing one there would mint a bogus id
+    (`0` -> `"0"`) that shadows a perfectly good `candidate_id` further down the precedence chain.
+    Such a value is rejected with a reason instead, letting the chain continue.
 
     Returns `(normalized_id, rejection_reason)`; `(None, None)` means "field absent/empty, keep
     looking" and is not an error.
@@ -243,12 +283,14 @@ def _coerce_sidecar_raw_id(value: Any) -> tuple[str | None, str | None]:
         return (s, None) if s else (None, None)
     if isinstance(value, bool):
         return None, f"non-identifier boolean id {value!r}"
-    if isinstance(value, int):
-        return str(value), None
-    if isinstance(value, float):
-        if value.is_integer() and math.isfinite(value):
+    if isinstance(value, (int, float)):
+        if path_like:
+            return None, f"numeric value {value!r} where a relative path was expected"
+        if isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                return None, f"non-integral numeric id {value!r}"
             return str(int(value)), None
-        return None, f"non-integral numeric id {value!r}"
+        return str(value), None
     return None, f"unsupported id type {type(value).__name__}"
 
 
@@ -321,8 +363,7 @@ class _SidecarLayerIndex:
         self.ambiguous_stem: set[str] = set()
 
     def _warn(self, src_label: str, msg: str) -> None:
-        if len(self.warnings_out) < 24:
-            self.warnings_out.append({"file": src_label, "error": msg})
+        self.warnings_out.append({"file": src_label, "error": msg})
 
     def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_rel:
@@ -491,24 +532,46 @@ def _load_bundle_and_assay_sidecars(
             if isinstance(raw.get("ranked_poses"), list):
                 cpx_by_lid: dict[str, list[str]] = {}
                 for cx in complexes:
-                    if isinstance(cx, dict) and isinstance(cx.get("ligand_id"), str) and isinstance(cx.get("complex_cif"), str):
-                        cpx_by_lid.setdefault(cx["ligand_id"], []).append(cx["complex_cif"])
+                    if not isinstance(cx, dict) or not isinstance(cx.get("complex_cif"), str):
+                        continue
+                    # An integral `ligand_id` must take part in pairing AND in the duplicate guard
+                    # below: excluding it used to both lose the real complex_cif pairing and let the
+                    # pose fall back to a bare-stem match on an unrelated structure.
+                    cx_lid, cx_lid_reason = _coerce_sidecar_raw_id(cx.get("ligand_id"))
+                    if not cx_lid:
+                        if cx_lid_reason:
+                            sidecar_warnings.append(
+                                {"file": src_label, "error": f"figdock: complex '{cx['complex_cif']}' has unusable ligand_id ({cx_lid_reason})"}
+                            )
+                        continue
+                    cpx_by_lid.setdefault(cx_lid, []).append(cx["complex_cif"])
                 dup_lids = {lid for lid, cifs in cpx_by_lid.items() if len(set(cifs)) > 1}
                 for dl in sorted(dup_lids):
-                    if len(sidecar_warnings) < 24:
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
-                        )
+                    sidecar_warnings.append(
+                        {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
+                    )
                 for pose in raw["ranked_poses"]:
                     if not isinstance(pose, dict):
                         continue
                     rec = dict(pose)
                     rec.setdefault("generator", f"figdock:{pose.get('engine') or 'vina'}")
-                    lid = pose.get("ligand_id")
-                    if isinstance(lid, str) and lid in dup_lids:
+                    lid, lid_reason = _coerce_sidecar_raw_id(pose.get("ligand_id"))
+                    if lid and lid in dup_lids:
                         continue
-                    if isinstance(lid, str) and lid in cpx_by_lid:
-                        rec.setdefault("rel_path", cpx_by_lid[lid][0])
+                    if lid:
+                        # Normalize in place so the pose can never be bare-stem matched under a
+                        # different spelling than the one used for pairing.
+                        rec["ligand_id"] = lid
+                        if lid in cpx_by_lid:
+                            rec.setdefault("rel_path", cpx_by_lid[lid][0])
+                        elif not any(k in rec for k in ("rel_path", "complex_cif")):
+                            sidecar_warnings.append(
+                                {"file": src_label, "error": f"figdock: pose ligand_id '{lid}' matches no complex_cif entry (no structure pairing)"}
+                            )
+                    elif lid_reason:
+                        sidecar_warnings.append(
+                            {"file": src_label, "error": f"figdock: pose has unusable ligand_id ({lid_reason})"}
+                        )
                     out_items.append(rec)
                 return out_items
 
@@ -537,33 +600,44 @@ def _load_bundle_and_assay_sidecars(
         try:
             raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
-            if len(sidecar_warnings) < 24:
-                sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
+            sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
             return
         for pos, item in enumerate(_extract_items(raw, list_keys, src_label)):
             # Take the first *usable* identifier; a present-but-unusable one is reported, never
             # silently dropped (a whole assay file quietly vanishing is worse than a loud warning).
             raw_id: str | None = None
+            raw_id_key: str | None = None
             id_rejections: list[str] = []
             for id_key in _SIDECAR_ID_KEYS:
                 if id_key not in item:
                     continue
-                coerced, reason = _coerce_sidecar_raw_id(item[id_key])
+                coerced, reason = _coerce_sidecar_raw_id(item[id_key], path_like=id_key in _SIDECAR_PATH_ID_KEYS)
                 if coerced:
-                    raw_id = coerced
+                    raw_id, raw_id_key = coerced, id_key
                     break
                 if reason:
                     id_rejections.append(f"{id_key}: {reason}")
             if not raw_id:
                 detail = "; ".join(id_rejections) if id_rejections else "no candidate id field present"
-                if len(sidecar_warnings) < 24:
-                    sidecar_warnings.append(
-                        {"file": src_label, "error": f"skipped record #{pos} with unusable identifier ({detail})"}
-                    )
+                sidecar_warnings.append(
+                    {"file": src_label, "error": f"skipped record #{pos} with unusable identifier ({detail})"}
+                )
                 continue
+            if id_rejections:
+                # The record was still usable via a lower-precedence key, but a higher-precedence
+                # field was junk -- say so rather than papering over it.
+                sidecar_warnings.append(
+                    {
+                        "file": src_label,
+                        "error": f"record #{pos} fell back to {raw_id_key}='{raw_id[:48]}' ({'; '.join(id_rejections)})",
+                    }
+                )
             target_idx.add_record(raw_id, item, path.parent, base, src_label)
             lid_extra, _lid_reason = _coerce_sidecar_raw_id(item.get("ligand_id"))
-            if lid_extra and lid_extra != raw_id:
+            # Never alias on a bare ligand_id when the record already names its own structure path:
+            # the path IS the authoritative pairing, so an extra alias could only bolt these scores
+            # onto a second, unrelated structure that merely happens to be stem-named after the ligand.
+            if lid_extra and lid_extra != raw_id and raw_id_key not in _SIDECAR_PATH_ID_KEYS:
                 # Only register bare ligand_id alias when safe & non-colliding
                 s_rel, p_rel, l_stem, _ = _normalize_safe_sidecar_id(lid_extra, path.parent, base)
                 if l_stem and l_stem != PurePosixPath(raw_id.strip().replace("\\", "/")).stem:
@@ -630,8 +704,7 @@ def _load_bindcraft_tables(
                         }
                         idx.add_record(design_key, rec, csv_path.parent, base, src_label)
             except Exception as exc:
-                if len(sidecar_warnings) < 24:
-                    sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
+                sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
     return idx
 
 
@@ -920,7 +993,7 @@ def triage_folder(
     s_store = store or StructureStore()
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
-    sidecar_warnings: list[dict[str, str]] = []
+    sidecar_warnings = _SidecarWarnings()
     bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings)
     bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(base, sidecar_warnings)
 
@@ -1278,14 +1351,30 @@ def triage_folder(
     hotspots = [k for k, _ in sorted(hotspot_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:18]]
     heatmap_svg = render_ifp_heatmap_svg(rows[:20], hotspots)
 
+    # Surface the retention cap inline too: consumers that only render the list (e.g. the Batch
+    # Triage drawer tooltip) must not imply these are all the sidecar problems there were.
+    shown_sidecar_warnings: list[dict[str, str]] = list(sidecar_warnings)
+    if sidecar_warnings.suppressed:
+        shown_sidecar_warnings.append(
+            {
+                "file": "(sidecar warning cap)",
+                "error": (
+                    f"{sidecar_warnings.suppressed} more sidecar warning(s) not shown "
+                    f"({sidecar_warnings.total} total, showing first {_SIDECAR_WARNING_LIMIT})"
+                ),
+            }
+        )
+
     return {
         "folder": str(base),
         "scanned_count": len(unique_files),
         "succeeded_count": len(rows),
         "error_count": len(errors),
         "errors": errors[:10],
-        "sidecar_warning_count": len(sidecar_warnings),
-        "sidecar_warnings": sidecar_warnings[:24],
+        "sidecar_warning_count": sidecar_warnings.total,
+        "sidecar_warnings_shown": len(sidecar_warnings),
+        "sidecar_warnings_suppressed": sidecar_warnings.suppressed,
+        "sidecar_warnings": shown_sidecar_warnings,
         "model_families": dict(sorted(model_family_counts.items())),
         "sequence_clustering": {
             "method": seq_clusters["method"],
