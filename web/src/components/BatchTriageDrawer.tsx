@@ -51,6 +51,8 @@ const CONCORDANCE_META: Record<string, { zh: string; en: string; rank: number; t
   wet_surprise: { zh: '湿实验惊喜', en: 'Wet Hit', rank: 1, tone: 'special' },
   concordant_inactive: { zh: '干湿一致弱', en: 'Both Weak', rank: 2, tone: 'muted' },
   dry_false_positive: { zh: '干湿背离', en: 'Dry FP', rank: 3, tone: 'warn' },
+  // IC50/EC50 have no ratified cutoff: value + metric name are shown, no hit/miss verdict is implied.
+  wet_potency_unthresholded: { zh: '功能效价·未设阈值', en: 'Potency (no cutoff)', rank: 3.5, tone: 'muted' },
   dry_pose_fail: { zh: '构象质检未过', en: 'PB Fail', rank: 4, tone: 'danger' },
   assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', rank: 5, tone: 'danger' },
   unpaired: { zh: '未配对', en: 'Unpaired', rank: 6, tone: 'muted' },
@@ -755,7 +757,12 @@ export function BatchTriageDrawer({
               const active = activeCandidatePath === c.path;
               const starred = starredPaths.has(c.path) || c.starred || c.decision === 'accept';
               const vetoed = c.decision === 'veto';
-              const wetAff = bestWetAffinityNm(c);
+              // Always prefer the server's metric-qualified label (`Kd=0.85 nM` / `EC50=0.85 nM`) so the
+              // UI and the CSV can never disagree about which metric a number belongs to.
+              const wetAffBase = bestWetAffinityNm(c);
+              const wetAff = wetAffBase
+                ? { ...wetAffBase, label: c.wet_affinity_label ?? wetAffBase.label }
+                : null;
               const concMeta =
                 c.dry_wet_concordance && c.dry_wet_concordance !== 'unpaired'
                   ? CONCORDANCE_META[c.dry_wet_concordance]

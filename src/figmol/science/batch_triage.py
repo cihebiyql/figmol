@@ -210,6 +210,66 @@ def _classify_qc_token(raw: Any) -> str | None:
     return None
 
 
+# Per-metric wet-lab potency thresholds in nM. Kd and Ki are equilibrium dissociation / inhibition
+# constants, so a shared numeric cut is defensible and keeps the pre-0.5.0 100 nM value.
+#
+# IC50 and EC50 are DELIBERATELY ABSENT and must stay absent until a project owner or reviewer ratifies
+# assay-specific cutoffs:
+#   * IC50 depends on competitor and substrate concentration; under competitive inhibition
+#     IC50 = Ki * (1 + [S]/Km), so the same molecule's IC50 is normally LARGER than its Kd by a factor
+#     set by the experimental design.
+#   * EC50 is a functional potency that additionally convolves permeability, receptor reserve and
+#     intrinsic activity.
+# Judging all four against one number would assert they are directly comparable, which they are not.
+# For a metric with no entry here FigMOL reports the value and the metric name verbatim and makes NO
+# pass/fail call (see `_wet_potency_readout`).
+WET_POTENCY_THRESHOLD_NM: dict[str, float] = {"Kd": 100.0, "Ki": 100.0}
+
+
+def _fmt_nm(value: float) -> str:
+    """Format a nanomolar concentration compactly without unit conversion (keeps every label in nM)."""
+    return f"{value:g}"
+
+
+def _wet_potency_readout(assay: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Resolve the native wet-lab affinity readout, keeping the metric identity bound to the number.
+
+    Returns ``None`` when no usable affinity value is present. Otherwise a dict with:
+      ``metric``    native metric name (``Kd`` / ``Ki`` / ``IC50`` / ``EC50``) -- NEVER dropped;
+      ``value_nm``  the reported value in nM;
+      ``censored``  whether the value is an upper bound rather than a point estimate;
+      ``label``     human-readable, metric-qualified label (e.g. ``Kd=0.85 nM``, never a bare number);
+      ``call``      ``strong`` / ``weak`` only when a threshold is ratified for that metric, else
+                    ``not_assessed_no_threshold``.
+    """
+    if not isinstance(assay, dict):
+        return None
+    metric = assay.get("affinity_metric")
+    if not isinstance(metric, str) or not metric:
+        return None
+    censored = bool(assay.get("affinity_censored"))
+    field = {"Kd": "kd_nm", "Ki": "ki_nm", "IC50": "ic50_nm", "EC50": "ec50_nm"}.get(metric)
+    value = _safe_float(assay.get("kd_nm_upper_bound")) if censored else (
+        _safe_float(assay.get(field)) if field else None
+    )
+    if value is None or value <= 0:
+        return None
+    threshold = WET_POTENCY_THRESHOLD_NM.get(metric)
+    if threshold is None:
+        call = "not_assessed_no_threshold"
+    else:
+        call = "strong" if value <= threshold else "weak"
+    rel = "<=" if censored else "="
+    return {
+        "metric": metric,
+        "value_nm": value,
+        "censored": censored,
+        "label": f"{metric}{rel}{_fmt_nm(value)} nM",
+        "call": call,
+        "threshold_nm": threshold,
+    }
+
+
 def _normalize_safe_sidecar_id(
     raw_id: str,
     src_parent: Path,
@@ -1147,30 +1207,28 @@ def triage_folder(
             else "interface_geometry"
         )
         # Honest dry-wet concordance label (strictly gates on QC/FDR AND PoseBusters validity; never fabricates!)
+        # Kd / Ki / IC50 / EC50 are judged per metric, never against one shared numeric cut: see
+        # `WET_POTENCY_THRESHOLD_NM`. Metrics with no ratified threshold (IC50 / EC50) get the
+        # non-conclusive `wet_potency_unthresholded` label instead of a fabricated hit / miss verdict.
+        wet_readout = _wet_potency_readout(assay_summary)
+        row["wet_affinity_metric"] = wet_readout["metric"] if wet_readout else None
+        row["wet_affinity_value_nm"] = wet_readout["value_nm"] if wet_readout else None
+        row["wet_affinity_label"] = wet_readout["label"] if wet_readout else None
+        row["wet_potency_call"] = wet_readout["call"] if wet_readout else None
+        row["wet_potency_threshold_nm"] = wet_readout["threshold_nm"] if wet_readout else None
         concordance = "unpaired"
         if assay_summary is not None:
             qc_pass_flag = assay_summary.get("qc_pass")
             fdr_pass_flag = assay_summary.get("fdr_pass")
-            wet_aff_nm = next(
-                (
-                    v
-                    for v in (
-                        assay_summary.get("kd_nm"),
-                        assay_summary.get("ki_nm"),
-                        assay_summary.get("ic50_nm"),
-                        assay_summary.get("ec50_nm"),
-                        assay_summary.get("kd_nm_upper_bound"),
-                    )
-                    if v is not None
-                ),
-                None,
-            )
             if qc_pass_flag is False or fdr_pass_flag is False:
                 concordance = "assay_qc_fail"
             elif row.get("pb_valid") is False:
                 concordance = "dry_pose_fail"
-            elif wet_aff_nm is not None:
-                wet_strong = float(wet_aff_nm) <= 100.0
+            elif wet_readout is not None and wet_readout["call"] == "not_assessed_no_threshold":
+                # Value + metric name are reported verbatim; no activity verdict is asserted.
+                concordance = "wet_potency_unthresholded"
+            elif wet_readout is not None:
+                wet_strong = wet_readout["call"] == "strong"
                 vina_v = _safe_float(row.get("vina_kcal_mol"))
                 ipsae_v = _safe_float(row.get("ipsae"))
                 iptm_v = _safe_float(row.get("iptm"))
@@ -1451,6 +1509,7 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "pb_valid", "pb_status", "pb_pass_ratio", "pb_failed_checks", "figdock_consensus_rank_score", "dual_paradigm_consensus",
         "affinity_pred_value",
         "assay_plate", "assay_well", "assay_affinity_metric", "assay_affinity_censored",
+        "wet_affinity_label", "wet_potency_call", "wet_potency_threshold_nm",
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
         "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
         "assay_status", "assay_note",

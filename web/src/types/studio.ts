@@ -153,11 +153,19 @@ export interface TriageCandidate {
     qc_alarms?: string[];
     assay_note?: string | null;
   } | null;
+  wet_affinity_metric?: string | null;
+  wet_affinity_value_nm?: number | null;
+  /** Metric-qualified affinity label, e.g. `Kd=0.85 nM` / `EC50=0.85 nM` -- never a bare number. */
+  wet_affinity_label?: string | null;
+  /** `not_assessed_no_threshold` for IC50/EC50: value is reported, no activity verdict is asserted. */
+  wet_potency_call?: 'strong' | 'weak' | 'not_assessed_no_threshold' | null;
+  wet_potency_threshold_nm?: number | null;
   dry_wet_concordance?:
     | 'concordant_hit'
     | 'dry_false_positive'
     | 'wet_surprise'
     | 'concordant_inactive'
+    | 'wet_potency_unthresholded'
     | 'dry_pose_fail'
     | 'assay_qc_fail'
     | 'unpaired';
