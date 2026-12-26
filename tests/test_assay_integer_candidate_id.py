@@ -401,10 +401,12 @@ def test_max_files_truncation_is_not_reported_as_unmatched_rows(tmp_path: Path):
     assert not any("matched no structure" in w["error"] for w in res["sidecar_warnings"]), (
         f"truncated rows were blamed on the data: {res['sidecar_warnings']}"
     )
-    trunc = [w for w in res["sidecar_warnings"] if "truncated at max_files" in w["error"]]
-    assert len(trunc) == 1, f"the truncation was not explained: {res['sidecar_warnings']}"
-    assert "5 row(s) unmatched" in trunc[0]["error"]
-    assert "never scanned" in trunc[0]["error"]
+    # Each affected row must be individually explained as truncation-caused rather than blamed on
+    # the data, and must NOT have borrowed a same-named structure that happened to be scanned.
+    trunc = [w for w in res["sidecar_warnings"] if "never scanned" in w["error"]]
+    assert len(trunc) == 5, f"the truncation was not explained per row: {res['sidecar_warnings']}"
+    assert all("max_files=3" in w["error"] for w in trunc)
+    assert all("identity undecided" in w["error"] for w in trunc)
 
 
 def test_unpaired_pose_warns_even_when_rel_path_key_exists_but_is_empty(tmp_path: Path):
@@ -425,8 +427,15 @@ def test_unpaired_pose_warns_even_when_rel_path_key_exists_but_is_empty(tmp_path
     assert res["sidecar_warning_count"] > 0, "an unpaired, unmatched pose produced no warning at all"
     unpaired = [w for w in res["sidecar_warnings"] if "matches no complex_cif" in w["error"]]
     assert len(unpaired) == 1, f"the no-pairing warning was muted by the bare key: {res['sidecar_warnings']}"
-    # Invariant 1: it also matched nothing, which is reported independently of why.
-    unmatched = [w for w in res["sidecar_warnings"] if "matched no structure" in w["error"]]
+    # Invariant 1: it also matched nothing, which is reported independently of why. The uniqueness
+    # gate now rejects it at ingest ("matches no scanned structure"); before that it was reported
+    # after the scan ("matched no structure"). Either phrasing satisfies the invariant, but one of
+    # them must be present.
+    unmatched = [
+        w
+        for w in res["sidecar_warnings"]
+        if "matched no structure" in w["error"] or "matches no scanned structure" in w["error"]
+    ]
     assert len(unmatched) == 1, f"the unmatched record was not reported: {res['sidecar_warnings']}"
 
 
@@ -463,6 +472,85 @@ def test_shape_a_non_string_complex_cif_is_reported_not_silently_dropped(tmp_pat
     assert "complexes[1]" in dropped[0]["error"]
 
 
+def _value_carriers(res: dict, tdir: Path) -> list[str]:
+    """Relative paths of every scanned structure that ended up carrying the assay value."""
+    out = []
+    for c in res["candidates"]:
+        if c.get("assay_feedback"):
+            out.append(Path(c["path"]).relative_to(tdir).as_posix())
+    return sorted(out)
+
+
+def _single_record_folder(tmp_path: Path, name: str, files: dict[str, str], record: dict) -> Path:
+    tdir = tmp_path / name
+    for rel, src in files.items():
+        dest = tdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(BENCH / src, dest)
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [record]}), encoding="utf-8"
+    )
+    return tdir
+
+
+def test_bare_name_matching_several_structures_is_undecided(tmp_path: Path):
+    """A non-path identifier must face the same uniqueness test as a path one."""
+    tdir = _single_record_folder(
+        tmp_path, "bare_ambiguous", {"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, {"candidate_id": "x", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == [], "one value was pasted onto several structures"
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1, f"the ambiguous bare name was not reported: {res['sidecar_warnings']}"
+    assert "candidate_id='x'" in undecided[0]["error"]
+    assert "2 scanned structures" in undecided[0]["error"]
+
+
+def test_path_and_non_path_identifiers_reach_the_same_verdict(tmp_path: Path):
+    """The same ambiguity must not be caught on one key and waved through on another."""
+    files = {"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}
+    verdicts = {}
+    for key in ("rel_path", "candidate_id", "name", "construct_id", "ligand_id", "pose_id"):
+        tdir = _single_record_folder(tmp_path, f"same_verdict_{key}", files, {key: "x", "kd_nm": 5.0})
+        res = triage_folder(tdir)
+        verdicts[key] = (
+            tuple(_value_carriers(res, tdir)),
+            sum("identity undecided" in w["error"] for w in res["sidecar_warnings"]),
+        )
+    assert set(verdicts.values()) == {((), 1)}, f"identifier kinds disagree: {verdicts}"
+
+
+def test_resolved_path_does_not_leak_to_a_same_named_sibling_extension(tmp_path: Path):
+    """`x.cif` must stay on `x.cif` and never reach `x.mmcif` via an extension-stripped alias."""
+    tdir = _single_record_folder(
+        tmp_path, "sibling_ext", {"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, {"rel_path": "x.cif", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == ["x.cif"], "the value leaked to the sibling extension"
+
+
+def test_resolved_subdirectory_path_does_not_leak_to_the_root(tmp_path: Path):
+    """A uniquely resolving `sub/x.cif` must not also land on a root `x.cif` via the stem map."""
+    tdir = _single_record_folder(
+        tmp_path, "subdir_leak", {"sub/x.cif": "1M17.cif", "x.cif": "5O45.cif"}, {"rel_path": "sub/x.cif", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == ["sub/x.cif"], "the value leaked out of the declared directory"
+
+
+def test_declared_file_excluded_by_max_files_is_not_swapped_for_a_namesake(tmp_path: Path):
+    """The declared structure was never scanned, so no same-named structure may stand in for it."""
+    tdir = _single_record_folder(
+        tmp_path, "trunc_swap", {"a/x.cif": "1M17.cif", "b/x.cif": "5O45.cif"}, {"rel_path": "b/x.cif", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir, max_files=1)
+    assert _value_carriers(res, tdir) == [], "the value was attached to a namesake that was scanned instead"
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1, f"the truncation-caused non-match was not reported: {res['sidecar_warnings']}"
+    assert "never scanned" in undecided[0]["error"]
+    assert "max_files=1" in undecided[0]["error"]
+
+
 def test_no_field_combination_can_turn_an_undecided_identity_back_into_a_value(tmp_path: Path):
     """The structural guarantee behind "undecided identity yields no value".
 
@@ -470,6 +558,28 @@ def test_no_field_combination_can_turn_an_undecided_identity_back_into_a_value(t
     field that could tempt a fallback. If any branch is ever added that guesses an object when the
     declared path does not resolve, one of these combinations starts producing a value and fails.
     """
+    # Every identifier key, path-shaped or not, crossed with every kind of undecided identity.
+    id_keys = ["rel_path", "complex_cif", "filename", "candidate_id", "construct_id", "name", "stem", "pose_id"]
+    # (folder layout, identifier value, max_files) -> the identity cannot be pinned to one structure
+    undecided_kinds = {
+        "missing": ({"erlotinib.cif": "1M17.cif", "cyc57.cif": "5O45.cif"}, "erlotinib_v2.cif", None),
+        "ambiguous_stem": ({"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, "x", None),
+        "ambiguous_named": ({"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, "x", None),
+        "unscanned": ({"a/x.cif": "1M17.cif", "b/x.cif": "5O45.cif"}, "b/x.cif", 1),
+    }
+    for kind, (files, ident, max_files) in undecided_kinds.items():
+        for id_key in id_keys:
+            tdir = _single_record_folder(
+                tmp_path, f"kind_{kind}_{id_key}", files, {id_key: ident, "kd_nm": 5.0}
+            )
+            res = triage_folder(tdir) if max_files is None else triage_folder(tdir, max_files=max_files)
+            assert _value_carriers(res, tdir) == [], (
+                f"{kind}/{id_key}: an undecided identity produced a value on {_value_carriers(res, tdir)}"
+            )
+            assert any("identity undecided" in w["error"] for w in res["sidecar_warnings"]), (
+                f"{kind}/{id_key}: undecided identity was not reported: {res['sidecar_warnings']}"
+            )
+
     path_keys = ["rel_path", "complex_cif", "filename"]
     alias_keys = ["ligand_id", "candidate_id", "construct_id", "name", "stem", "design", "pose_id"]
     checked = 0
