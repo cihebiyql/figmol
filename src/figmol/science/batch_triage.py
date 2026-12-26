@@ -210,6 +210,48 @@ def _classify_qc_token(raw: Any) -> str | None:
     return None
 
 
+_SIDECAR_ID_KEYS: tuple[str, ...] = (
+    "rel_path",
+    "complex_cif",
+    "candidate_id",
+    "construct_id",
+    "name",
+    "stem",
+    "filename",
+    "design",
+    "pose_id",
+    "ligand_id",
+)
+
+
+def _coerce_sidecar_raw_id(value: Any) -> tuple[str | None, str | None]:
+    """Coerce a sidecar identifier field to the string form the index expects.
+
+    Sidecar ids are path-like strings by contract (see `_normalize_safe_sidecar_id`), but real
+    AssayLink/FigDock exports frequently emit a purely numeric `candidate_id` as a JSON/CSV number
+    (`123` instead of `"123"`). An integral scalar has exactly one unambiguous string spelling, so it
+    is normalized; anything else (float, bool, list, dict, ...) is *rejected with a reason* rather
+    than blanket-stringified, which would mask genuinely malformed records.
+
+    Returns `(normalized_id, rejection_reason)`; `(None, None)` means "field absent/empty, keep
+    looking" and is not an error.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        s = value.strip()
+        return (s, None) if s else (None, None)
+    if isinstance(value, bool):
+        return None, f"non-identifier boolean id {value!r}"
+    if isinstance(value, int):
+        return str(value), None
+    if isinstance(value, float):
+        if value.is_integer() and math.isfinite(value):
+            return str(int(value)), None
+        return None, f"non-integral numeric id {value!r}"
+    return None, f"unsupported id type {type(value).__name__}"
+
+
 def _normalize_safe_sidecar_id(
     raw_id: str,
     src_parent: Path,
@@ -498,24 +540,30 @@ def _load_bundle_and_assay_sidecars(
             if len(sidecar_warnings) < 24:
                 sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
             return
-        for item in _extract_items(raw, list_keys, src_label):
-            raw_id = (
-                item.get("rel_path")
-                or item.get("complex_cif")
-                or item.get("candidate_id")
-                or item.get("construct_id")
-                or item.get("name")
-                or item.get("stem")
-                or item.get("filename")
-                or item.get("design")
-                or item.get("pose_id")
-                or item.get("ligand_id")
-            )
-            if not isinstance(raw_id, str) or not raw_id.strip():
+        for pos, item in enumerate(_extract_items(raw, list_keys, src_label)):
+            # Take the first *usable* identifier; a present-but-unusable one is reported, never
+            # silently dropped (a whole assay file quietly vanishing is worse than a loud warning).
+            raw_id: str | None = None
+            id_rejections: list[str] = []
+            for id_key in _SIDECAR_ID_KEYS:
+                if id_key not in item:
+                    continue
+                coerced, reason = _coerce_sidecar_raw_id(item[id_key])
+                if coerced:
+                    raw_id = coerced
+                    break
+                if reason:
+                    id_rejections.append(f"{id_key}: {reason}")
+            if not raw_id:
+                detail = "; ".join(id_rejections) if id_rejections else "no candidate id field present"
+                if len(sidecar_warnings) < 24:
+                    sidecar_warnings.append(
+                        {"file": src_label, "error": f"skipped record #{pos} with unusable identifier ({detail})"}
+                    )
                 continue
             target_idx.add_record(raw_id, item, path.parent, base, src_label)
-            lid_extra = item.get("ligand_id")
-            if isinstance(lid_extra, str) and lid_extra.strip() and lid_extra.strip() != raw_id.strip():
+            lid_extra, _lid_reason = _coerce_sidecar_raw_id(item.get("ligand_id"))
+            if lid_extra and lid_extra != raw_id:
                 # Only register bare ligand_id alias when safe & non-colliding
                 s_rel, p_rel, l_stem, _ = _normalize_safe_sidecar_id(lid_extra, path.parent, base)
                 if l_stem and l_stem != PurePosixPath(raw_id.strip().replace("\\", "/")).stem:
