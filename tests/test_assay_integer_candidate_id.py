@@ -12,7 +12,11 @@ import json
 import shutil
 from pathlib import Path
 
-from figmol.science.batch_triage import triage_folder
+from figmol.science.batch_triage import (
+    _SIDECAR_WARNING_LIMIT,
+    _resolve_sidecar_path,
+    triage_folder,
+)
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
 
@@ -228,11 +232,14 @@ def test_warning_cap_reports_the_true_total_and_how_many_are_hidden(tmp_path: Pa
 
     res = triage_folder(tdir)
     assert res["sidecar_warning_count"] == 40, "the reported count was truncated to the retention cap"
-    assert res["sidecar_warnings_shown"] == 24
-    assert res["sidecar_warnings_suppressed"] == 16
+    # One of the shown slots is reserved for the trailing notice, so the real warnings shown plus
+    # the suppressed ones must still account for every problem found.
+    assert res["sidecar_warnings_shown"] == _SIDECAR_WARNING_LIMIT
+    real_shown = res["sidecar_warnings_shown"] - 1
+    assert real_shown + res["sidecar_warnings_suppressed"] == 40
     # The list itself carries an explicit notice, so a list-only consumer is not misled either.
     notice = res["sidecar_warnings"][-1]
-    assert "16 more sidecar warning(s) not shown" in notice["error"]
+    assert f"{res['sidecar_warnings_suppressed']} more sidecar warning(s) not shown" in notice["error"]
     assert "40 total" in notice["error"]
 
 
@@ -253,28 +260,151 @@ def _bundle_dir(tmp_path: Path, bundle: dict, name: str) -> Path:
     return tdir
 
 
-def test_unresolvable_path_id_falls_back_to_alias_and_says_the_path_is_broken(tmp_path: Path):
-    """A `rel_path` that names no existing file must not cost the record its only other match."""
-    tdir = _bundle_dir(
-        tmp_path,
-        {
-            "schema": "figdock.triage_sidecar.v1",
-            "rel_path": "poses/does_not_exist.cif",
-            "ligand_id": "erlotinib",
-            "engine": "vina",
-            "vina_kcal_mol": -9.42,
-        },
-        "broken_path",
+def test_unresolvable_path_id_yields_no_value_and_names_both_sides(tmp_path: Path):
+    """Identity undecided: a declared path that resolves to nothing must NOT be replaced by a guess.
+
+    Round 3 let the `ligand_id` alias stand in here, which turned missing data into data attached to
+    the wrong structure. An undecided identity now yields no value at all, and the warning states
+    both sides so a human can adjudicate.
+    """
+    tdir = tmp_path / "undecided"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    shutil.copy(BENCH / "5O45.cif", tdir / "cyc57.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_sidecar.v1",
+                "assays": [
+                    {"rel_path": "erlotinib_v2.cif", "ligand_id": "cyc57", "kd_nm": 5.0, "assay_status": "PASS"}
+                ],
+            }
+        ),
+        encoding="utf-8",
     )
 
     res = triage_folder(tdir)
     by_name = {c["name"]: c for c in res["candidates"]}
-    assert by_name["erlotinib"]["vina_kcal_mol"] == -9.42, "broken rel_path suppressed the ligand_id fallback"
+    assert by_name["cyc57"]["assay_feedback"] is None, "the alias guess was applied to an unmeasured structure"
+    assert by_name["erlotinib"]["assay_feedback"] is None
 
-    broken = [w for w in res["sidecar_warnings"] if "does not resolve" in w["error"]]
-    assert len(broken) == 1, f"the unresolvable path was not reported: {res['sidecar_warnings']}"
-    assert "does_not_exist.cif" in broken[0]["error"]
-    assert "rel_path" in broken[0]["error"]
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1, f"the undecided identity was not reported: {res['sidecar_warnings']}"
+    msg = undecided[0]["error"]
+    assert "erlotinib_v2.cif" in msg, "the declared path is missing from the warning"
+    assert "cyc57" in msg, "the alias target is missing from the warning"
+    assert "NOT used as a substitute" in msg
+
+
+def test_stem_only_id_with_several_extension_candidates_is_undecided(tmp_path: Path):
+    """One declared stem answered by both `.cif` and `.pdb` is ambiguous, so it must yield no value."""
+    tdir = tmp_path / "multi_glob"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.pdb")
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [{"rel_path": "erlotinib", "kd_nm": 5.0}]}),
+        encoding="utf-8",
+    )
+
+    res = triage_folder(tdir)
+    assert all(c["assay_feedback"] is None for c in res["candidates"]), "an ambiguous stem id still produced a value"
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1
+    assert "erlotinib.cif" in undecided[0]["error"] and "erlotinib.pdb" in undecided[0]["error"]
+
+
+def test_path_resolution_ignores_filesystem_case_folding(tmp_path: Path):
+    """A wrong-case path must reach the same verdict on Windows/macOS as it does on Linux."""
+    tdir = tmp_path / "case_fold"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    # Proves the resolver is not merely relying on `Path.exists()`, which case-folds on this host.
+    case_insensitive_fs = (tdir / "Erlotinib.cif").exists()
+    assert _resolve_sidecar_path("Erlotinib.cif", tdir, tdir)[0] == "none"
+    assert _resolve_sidecar_path("erlotinib.cif", tdir, tdir) == ("unique", ["erlotinib.cif"])
+
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [{"rel_path": "Erlotinib.cif", "kd_nm": 5.0}]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    assert res["candidates"][0]["assay_feedback"] is None, (
+        f"a case-mismatched path produced a value (case-insensitive fs={case_insensitive_fs})"
+    )
+    assert any("identity undecided" in w["error"] for w in res["sidecar_warnings"])
+
+
+def test_identical_duplicate_records_are_not_reported_as_unused(tmp_path: Path):
+    """Two byte-identical rows are one datum stated twice, not a conflict and not an unused record."""
+    tdir = tmp_path / "identical_dupes"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_sidecar.v1",
+                "assays": [{"candidate_id": "erlotinib", "kd_nm": 5.0}, {"candidate_id": "erlotinib", "kd_nm": 5.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = triage_folder(tdir)
+    assert res["candidates"][0]["assay_feedback"]["kd_nm"] == 5.0
+    assert res["sidecar_warning_count"] == 0, f"identical duplicates produced a false warning: {res['sidecar_warnings']}"
+
+
+def test_trailing_notice_is_inside_the_cap_and_accounting_adds_up(tmp_path: Path):
+    """The "N more not shown" line must survive any consumer that re-applies the same cap."""
+    tdir = tmp_path / "cap_notice"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_sidecar.v1",
+                "assays": [{"candidate_id": {"bad": i}, "kd_nm": float(i)} for i in range(43)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = triage_folder(tdir)
+    shown = res["sidecar_warnings"]
+    assert len(shown) <= _SIDECAR_WARNING_LIMIT, "the payload exceeds the cap, so re-capping would cut the notice"
+    assert "more sidecar warning(s) not shown" in shown[-1]["error"]
+    # Re-applying the cap is a no-op: the notice is still the last entry.
+    assert shown[:_SIDECAR_WARNING_LIMIT][-1] is shown[-1]
+    real_shown = len(shown) - 1
+    assert real_shown + res["sidecar_warnings_suppressed"] == res["sidecar_warning_count"] == 43
+
+
+def test_max_files_truncation_is_not_reported_as_unmatched_rows(tmp_path: Path):
+    """Rows whose structure was never scanned must not be described as matching nothing."""
+    tdir = tmp_path / "truncated"
+    tdir.mkdir()
+    for i in range(8):
+        shutil.copy(BENCH / "1M17.cif", tdir / f"cand{i:02d}.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_sidecar.v1",
+                "assays": [{"candidate_id": f"cand{i:02d}", "kd_nm": float(i)} for i in range(8)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = triage_folder(tdir, max_files=3)
+    assert res["scanned_count"] == 3
+    assert not any("matched no structure" in w["error"] for w in res["sidecar_warnings"]), (
+        f"truncated rows were blamed on the data: {res['sidecar_warnings']}"
+    )
+    trunc = [w for w in res["sidecar_warnings"] if "truncated at max_files" in w["error"]]
+    assert len(trunc) == 1, f"the truncation was not explained: {res['sidecar_warnings']}"
+    assert "5 row(s) unmatched" in trunc[0]["error"]
+    assert "never scanned" in trunc[0]["error"]
 
 
 def test_unpaired_pose_warns_even_when_rel_path_key_exists_but_is_empty(tmp_path: Path):
@@ -331,3 +461,42 @@ def test_shape_a_non_string_complex_cif_is_reported_not_silently_dropped(tmp_pat
     assert len(dropped) == 1, f"the dropped Shape A complex was not reported: {res['sidecar_warnings']}"
     assert "12345" in dropped[0]["error"]
     assert "complexes[1]" in dropped[0]["error"]
+
+
+def test_no_field_combination_can_turn_an_undecided_identity_back_into_a_value(tmp_path: Path):
+    """The structural guarantee behind "undecided identity yields no value".
+
+    Enumerates every path-like identifier as the winning key crossed with every other identifier
+    field that could tempt a fallback. If any branch is ever added that guesses an object when the
+    declared path does not resolve, one of these combinations starts producing a value and fails.
+    """
+    path_keys = ["rel_path", "complex_cif", "filename"]
+    alias_keys = ["ligand_id", "candidate_id", "construct_id", "name", "stem", "design", "pose_id"]
+    checked = 0
+    for p_key in path_keys:
+        for a_key in alias_keys:
+            tdir = tmp_path / f"undecided_{p_key}_{a_key}"
+            tdir.mkdir()
+            shutil.copy(BENCH / "1M17.cif", tdir / "erlotinib.cif")
+            shutil.copy(BENCH / "5O45.cif", tdir / "cyc57.cif")
+            # The path-like key points nowhere; the alias names a real, different structure.
+            record = {p_key: "erlotinib_v2.cif", a_key: "cyc57", "kd_nm": 5.0}
+            (tdir / "assay_results.json").write_text(
+                json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [record]}), encoding="utf-8"
+            )
+            res = triage_folder(tdir)
+            if p_key == "filename" and a_key in ("candidate_id", "construct_id", "name", "stem"):
+                # These outrank `filename`, so the broken path is never the winning identifier and
+                # the alias is the record's real, unambiguous id -- a value here is correct.
+                assert any(c["assay_feedback"] for c in res["candidates"])
+                continue
+            checked += 1
+            assert all(c["assay_feedback"] is None for c in res["candidates"]), (
+                f"{p_key}+{a_key}: an undecided identity produced a value on "
+                f"{[c['name'] for c in res['candidates'] if c['assay_feedback']]}"
+            )
+            assert any("identity undecided" in w["error"] for w in res["sidecar_warnings"]), (
+                f"{p_key}+{a_key}: undecided identity was not reported"
+            )
+    # rel_path x7 + complex_cif x7 + filename x3 (design/pose_id/ligand_id rank below it).
+    assert checked == 17, f"expected 17 undecided combinations, exercised {checked}"

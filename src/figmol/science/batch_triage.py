@@ -228,12 +228,34 @@ class _SidecarWarnings(list[dict[str, str]]):
 
     def append(self, item: dict[str, str]) -> None:
         self.total += 1
-        if len(self) < _SIDECAR_WARNING_LIMIT:
+        # One slot is RESERVED for the "N more not shown" notice, so the notice lives inside the
+        # cap and can never be the thing a consumer's own cap cuts off. Without the reservation the
+        # notice sat at index 24 of a 24-item budget and any re-capping consumer dropped it -- the
+        # one line that must always survive.
+        if len(self) < _SIDECAR_WARNING_LIMIT - 1:
             super().append(item)
 
     @property
     def suppressed(self) -> int:
         return max(0, self.total - len(self))
+
+    def entries(self) -> list[dict[str, str]]:
+        """Retained warnings, with the truncation notice as the guaranteed last entry.
+
+        Never longer than `_SIDECAR_WARNING_LIMIT`, so applying that cap again is a no-op.
+        """
+        out = list(self)
+        if self.suppressed:
+            out.append(
+                {
+                    "file": "(sidecar warning cap)",
+                    "error": (
+                        f"{self.suppressed} more sidecar warning(s) not shown "
+                        f"({self.total} total, showing first {len(self)})"
+                    ),
+                }
+            )
+        return out
 
 
 def _warning_total(warnings_out: list[dict[str, str]]) -> int:
@@ -332,32 +354,38 @@ def _normalize_safe_sidecar_id(
     return scoped_rel, parent_rel, stem or None, None
 
 
-def _sidecar_path_resolves(raw_id: str, src_parent: Path, base: Path) -> bool:
-    """Does a path-like sidecar id name a file that actually exists under `base`?
+def _resolve_sidecar_path(raw_id: str, src_parent: Path, base: Path) -> tuple[str, list[str]]:
+    """Resolve a path-like sidecar id against the folder, case-exactly.
 
-    Mirrors what `_SidecarLayerIndex.lookup` can match: the scoped relative path as written, the
-    same path with any extension (ids are often written stem-only), and the bare stem beside the
-    sidecar. Used to decide whether a declared path is authoritative or merely broken.
+    Returns `(status, candidates)` where status is `"unique"` (exactly one file), `"ambiguous"`
+    (a stem-only id that several files answer to, e.g. `x.cif` and `x.pdb`) or `"none"`.
+
+    Name comparison is done against a directory listing rather than by `Path.exists()` so that a
+    case-insensitive filesystem (Windows, macOS) reaches the SAME verdict as a case-sensitive one
+    (Linux): `Erlotinib.cif` must not quietly resolve to `erlotinib.cif` on one platform only.
     """
-    scoped_rel, parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
+    scoped_rel, _parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
     if err or not scoped_rel:
-        return False
+        return "none", []
     cand = base / scoped_rel
-    if cand.exists():
-        return True
     try:
-        if cand.parent.is_dir() and any(p.is_file() for p in cand.parent.glob(f"{cand.name}.*")):
-            return True
+        if not cand.parent.is_dir():
+            return "none", []
+        entries = [e for e in cand.parent.iterdir() if e.is_file()]
     except OSError:
-        return False
+        return "none", []
+    scoped_parent = PurePosixPath(scoped_rel).parent
+    # 1. The path exactly as written.
+    if any(e.name == cand.name for e in entries):
+        return "unique", [scoped_rel]
+    # 2. A stem-only id ("rank01") answered by "rank01.<ext>"; several extensions == ambiguous.
     if stem:
-        for probe_dir in {base / parent_rel if parent_rel else base, src_parent}:
-            try:
-                if probe_dir.is_dir() and any(p.is_file() for p in probe_dir.glob(f"{stem}.*")):
-                    return True
-            except OSError:
-                continue
-    return False
+        hits = sorted((scoped_parent / e.name).as_posix() for e in entries if e.stem == cand.name)
+        if len(hits) == 1:
+            return "unique", hits
+        if len(hits) > 1:
+            return "ambiguous", hits
+    return "none", []
 
 
 def _canonical_rec_signature(rec: dict[str, Any]) -> str:
@@ -393,25 +421,49 @@ class _SidecarLayerIndex:
         # registered, `lookup` marks the ones it hands out, and `report_unmatched` warns about the
         # rest. Reporting the *fact* of a non-match centrally is what keeps a newly added ingest
         # shortcut from inventing another silent drop.
-        self._registry: dict[int, dict[str, Any]] = {}
+        # Keyed by (source file, canonical content signature) rather than object identity: two
+        # byte-identical rows are the SAME datum stated twice, not two records one of which went
+        # unused, so they must collapse into one entry instead of manufacturing a false warning.
+        self._registry: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _register(self, rec: dict[str, Any], src_label: str, id_desc: str) -> None:
         self._registry.setdefault(
-            id(rec), {"rec": rec, "src_label": src_label, "id_desc": id_desc, "matched": False}
+            (src_label, _canonical_rec_signature(rec)),
+            {"src_label": src_label, "id_desc": id_desc, "matched": False},
         )
 
     def _mark_matched(self, rec: dict[str, Any] | None) -> None:
         if rec is None or rec is _AMBIGUOUS_SIDECAR:
             return
-        entry = self._registry.get(id(rec))
-        if entry is not None:
-            entry["matched"] = True
+        sig = _canonical_rec_signature(rec)
+        for (_src, entry_sig), entry in self._registry.items():
+            if entry_sig == sig:
+                entry["matched"] = True
 
-    def report_unmatched(self) -> None:
-        """Warn for every accepted record that no structure in the folder ever claimed."""
-        for entry in self._registry.values():
-            if entry["matched"]:
-                continue
+    def report_unmatched(self, truncation: str | None = None) -> None:
+        """Warn for every accepted record that no structure in the folder ever claimed.
+
+        When the file scan was cut short by `max_files`, an unmatched row does NOT mean the row has
+        no structure -- its structure may simply never have been scanned. Saying otherwise would be
+        misleading, so in that case the rows are reported as one aggregate note that names the
+        truncation instead of N claims that each row matched nothing.
+        """
+        unmatched = [e for e in self._registry.values() if not e["matched"]]
+        if not unmatched:
+            return
+        if truncation:
+            by_file: dict[str, list[str]] = {}
+            for entry in unmatched:
+                by_file.setdefault(entry["src_label"], []).append(entry["id_desc"])
+            for src_label, ids in sorted(by_file.items()):
+                shown = ", ".join(sorted(ids)[:4]) + (", ..." if len(ids) > 4 else "")
+                self._warn(
+                    src_label,
+                    f"{self.layer_name}: {len(ids)} row(s) unmatched because the scan was truncated at "
+                    f"{truncation}; these rows may belong to files that were never scanned ({shown})",
+                )
+            return
+        for entry in unmatched:
             self._warn(
                 entry["src_label"],
                 f"{self.layer_name}: record {entry['id_desc']} matched no structure in the scanned folder (data unused)",
@@ -762,23 +814,46 @@ def _load_bundle_and_assay_sidecars(
                         "error": f"record #{pos} fell back to {raw_id_key}='{raw_id[:48]}' ({'; '.join(id_rejections)})",
                     }
                 )
+            # ---- The single identity chokepoint -------------------------------------------------
+            # A record whose declared path does not resolve to exactly one file has an UNDECIDED
+            # identity. An undecided identity yields NO VALUE: guessing a different object (e.g. the
+            # ligand_id alias) would replace a known uncertainty with an invented certainty, and a
+            # wrong attachment is worse than missing data. Both sides are reported so a human can
+            # adjudicate. This `continue` is the only outcome for an undecided identity -- there is
+            # no branch below it that can turn an undecided identity back into a value.
+            if raw_id_key in _SIDECAR_PATH_ID_KEYS:
+                status, candidates = _resolve_sidecar_path(raw_id, path.parent, base)
+                if status != "unique":
+                    alias_id, _alias_reason = _coerce_sidecar_raw_id(item.get("ligand_id"))
+                    if alias_id and alias_id != raw_id:
+                        alias_status, alias_hits = _resolve_sidecar_path(alias_id, path.parent, base)
+                        alias_note = (
+                            f"; ligand_id='{alias_id[:48]}' points at {alias_hits[0] if alias_hits else 'nothing'}"
+                            f" ({alias_status}) and was NOT used as a substitute"
+                        )
+                    else:
+                        alias_note = "; no alternative identifier on this record"
+                    detail = (
+                        f"resolves to {len(candidates)} files ({', '.join(candidates[:4])})"
+                        if status == "ambiguous"
+                        else "resolves to no file in the scanned folder"
+                    )
+                    sidecar_warnings.append(
+                        {
+                            "file": src_label,
+                            "error": (
+                                f"record #{pos} identity undecided: {raw_id_key}='{raw_id[:64]}' {detail}"
+                                f"{alias_note}; no value applied, verify manually"
+                            ),
+                        }
+                    )
+                    continue
             target_idx.add_record(raw_id, item, path.parent, base, src_label)
-            # A path-like id is authoritative ONLY while it actually resolves to a structure. When it
-            # resolves, no alias may be registered (an alias could only bolt these scores onto a
-            # second structure that merely happens to be stem-named after the ligand). When it does
-            # NOT resolve, suppressing the alias would remove the record's last chance of matching
-            # anything -- so say the path is broken and let the alias stand in.
-            path_id_broken = False
-            if raw_id_key in _SIDECAR_PATH_ID_KEYS and not _sidecar_path_resolves(raw_id, path.parent, base):
-                path_id_broken = True
-                sidecar_warnings.append(
-                    {
-                        "file": src_label,
-                        "error": f"record #{pos}: {raw_id_key}='{raw_id[:64]}' does not resolve to any file in the scanned folder",
-                    }
-                )
+            # The path resolved, so it IS authoritative and no alias may be registered: an alias
+            # could only bolt these scores onto a second structure that merely happens to be
+            # stem-named after the ligand.
             lid_extra, _lid_reason = _coerce_sidecar_raw_id(item.get("ligand_id"))
-            if lid_extra and lid_extra != raw_id and (path_id_broken or raw_id_key not in _SIDECAR_PATH_ID_KEYS):
+            if lid_extra and lid_extra != raw_id and raw_id_key not in _SIDECAR_PATH_ID_KEYS:
                 # Only register bare ligand_id alias when safe & non-colliding
                 s_rel, p_rel, l_stem, _ = _normalize_safe_sidecar_id(lid_extra, path.parent, base)
                 if l_stem and l_stem != PurePosixPath(raw_id.strip().replace("\\", "/")).stem:
@@ -1146,7 +1221,14 @@ def triage_folder(
     found.sort(key=lambda p: p.resolve().as_posix())
     raw_max = _safe_float(max_files)
     eff_max = int(raw_max) if raw_max is not None else 200
-    unique_files = list(dict.fromkeys(found))[: max(1, min(eff_max, 500))]
+    _all_unique = list(dict.fromkeys(found))
+    _scan_cap = max(1, min(eff_max, 500))
+    unique_files = _all_unique[:_scan_cap]
+    scan_truncation = (
+        f"max_files={_scan_cap} (scanned {len(unique_files)} of {len(_all_unique)} structure files found)"
+        if len(_all_unique) > len(unique_files)
+        else None
+    )
     stem_counts = Counter(p.stem for p in unique_files)
     eff_seq_id = _safe_float(seq_cluster_identity)
     seq_cluster_identity = min(1.0, max(0.0, eff_seq_id if eff_seq_id is not None else 0.70))
@@ -1476,7 +1558,7 @@ def triage_folder(
     # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.
     # Reporting it here covers EVERY ingest path at once (invariant 1), including ones added later.
     for _layer in (bindcraft_index, bundle_index, assay_overlay_index, assay_base_index):
-        _layer.report_unmatched()
+        _layer.report_unmatched(scan_truncation)
 
     # Sequence clustering (MMseqs2 MIT if present, else deterministic k-mer identity)
     seq_clusters = cluster_sequences(
@@ -1497,19 +1579,9 @@ def triage_folder(
     hotspots = [k for k, _ in sorted(hotspot_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:18]]
     heatmap_svg = render_ifp_heatmap_svg(rows[:20], hotspots)
 
-    # Surface the retention cap inline too: consumers that only render the list (e.g. the Batch
-    # Triage drawer tooltip) must not imply these are all the sidecar problems there were.
-    shown_sidecar_warnings: list[dict[str, str]] = list(sidecar_warnings)
-    if sidecar_warnings.suppressed:
-        shown_sidecar_warnings.append(
-            {
-                "file": "(sidecar warning cap)",
-                "error": (
-                    f"{sidecar_warnings.suppressed} more sidecar warning(s) not shown "
-                    f"({sidecar_warnings.total} total, showing first {_SIDECAR_WARNING_LIMIT})"
-                ),
-            }
-        )
+    # The buffer itself materializes the trailing notice inside the cap (see `_SidecarWarnings`),
+    # so consumers that render only the list are not misled and cannot cut the notice off.
+    shown_sidecar_warnings: list[dict[str, str]] = sidecar_warnings.entries()
 
     return {
         "folder": str(base),
@@ -1518,7 +1590,7 @@ def triage_folder(
         "error_count": len(errors),
         "errors": errors[:10],
         "sidecar_warning_count": sidecar_warnings.total,
-        "sidecar_warnings_shown": len(sidecar_warnings),
+        "sidecar_warnings_shown": len(shown_sidecar_warnings),
         "sidecar_warnings_suppressed": sidecar_warnings.suppressed,
         "sidecar_warnings": shown_sidecar_warnings,
         "model_families": dict(sorted(model_family_counts.items())),
