@@ -422,7 +422,8 @@ class _ScannedStructures:
         self._full = _ScannedStructures._build(list(all_keys) if all_keys is not None else list(keys))
         self.by_dir_name: dict[tuple[str, str], list[str]] = self._scanned["by_dir_name"]
         self.by_name: dict[str, list[str]] = self._scanned["by_name"]
-        self.ambiguous_verdicts: list[tuple[str, str, list[str]]] = []
+        # (warning entry to amend or None if the cap dropped it, candidate keys)
+        self.ambiguous_verdicts: list[tuple[dict[str, str] | None, list[str]]] = []
 
     @staticmethod
     def key_for(fpath: Path, base: Path) -> str:
@@ -494,11 +495,22 @@ class _ScannedStructures:
         if declared_dir:
             dir_has_scan = any(k == parent or k.startswith(parent + "/") for k in self.keys)
             if not dir_has_scan:
+                # The most common cause by far is an export written relative to a different root,
+                # so say that outright: "directory not in the scanned set" otherwise reads as
+                # "the file is missing" and sends people looking for the wrong thing.
+                trunc_note = (
+                    f" (the scan was truncated at {self.truncation}, which may be why nothing under "
+                    f"'{parent}' was scanned)"
+                    if self.truncation
+                    else ""
+                )
                 return (
                     "none",
                     [],
-                    f"declared directory '{parent}' is not in the scanned set; a same-named file "
-                    f"elsewhere in the folder is NOT substituted",
+                    f"declared directory '{parent}' is not in the scanned set{trunc_note}; a "
+                    f"same-named file elsewhere in the folder is NOT substituted -- if every record "
+                    f"looks like this, the export's root directory probably differs from the "
+                    f"scanned folder",
                 )
             return "none", [], f"matches no scanned structure inside the declared directory '{parent}'"
         if pp.suffix:
@@ -604,8 +616,15 @@ class _SidecarLayerIndex:
                 f"{self.layer_name}: record {entry['id_desc']} matched no structure in the scanned folder (data unused)",
             )
 
-    def _warn(self, src_label: str, msg: str) -> None:
-        self.warnings_out.append({"file": src_label, "error": msg})
+    def _warn(self, src_label: str, msg: str) -> dict[str, str] | None:
+        """Append a warning and return the retained entry, or None if the cap dropped it.
+
+        Returning the entry lets a caller amend that SAME warning later instead of appending a
+        second one that the cap could separate from it.
+        """
+        item = {"file": src_label, "error": msg}
+        self.warnings_out.append(item)
+        return item if self.warnings_out and self.warnings_out[-1] is item else None
 
     def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_rel:
@@ -681,8 +700,6 @@ class _SidecarLayerIndex:
         # the sidecar's own folder produced one.
         declared_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
         status, candidates, detail = self.scan.resolve(scoped_rel, declared_dir)
-        if status == "ambiguous":
-            self.scan.ambiguous_verdicts.append((src_label, raw_id[:64], list(candidates)))
         alias_note = "; no alternative identifier on this record"
         alias_rel: str | None = None
         if alias_id and alias_id != raw_id:
@@ -696,11 +713,16 @@ class _SidecarLayerIndex:
                     f" ({a_status}) and was NOT used as a substitute"
                 )
         if status != "unique":
-            self._warn(
+            entry = self._warn(
                 src_label,
                 f"{self.layer_name}: {record_label} identity undecided: {id_key}='{raw_id[:64]}' "
                 f"{detail}{alias_note}; no value applied, verify manually",
             )
+            if status == "ambiguous":
+                # Whether a candidate turns out to be unparsable is only known after the structures
+                # are read, so the note is folded back into THIS entry rather than appended as a
+                # separate warning that the retention cap could drop on its own.
+                self.scan.ambiguous_verdicts.append((entry, list(candidates)))
             return False
         # NOTE: when the winning identifier resolves, it is authoritative and the alias is simply
         # ignored. Treating a differing alias as a conflict here was wrong: a FigDock pose's
@@ -1722,19 +1744,18 @@ def triage_folder(
         r["scale_rank"] = scale_counters[sc]
 
     # An ambiguity whose candidates include a file that could not be parsed must say so: otherwise
-    # the user hunts for a duplicate structure when the real obstacle is an unreadable file.
-    for amb_src, amb_id, amb_cands in scan_ctx.ambiguous_verdicts:
+    # the user hunts for a duplicate structure when the real obstacle is an unreadable file. The
+    # note is merged into the ambiguity warning itself, so the two can only survive or vanish
+    # together and the explanation never depends on where the retention cap happens to fall.
+    for amb_entry, amb_cands in scan_ctx.ambiguous_verdicts:
+        if amb_entry is None:
+            continue
         broken = [c for c in amb_cands if c in unparsable_keys]
         if broken:
-            sidecar_warnings.append(
-                {
-                    "file": amb_src,
-                    "error": (
-                        f"identifier '{amb_id}' was judged ambiguous, and {len(broken)} of its "
-                        f"candidates could not be parsed as structures ({', '.join(broken[:4])}); "
-                        f"the ambiguity stands because an unreadable file is still a file"
-                    ),
-                }
+            amb_entry["error"] += (
+                f" [{len(broken)} of the candidates could not be parsed as structures "
+                f"({', '.join(broken[:4])}); the ambiguity stands because an unreadable file is "
+                f"still a file]"
             )
 
     # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.

@@ -761,3 +761,74 @@ def test_a_junk_identifier_field_outranked_by_a_good_one_is_still_reported(tmp_p
     reported = [w for w in res["sidecar_warnings"] if "filename" in w["error"]]
     assert len(reported) == 1, f"the junk filename was silently ignored: {res['sidecar_warnings']}"
     assert "unsupported id type dict" in reported[0]["error"]
+
+
+# --- Round-7: information that must always be visible cannot depend on list position ------
+
+
+def test_unparsable_candidate_note_rides_inside_the_ambiguity_warning(tmp_path: Path):
+    """The explanation must live in the ambiguity warning itself, not in a droppable extra entry.
+
+    With 61 warnings against a 24-entry retention cap, a separately appended note lands past the
+    cap and disappears. Folded into the ambiguity warning it survives exactly as long as the
+    verdict it explains.
+    """
+    tdir = tmp_path / "noisy_unparsable"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "x.cif")
+    (tdir / "x.mmcif").write_bytes(b"")  # discovered, but unparsable
+    records = [{"candidate_id": "x", "kd_nm": 5.0}]
+    records += [{"candidate_id": {"junk": i}, "kd_nm": 1.0} for i in range(60)]
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": records}), encoding="utf-8"
+    )
+
+    res = triage_folder(tdir)
+    assert res["sidecar_warning_count"] > _SIDECAR_WARNING_LIMIT, "the cap must actually be under pressure"
+    assert res["sidecar_warnings_suppressed"] > 0
+
+    ambiguity = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(ambiguity) == 1, f"the ambiguity verdict itself was lost: {res['sidecar_warnings'][:3]}"
+    assert "could not be parsed as structures" in ambiguity[0]["error"], (
+        "the explanation was separated from the verdict and dropped by the cap"
+    )
+    assert "x.mmcif" in ambiguity[0]["error"]
+    # And it must not ALSO exist as a standalone entry that could drift away from the verdict.
+    standalone = [w for w in res["sidecar_warnings"] if w["error"].startswith("identifier '")]
+    assert standalone == [], f"the note is still appended separately: {standalone}"
+
+
+def test_wrong_export_root_is_named_as_such_not_as_a_missing_file(tmp_path: Path):
+    """A declared directory outside the scan is most often a wrong export root; say so."""
+    tdir = _single_record_folder(
+        tmp_path, "wrong_root", {"cyc57.cif": "5O45.cif"}, {"rel_path": "exports/run12/cyc57", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == []
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1
+    msg = undecided[0]["error"]
+    assert "declared directory 'exports/run12' is not in the scanned set" in msg
+    assert "root directory probably differs from the scanned folder" in msg, (
+        "a wrong export root reads as a missing file"
+    )
+
+
+def test_every_truncation_caused_undecided_verdict_names_the_truncation(tmp_path: Path):
+    """Invariant B's visibility half: if truncation is why, the warning has to say max_files."""
+    cases = {
+        # identifier -> folder layout; each is undecided only because max_files cut the scan short
+        "ambiguous_across_full_list": ({"x.cif": "1M17.cif", "x.mmcif": "5O45.cif"}, "x"),
+        "declared_file_truncated_away": ({"a/x.cif": "1M17.cif", "b/x.cif": "5O45.cif"}, "b/x.cif"),
+        "declared_dir_truncated_away": ({"a/x.cif": "1M17.cif", "b/y.cif": "5O45.cif"}, "b/nothere"),
+        "bare_name_truncated_away": ({"a.cif": "1M17.cif", "zz.cif": "5O45.cif"}, "zz"),
+    }
+    for label, (files, ident) in cases.items():
+        tdir = _single_record_folder(tmp_path, f"trunc_{label}", files, {"rel_path": ident, "kd_nm": 5.0})
+        res = triage_folder(tdir, max_files=1)
+        assert _value_carriers(res, tdir) == [], f"{label}: produced a value"
+        undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+        assert len(undecided) == 1, f"{label}: not reported: {res['sidecar_warnings']}"
+        assert "max_files=1" in undecided[0]["error"], (
+            f"{label}: truncation is the cause but is not named: {undecided[0]['error']}"
+        )
