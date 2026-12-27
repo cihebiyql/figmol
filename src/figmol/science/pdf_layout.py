@@ -316,7 +316,17 @@ def _merge_adjacent_scripts(scripts: list[TextSpan]) -> list[TextSpan]:
                     prev.x1 = max(prev.x1, sc.x1)
                     continue
         merged.append(
-            TextSpan(sc.x0, sc.x1, sc.y, sc.font_size, sc.text, sc.rotated, sc.positioned, sc.seq_idx)
+            TextSpan(
+                sc.x0,
+                sc.x1,
+                sc.y,
+                sc.font_size,
+                sc.text,
+                sc.rotated,
+                sc.positioned,
+                sc.seq_idx,
+                sc.exact_width,
+            )
         )
     return merged
 
@@ -344,9 +354,19 @@ def _attach_scripts_to_baselines(spans: list[TextSpan], body_fs: float) -> list[
     if not scripts or not baselines:
         return spans
 
-    # Work on copies so we don't mutate caller objects
+    # Work on copies so we don't mutate caller objects (preserve exact_width!)
     base_copies = [
-        TextSpan(sp.x0, sp.x1, sp.y, sp.font_size, sp.text, sp.rotated, sp.positioned, sp.seq_idx)
+        TextSpan(
+            sp.x0,
+            sp.x1,
+            sp.y,
+            sp.font_size,
+            sp.text,
+            sp.rotated,
+            sp.positioned,
+            sp.seq_idx,
+            sp.exact_width,
+        )
         for sp in baselines
     ]
     scripts_sorted = _merge_adjacent_scripts(scripts)
@@ -364,7 +384,25 @@ def _attach_scripts_to_baselines(spans: list[TextSpan], body_fs: float) -> list[
             # Prefer attaching immediately after `b` (same horizontal neighborhood, never across a column gutter!)
             max_gap = max(8.0, 1.35 * b.font_size)
             if b.x0 - 2.0 <= sc.x0 <= b.x1 + max_gap:
-                horiz_d = max(0.0, sc.x0 - b.x1)
+                # Never steal a script across an intervening baseline span on the same line
+                # (e.g. `at 2.7` followed by separate `Å` span and superscript `2` must attach `2` to `Å`, not `2.7`!)
+                line_tol = max(2.5, 0.45 * b.font_size)
+                blocked_by_intervening = any(
+                    j != i
+                    and abs(other.y - b.y) <= line_tol
+                    and b.x0 < other.x0 <= sc.x0 + 1.5
+                    for j, other in enumerate(base_copies)
+                )
+                if blocked_by_intervening:
+                    continue
+                # Penalize overshoot (`b.x1 > sc.x0`) instead of rewarding it with 0.0!
+                if sc.x0 >= b.x1:
+                    horiz_d = sc.x0 - b.x1
+                else:
+                    overshoot = b.x1 - sc.x0
+                    if b.exact_width and overshoot > max(4.0, 0.8 * b.font_size):
+                        continue
+                    horiz_d = overshoot * 2.5
                 score = horiz_d + 0.5 * abs(dy)
                 if score < best_dist:
                     best_dist = score
@@ -440,11 +478,17 @@ def _join_spans_inline(spans: list[TextSpan]) -> str:
             out.append(cur_txt)
         else:
             need_space = gap > 0.14 * fs_ref
-            # Avoid false space before closing punctuation/decimals when gap is marginal
-            if need_space and gap < 0.28 * fs_ref and (
-                cur_txt[0] in ".,;:)]?!%"
-                or prev_txt[-1] in "([“‘"
-                or (prev_txt.endswith(".") and cur_txt[0].isdigit() and len(prev_txt) >= 2 and prev_txt[-2].isdigit())
+            # Avoid false space before closing punctuation when gap is marginal,
+            # or across a split decimal (`2.` + `78`) where slight width estimation error could insert a space.
+            is_split_decimal = (
+                prev_txt.endswith(".")
+                and cur_txt[0].isdigit()
+                and len(prev_txt) >= 2
+                and prev_txt[-2].isdigit()
+            )
+            if need_space and (
+                (gap < 0.28 * fs_ref and (cur_txt[0] in ".,;:)]?!%" or prev_txt[-1] in "([“‘"))
+                or (is_split_decimal and gap < (0.55 if not prev.exact_width else 0.30) * fs_ref)
             ):
                 need_space = False
             if need_space:
@@ -475,17 +519,14 @@ def _group_spans_into_rows(spans: list[TextSpan], body_fs: float) -> list[list[T
             row_ys.append(sp.y)
     for r in rows:
         r.sort(key=lambda s: (s.x0, s.seq_idx))
-        # Clamp estimated-width overshoots when a font omitted /Widths (e.g. synthetic Base-14 PDFs)
-        # and another distinct span starts far to its right on the same visual row.
+        # Only clamp genuine physical overlaps (never carve artificial whitespace gaps between non-overlapping spans!)
         for idx_s in range(len(r) - 1):
             cur_s = r[idx_s]
             nxt_s = r[idx_s + 1]
             if cur_s.text.strip() == nxt_s.text.strip():
                 continue
-            if not cur_s.exact_width and (nxt_s.x0 - cur_s.x0) >= 120.0 and cur_s.x1 > nxt_s.x0 - 12.0:
-                cur_s.x1 = max(cur_s.x0 + 10.0, nxt_s.x0 - 14.0)
-            elif (nxt_s.x0 - cur_s.x0) >= 120.0 and cur_s.x1 > nxt_s.x0 + 25.0:
-                cur_s.x1 = max(cur_s.x0 + 10.0, nxt_s.x0 - 12.0)
+            if cur_s.x1 > nxt_s.x0:
+                cur_s.x1 = max(cur_s.x0 + 2.0, nxt_s.x0)
     return rows
 
 
@@ -503,6 +544,7 @@ def _norm_edge_sig(text: str) -> str:
 def _strip_headers_footers_watermarks(
     page_rows_list: list[list[list[TextSpan]]],
     page_boxes: list[tuple[float, float, float, float]],
+    page_body_fs: list[float],
 ) -> tuple[list[list[list[TextSpan]]], list[list[str]]]:
     """Identify and strip running headers, running footers, standalone page numbers, and watermarks.
 
@@ -533,15 +575,15 @@ def _strip_headers_footers_watermarks(
             if r_idx >= len(rows) - 2 or ry <= bot_cut:
                 bot_sig_pages.setdefault(sig, set()).add(p_idx)
 
-    # Signatures repeating on >= 2 distinct pages (when doc has >= 3 pages) are running headers/footers
-    min_repeat = 2 if n_pages >= 3 else 999
+    # Signatures repeating on >= 2 distinct pages (including 2-page PDFs!) are running headers/footers
+    min_repeat = 2 if n_pages >= 2 else 999
     repeated_top = {sig for sig, ps in top_sig_pages.items() if len(ps) >= min_repeat and len(sig) >= 3}
     repeated_bot = {sig for sig, ps in bot_sig_pages.items() if len(ps) >= min_repeat and len(sig) >= 3}
 
     cleaned: list[list[list[TextSpan]]] = []
     provenance: list[list[str]] = []
 
-    for rows, box in zip(page_rows_list, page_boxes, strict=True):
+    for rows, box, bfs in zip(page_rows_list, page_boxes, page_body_fs, strict=True):
         _, by0, _, by1 = box
         bh = max(100.0, by1 - by0)
         top_cut = by1 - 0.11 * bh
@@ -551,8 +593,10 @@ def _strip_headers_footers_watermarks(
         p_clean: list[list[TextSpan]] = []
         p_prov: list[str] = []
 
+        row_ys = [sum(s.y for s in r) / len(r) for r in rows]
         for r_idx, row in enumerate(rows):
-            ry = sum(s.y for s in row) / len(row)
+            ry = row_ys[r_idx]
+            row_fs = max(s.font_size for s in row)
             txt = _join_spans_inline(row)
             if not txt:
                 continue
@@ -570,10 +614,26 @@ def _strip_headers_footers_watermarks(
             is_top = r_idx < 2 or ry >= top_cut
             is_bot = r_idx >= len(rows) - 2 or ry <= bot_cut
 
-            if is_top and sig in repeated_top:
+            if is_top and sig in repeated_top and (n_pages >= 3 or (ry >= top_cut and len(txt) <= 120)):
                 continue
-            if is_bot and sig in repeated_bot:
+            if is_bot and sig in repeated_bot and (n_pages >= 3 or (ry <= bot_cut and len(txt) <= 120)):
                 continue
+
+            # Isolated non-repeating odd/even running header/footer in the extreme top/bottom 8% margin:
+            # smaller font than body, separated by a wide margin gap (>=2.4*body_fs), short, not a heading/caption.
+            if (
+                n_pages >= 2
+                and len(rows) >= 2
+                and len(txt) <= 110
+                and row_fs <= 0.88 * bfs
+                and not _SECTION_HEADING_RE.match(txt)
+                and not _CAPTION_START_RE.match(txt)
+                and not _TABLE_TITLE_RE.match(txt)
+            ):
+                if r_idx == 0 and ry >= by1 - 0.08 * bh and (ry - row_ys[1]) >= max(24.0, 2.4 * bfs):
+                    continue
+                if r_idx == len(rows) - 1 and ry <= by0 + 0.08 * bh and (row_ys[-2] - ry) >= max(24.0, 2.4 * bfs):
+                    continue
 
             # Standalone bare page numbers in top/bottom 9% margin (when page has real content)
             if (
@@ -618,6 +678,63 @@ def _is_tabular_row(row: list[TextSpan], body_fs: float) -> bool:
     return len(chunks) >= 3 and med_words <= 2.5
 
 
+def _split_row_across_gutter(
+    r: list[TextSpan],
+    gx: float,
+    min_gap: float,
+    left_margin_ref: float | None = None,
+    right_edge_ref: float | None = None,
+    body_fs: float = 10.0,
+) -> tuple[list[TextSpan], list[TextSpan], list[TextSpan], bool]:
+    """Partition row spans into (left, right, crossing, has_clean_gutter_gap) around `gx`.
+
+    For unmetricized synthetic fonts (`exact_width=False`), safely handles estimated-width
+    overshoot of a left-column span into a distinct right-column span without altering
+    inline spacing or tearing full-width lines with mid-line font switches.
+    """
+    left = [sp for sp in r if sp.x1 <= gx + 1.5]
+    right = [sp for sp in r if sp.x0 >= gx - 1.5]
+    crossing = [sp for sp in r if sp.x0 < gx - 1.5 and sp.x1 > gx + 1.5]
+
+    # Case 1: unmetricized 2-span row where left-column span (`exact_width=False`, x0 far left of gx)
+    # estimated-overshot into a right-column span starting cleanly at `>= gx`.
+    if (
+        len(crossing) == 1
+        and not crossing[0].exact_width
+        and crossing[0].x0 < gx - 100.0
+        and right
+        and not left
+        and min(sp.x0 for sp in right) >= gx
+        and crossing[0].x1 <= min(sp.x0 for sp in right) + 12.0
+    ):
+        left = [crossing[0]]
+        crossing = []
+        return left, right, crossing, True
+
+    # Case 2: single unmetricized left-column body span whose estimated x1 slightly overshoots gx
+    if (
+        len(r) == 1
+        and len(crossing) == 1
+        and not crossing[0].exact_width
+        and left_margin_ref is not None
+        and right_edge_ref is not None
+        and crossing[0].font_size <= 1.15 * body_fs
+        and abs(crossing[0].x0 - left_margin_ref) <= 18.0
+        and crossing[0].x1 < gx + 0.42 * max(80.0, right_edge_ref - gx)
+    ):
+        return [crossing[0]], [], [], True
+
+    if crossing:
+        return left, right, crossing, False
+    if left and right:
+        gap = min(sp.x0 for sp in right) - max(sp.x1 for sp in left)
+        # Allow minor unmetricized left-span overshoot into right column when spans are column-wide apart
+        if gap < min_gap and not left[-1].exact_width and left[-1].x0 < gx - 100.0 and (min(sp.x0 for sp in right) - left[-1].x0) >= 200.0:
+            return left, right, [], True
+        return left, right, [], gap >= min_gap
+    return left, right, [], True
+
+
 def _detect_page_gutter(
     rows: list[list[TextSpan]],
     body_fs: float,
@@ -625,7 +742,9 @@ def _detect_page_gutter(
 ) -> tuple[float | None, int]:
     """Find a genuine 2-column vertical gutter X coordinate via horizontal gap projection.
 
-    Returns (gutter_x, strong_split_row_count). Returns (None, 0) for single-column pages.
+    Supports both overlapping 2-column pages AND staggered-figure 2-column pages (where left prose
+    and right prose occupy non-overlapping Y ranges due to single-column figures).
+    Returns (gutter_x, strong_row_count). Returns (None, 0) for single-column pages.
     """
     if len(rows) < 4:
         return None, 0
@@ -646,14 +765,12 @@ def _detect_page_gutter(
     lo = int(cx0 + 0.35 * cw)
     hi = int(cx0 + 0.65 * cw)
     if prior_gx is not None and (cx0 + 0.30 * cw <= prior_gx <= cx0 + 0.70 * cw):
-        # Search around document prior first, plus full central band
         candidates = list(range(max(lo, int(prior_gx) - 24), min(hi, int(prior_gx) + 24) + 1, 2))
         if not candidates:
             candidates = list(range(lo, hi + 1, 3))
     else:
         candidates = list(range(lo, hi + 1, 3))
 
-    # Pre-filter out strongly tabular rows (>=4 short cells) from voting for 2-column prose
     non_table_rows = [r for r in rows if not _is_tabular_row(r, body_fs)]
     if len(non_table_rows) < 3:
         return None, 0
@@ -662,81 +779,111 @@ def _detect_page_gutter(
     best_score = -1.0
     best_count = 0
 
+    def _is_prose_side(side: list[TextSpan]) -> bool:
+        if not side:
+            return False
+        w = max(sp.x1 for sp in side) - min(sp.x0 for sp in side)
+        txt = _join_spans_inline(side)
+        return w >= 0.16 * cw or len(txt.split()) >= 3
+
     for gx_i in candidates:
         gx = float(gx_i)
         split_pairs: list[tuple[list[TextSpan], list[TextSpan], float]] = []
+        left_prose_rows: list[list[TextSpan]] = []
+        right_prose_rows: list[list[TextSpan]] = []
+        crossing_count = 0
+
         for r in non_table_rows:
-            left = [sp for sp in r if sp.x1 <= gx + 1.5]
-            right = [sp for sp in r if sp.x0 >= gx - 1.5]
-            crossing = [sp for sp in r if sp.x0 < gx - 1.5 and sp.x1 > gx + 1.5]
-            if crossing or not left or not right:
+            left, right, crossing, clean_gap = _split_row_across_gutter(r, gx, min_gap)
+            if crossing or not clean_gap:
+                crossing_count += 1
                 continue
-            gap = min(sp.x0 for sp in right) - max(sp.x1 for sp in left)
-            if gap < min_gap:
-                continue
-            # Require genuine text density on both halves (not just 1-char labels)
-            l_w = max(sp.x1 for sp in left) - min(sp.x0 for sp in left)
-            r_w = max(sp.x1 for sp in right) - min(sp.x0 for sp in right)
-            l_txt = _join_spans_inline(left)
-            r_txt = _join_spans_inline(right)
-            if (l_w >= 0.16 * cw or len(l_txt.split()) >= 3) and (r_w >= 0.16 * cw or len(r_txt.split()) >= 3):
+            l_ok = _is_prose_side(left)
+            r_ok = _is_prose_side(right)
+            if l_ok:
+                left_prose_rows.append(left)
+            if r_ok:
+                right_prose_rows.append(right)
+            if l_ok and r_ok:
+                gap = max(min_gap, min(sp.x0 for sp in right) - max(sp.x1 for sp in left))
                 split_pairs.append((left, right, gap))
 
         n_split = len(split_pairs)
-        min_needed = 3
-        if n_split < min_needed:
-            continue
+        staggered_ok = False
+        if n_split < 3:
+            # Handle staggered single-column figures (left prose at top + right prose at bottom, or vice versa)
+            min_side = 2 if (prior_gx is not None and abs(gx - prior_gx) <= 18.0) else 3
+            if (
+                len(left_prose_rows) >= min_side
+                and len(right_prose_rows) >= min_side
+                and crossing_count <= max(2, int(0.35 * len(non_table_rows)))
+            ):
+                l_edge_s = max(sp.x1 for side in left_prose_rows for sp in side)
+                r_start_s = min(sp.x0 for side in right_prose_rows for sp in side)
+                if r_start_s - l_edge_s >= max(8.0, 1.0 * body_fs):
+                    staggered_ok = True
+            if not staggered_ok:
+                continue
 
-        # Verify column-start alignment (filters out random figure labels / scattered diagrams)
-        l_starts = [min(sp.x0 for sp in p[0]) for p in split_pairs]
-        r_starts = [min(sp.x0 for sp in p[1]) for p in split_pairs]
+        # Verify column-start alignment on left and right prose sets
+        l_src = [p[0] for p in split_pairs] if n_split >= 3 else left_prose_rows
+        r_src = [p[1] for p in split_pairs] if n_split >= 3 else right_prose_rows
+        l_starts = [min(sp.x0 for sp in s) for s in l_src]
+        r_starts = [min(sp.x0 for sp in s) for s in r_src]
         l_med = statistics.median(l_starts)
         r_med = statistics.median(r_starts)
+        align_frac = 0.45 if n_split >= 3 else 0.60
         l_aligned = sum(1 for x in l_starts if abs(x - l_med) <= 26.0)
         r_aligned = sum(1 for x in r_starts if abs(x - r_med) <= 26.0)
-        if l_aligned < max(2, int(0.45 * n_split)) or r_aligned < max(2, int(0.45 * n_split)):
+        if l_aligned < max(2, int(align_frac * len(l_src))) or r_aligned < max(2, int(align_frac * len(r_src))):
             continue
 
         # Verify alphabetic prose ratio (rejects purely numeric 2-column tables)
-        alpha_l = sum(sum(c.isalpha() for c in _join_spans_inline(p[0])) for p in split_pairs)
-        total_l = sum(max(1, len(_join_spans_inline(p[0]))) for p in split_pairs)
-        alpha_r = sum(sum(c.isalpha() for c in _join_spans_inline(p[1])) for p in split_pairs)
-        total_r = sum(max(1, len(_join_spans_inline(p[1]))) for p in split_pairs)
+        alpha_l = sum(sum(c.isalpha() for c in _join_spans_inline(s)) for s in l_src)
+        total_l = sum(max(1, len(_join_spans_inline(s))) for s in l_src)
+        alpha_r = sum(sum(c.isalpha() for c in _join_spans_inline(s)) for s in r_src)
+        total_r = sum(max(1, len(_join_spans_inline(s))) for s in r_src)
         if alpha_l / max(1, total_l) < 0.45 or alpha_r / max(1, total_r) < 0.45:
             continue
 
-        # Score favors maximum split rows + clean wide gutter + closeness to document prior
-        med_gap = statistics.median(p[2] for p in split_pairs)
+        med_gap = (
+            statistics.median(p[2] for p in split_pairs)
+            if split_pairs
+            else max(min_gap, r_med - max(sp.x1 for s in l_src for sp in s))
+        )
         prior_bonus = 2.0 if (prior_gx is not None and abs(gx - prior_gx) <= 12.0) else 0.0
-        score = n_split + 0.05 * min(med_gap, 30.0) + prior_bonus
+        eff_count = n_split if n_split >= 3 else min(len(left_prose_rows), len(right_prose_rows))
+        score = eff_count + 0.05 * min(med_gap, 30.0) + prior_bonus - (0.5 if staggered_ok else 0.0)
         if score > best_score:
             best_score = score
             best_gx = gx
-            best_count = n_split
+            best_count = eff_count
 
     if best_gx is None:
         return None, 0
 
-    # Refine exact gutter midpoint between median left-col right edge and median right-col left edge
+    # Refine exact gutter midpoint between left right-edges and right left-edges
     left_edges: list[float] = []
     right_edges: list[float] = []
     for r in non_table_rows:
-        left = [sp for sp in r if sp.x1 <= best_gx + 1.5]
-        right = [sp for sp in r if sp.x0 >= best_gx - 1.5]
-        crossing = [sp for sp in r if sp.x0 < best_gx - 1.5 and sp.x1 > best_gx + 1.5]
-        if not crossing and left and right:
-            lx1 = max(sp.x1 for sp in left)
-            rx0 = min(sp.x0 for sp in right)
-            if rx0 - lx1 >= min_gap:
-                left_edges.append(lx1)
-                right_edges.append(rx0)
+        left, right, crossing, clean_gap = _split_row_across_gutter(r, best_gx, min_gap)
+        if not crossing and clean_gap:
+            if left and _is_prose_side(left):
+                lx1 = max(sp.x1 for sp in left)
+                if lx1 <= best_gx + 2.0:
+                    left_edges.append(lx1)
+            if right and _is_prose_side(right):
+                rx0 = min(sp.x0 for sp in right)
+                if rx0 >= best_gx - 2.0:
+                    right_edges.append(rx0)
     if left_edges and right_edges:
-        # Use 85th percentile of left right-edges and 15th percentile of right left-edges
         left_edges.sort()
         right_edges.sort()
-        l_edge = left_edges[min(len(left_edges) - 1, int(0.85 * len(left_edges)))]
-        r_edge = right_edges[max(0, int(0.15 * len(right_edges)))]
-        if r_edge > l_edge:
+        # Use median right-column margin so 1-2 inline-italic full-width banner lines never drag gutter_x leftward
+        r_edge = statistics.median(right_edges)
+        valid_left = [x for x in left_edges if x < r_edge - min_gap]
+        if valid_left:
+            l_edge = valid_left[min(len(valid_left) - 1, int(0.85 * len(valid_left)))]
             best_gx = 0.5 * (l_edge + r_edge)
 
     return best_gx, best_count
@@ -943,26 +1090,41 @@ def _layout_single_page(
     all_x1s = [sp.x1 for r in rows for sp in r]
     left_margin_ref = min(all_x0s) if all_x0s else 0.0
     right_edge_ref = max(all_x1s) if all_x1s else gutter_x * 2.0
+    # Estimate the true right-column start margin (`right_col_x0`) and left-column right edge (`left_col_x1`)
+    # so a full-width line whose inline font-switch gap happens to sit inside the gutter corridor
+    # (well left of `right_col_x0`) is NOT misclassified as a two-column split row!
+    r_starts_all = sorted(
+        min(sp.x0 for sp in r if sp.x0 >= gutter_x - 1.5)
+        for r in rows
+        if any(sp.x0 >= gutter_x - 1.5 for sp in r) and not any(sp.x0 < gutter_x - 1.5 and sp.x1 > gutter_x + 1.5 for sp in r)
+    )
+    right_col_x0 = statistics.median(r_starts_all) if r_starts_all else gutter_x
+    l_ends_all = sorted(
+        max(sp.x1 for sp in r if sp.x1 <= gutter_x + 1.5)
+        for r in rows
+        if any(sp.x1 <= gutter_x + 1.5 for sp in r) and not any(sp.x0 < gutter_x - 1.5 and sp.x1 > gutter_x + 1.5 for sp in r)
+    )
+    left_col_x1 = l_ends_all[min(len(l_ends_all) - 1, int(0.80 * len(l_ends_all)))] if l_ends_all else gutter_x
+    gutter_corridor_w = max(0.0, right_col_x0 - left_col_x1)
+
     row_tags: list[tuple[str, list[TextSpan], list[TextSpan], list[TextSpan]]] = []
     for r_i, r in enumerate(rows):
         if in_table[r_i]:
             row_tags.append(("table", r, [], []))
             continue
-        left = [sp for sp in r if sp.x1 <= gutter_x + 1.5]
-        right = [sp for sp in r if sp.x0 >= gutter_x - 1.5]
-        crossing = [sp for sp in r if sp.x0 < gutter_x - 1.5 and sp.x1 > gutter_x + 1.5]
-        # Handle single left-column unmetricized spans (exact_width=False) whose estimated x1
-        # slightly overshoots gutter_x without reaching far into the right column, provided font size is body-sized.
-        if (
-            len(r) == 1
-            and len(crossing) == 1
-            and not crossing[0].exact_width
-            and crossing[0].font_size <= 1.15 * body_fs
-            and abs(crossing[0].x0 - left_margin_ref) <= 18.0
-            and crossing[0].x1 < gutter_x + 0.42 * max(80.0, right_edge_ref - gutter_x)
-        ):
-            row_tags.append(("two_col", r, [crossing[0]], []))
-        elif crossing or (left and right and (min(sp.x0 for sp in right) - max(sp.x1 for sp in left)) < min_gap):
+        left, right, crossing, clean_gap = _split_row_across_gutter(
+            r, gutter_x, min_gap, left_margin_ref, right_edge_ref, body_fs
+        )
+        # If both sides are present on the row, verify the right side actually starts near the right column
+        # (or spans a genuine gutter-sized gap) rather than being an inline font switch inside a full-width line!
+        inline_switch_in_corridor = False
+        if not crossing and clean_gap and left and right:
+            r_x0 = min(sp.x0 for sp in right)
+            l_x1 = max(sp.x1 for sp in left)
+            row_gap = r_x0 - l_x1
+            if r_x0 < right_col_x0 - 16.0 and row_gap < max(1.6 * body_fs, 0.45 * gutter_corridor_w):
+                inline_switch_in_corridor = True
+        if crossing or not clean_gap or inline_switch_in_corridor:
             row_tags.append(("full", r, [], []))
         else:
             row_tags.append(("two_col", r, left, right))
@@ -991,51 +1153,119 @@ def _layout_single_page(
         else:
             smoothed.append((eff_tag, list(items)))
 
-    for tag, items in smoothed:
-        if tag == "table":
-            vlines = _rows_to_visual_lines([it[0] for it in items])
-            _route_blocks(_assemble_column_blocks(vlines, body_fs, force_table=True))
-        elif tag == "full":
-            vlines = _rows_to_visual_lines([it[0] for it in items])
-            _route_blocks(_assemble_column_blocks(vlines, body_fs, force_table=False))
+    def _emit_two_col_group(
+        two_col_items: list[tuple[list[TextSpan], list[TextSpan], list[TextSpan]]],
+        float_y_bands: list[tuple[float, float]],
+    ) -> None:
+        if not two_col_items:
+            return
+        left_rows = [it[1] for it in two_col_items if it[1]]
+        right_rows = [it[2] for it in two_col_items if it[2]]
+        # Filter figure callout noise BEFORE cross-column / cross-float stitching!
+        left_blocks = [b for b in _assemble_column_blocks(_rows_to_visual_lines(left_rows), body_fs) if not _is_figure_callout_noise(b)]
+        right_blocks = [b for b in _assemble_column_blocks(_rows_to_visual_lines(right_rows), body_fs) if not _is_figure_callout_noise(b)]
+
+        # Stitch body prose interrupted within the SAME column by an extracted mid-page floating figure/table
+        def _stitch_across_floats(col_blocks: list[_Block]) -> list[_Block]:
+            if not float_y_bands or len(col_blocks) < 2:
+                return col_blocks
+            stitched: list[_Block] = [col_blocks[0]]
+            for blk in col_blocks[1:]:
+                prev = stitched[-1]
+                if (
+                    prev.kind == "body"
+                    and blk.kind == "body"
+                    and any(blk.y_top <= fy_top and prev.y_bot >= fy_bot for fy_top, fy_bot in float_y_bands)
+                    and _should_join_across_break(prev.text, blk.text, cross_page=False)
+                ):
+                    prev.text = prev.text.rstrip() + "\n" + blk.text.lstrip()
+                    prev.y_bot = blk.y_bot
+                else:
+                    stitched.append(blk)
+            return stitched
+
+        left_blocks = _stitch_across_floats(left_blocks)
+        right_blocks = _stitch_across_floats(right_blocks)
+
+        # Handle 2-column figure caption split across left & right columns:
+        for lb in left_blocks:
+            if lb.kind != "caption":
+                continue
+            for rb in list(right_blocks):
+                if (
+                    rb.kind == "body"
+                    and rb.font_size <= 0.92 * body_fs
+                    and rb.y_top <= lb.y_top + 18.0
+                    and rb.y_bot >= lb.y_bot - 60.0
+                ):
+                    lb.text = lb.text + "\n" + rb.text
+                    right_blocks.remove(rb)
+                    break
+
+        # Seamless cross-column body continuation (Left Column bottom -> Right Column top):
+        left_body = [b for b in left_blocks if b.kind in ("body", "heading")]
+        right_body = [b for b in right_blocks if b.kind in ("body", "heading")]
+        if (
+            left_body
+            and right_body
+            and left_body[-1].kind == "body"
+            and right_body[0].kind == "body"
+            and _should_join_across_break(left_body[-1].text, right_body[0].text, cross_page=False)
+        ):
+            left_body[-1].text = left_body[-1].text + "\n" + right_body[0].text
+            right_blocks.remove(right_body[0])
+
+        _route_blocks(left_blocks)
+        _route_blocks(right_blocks)
+
+    # Walk zones: extract mid-page floating tables/captions/figures WITHOUT breaking unified Left -> Right reading order!
+    # Only a genuine full-width section heading (e.g. full-width `Methods` banner) splits upper and lower 2-col sections.
+    pending_two_col: list[tuple[list[TextSpan], list[TextSpan], list[TextSpan]]] = []
+    pending_float_bands: list[tuple[float, float]] = []
+
+    for z_idx, (tag, items) in enumerate(smoothed):
+        if tag == "two_col":
+            pending_two_col.extend(items)
+            continue
+
+        vlines = _rows_to_visual_lines([it[0] for it in items])
+        z_blocks = _assemble_column_blocks(vlines, body_fs, force_table=(tag == "table"))
+        has_more_two_col = any(t == "two_col" for t, _ in smoothed[z_idx + 1 :])
+
+        if not pending_two_col:
+            # Top-of-page full-width banner (title/abstract/top figure/top table) before any 2-column prose
+            _route_blocks(z_blocks)
+            continue
+
+        if has_more_two_col:
+            # Mid-page full/table zone between upper and lower two-column bands!
+            is_section_split = any(b.kind == "heading" for b in z_blocks)
+            if is_section_split:
+                _emit_two_col_group(pending_two_col, pending_float_bands)
+                pending_two_col = []
+                pending_float_bands = []
+                _route_blocks(z_blocks)
+            else:
+                # Floating mid-page figure caption, table, or graphic callout: isolate it and keep 2-col unified!
+                if vlines:
+                    pending_float_bands.append((vlines[0].y, vlines[-1].y))
+                for b in z_blocks:
+                    if b.kind == "table":
+                        table_blocks.append(b)
+                    elif b.kind == "caption":
+                        caption_blocks.append(b)
+                    elif not _is_figure_callout_noise(b):
+                        # Non-caption mid-page full-width float (e.g. legend/callout box): keep as caption/float
+                        caption_blocks.append(_Block("caption", b.text, b.y_top, b.y_bot, b.font_size))
         else:
-            # Two-column zone: read Left Column top-to-bottom, THEN Right Column top-to-bottom!
-            left_rows = [it[1] for it in items if it[1]]
-            right_rows = [it[2] for it in items if it[2]]
-            left_blocks = _assemble_column_blocks(_rows_to_visual_lines(left_rows), body_fs)
-            right_blocks = _assemble_column_blocks(_rows_to_visual_lines(right_rows), body_fs)
+            # Trailing full-width / table zone after the last two-column band
+            _emit_two_col_group(pending_two_col, pending_float_bands)
+            pending_two_col = []
+            pending_float_bands = []
+            _route_blocks(z_blocks)
 
-            # Handle 2-column figure caption split across left & right columns:
-            # match a right-column block sitting at the same Y-band as a left-column caption (e.g. bottom of page!)
-            for lb in left_blocks:
-                if lb.kind != "caption":
-                    continue
-                for rb in list(right_blocks):
-                    if (
-                        rb.kind == "body"
-                        and rb.font_size <= 0.92 * body_fs
-                        and rb.y_top <= lb.y_top + 18.0
-                        and rb.y_bot >= lb.y_bot - 60.0
-                    ):
-                        lb.text = lb.text + "\n" + rb.text
-                        right_blocks.remove(rb)
-                        break
-
-            # Seamless cross-column body continuation (Left Column bottom -> Right Column top):
-            left_body = [b for b in left_blocks if b.kind in ("body", "heading")]
-            right_body = [b for b in right_blocks if b.kind in ("body", "heading")]
-            if (
-                left_body
-                and right_body
-                and left_body[-1].kind == "body"
-                and right_body[0].kind == "body"
-                and _should_join_across_break(left_body[-1].text, right_body[0].text)
-            ):
-                left_body[-1].text = left_body[-1].text + "\n" + right_body[0].text
-                right_blocks.remove(right_body[0])
-
-            _route_blocks(left_blocks)
-            _route_blocks(right_blocks)
+    if pending_two_col:
+        _emit_two_col_group(pending_two_col, pending_float_bands)
 
     return body_blocks, caption_blocks, table_blocks, provenance_footers
 
@@ -1045,8 +1275,14 @@ def _layout_single_page(
 # ==============================================================================
 
 
-def _should_join_across_break(tail_text: str, head_text: str) -> bool:
-    """Whether `tail_text` (end of column/page) continues directly into `head_text`."""
+def _should_join_across_break(tail_text: str, head_text: str, *, cross_page: bool = False) -> bool:
+    """Whether `tail_text` (end of column/page) continues directly into `head_text`.
+
+    Cross-page stitching is strictly fail-closed: requires `head_text` to visibly continue
+    mid-sentence (lowercase letter, digit, length unit, or continuation punctuation) so an
+    unstripped uppercase header/footer/title can NEVER splice onto an incomplete sentence
+    to fabricate a period and hide a wrong distance on the next page.
+    """
     t = tail_text.rstrip()
     h = head_text.lstrip()
     if len(t) < 12 or not h:
@@ -1061,7 +1297,10 @@ def _should_join_across_break(tail_text: str, head_text: str) -> bool:
     # Next chunk clearly starts mid-sentence (lowercase, digit, unit, closing/open punct)
     if h[0].islower() or h[0].isdigit() or h[0] in "Å°˚±~≈([),;":
         return True
-    # Tail ends with an unmistakable continuation token or unclosed parenthesis
+    if cross_page:
+        # Fail-closed across page breaks: do not stitch onto an uppercase-starting block
+        return False
+    # Same-page cross-column / cross-float: allow continuation after unmistakable connector or open paren
     return bool(_CONTINUES_END_RE.search(t) or t.count("(") > t.count(")"))
 
 
@@ -1090,7 +1329,7 @@ def _stitch_cross_page_continuations(
         head_blk = nxt_body[0]
         if tail_blk.kind != "body" or head_blk.kind != "body":
             continue
-        if not _should_join_across_break(tail_blk.text, head_blk.text):
+        if not _should_join_across_break(tail_blk.text, head_blk.text, cross_page=True):
             continue
         completion, remainder = _extract_leading_sentence_completion(head_blk.text)
         if not completion:
@@ -1113,8 +1352,21 @@ def _finalize_page_text(
     table_blocks: list[_Block],
     provenance_footers: list[str],
 ) -> str:
+    # If the page's body prose ends mid-sentence (unstitched cut-off at page break), keep that
+    # trailing incomplete body block AFTER floating captions/tables so `segment_pages` preserves
+    # `cut_at_page_end = True` and never treats the next page's first sentence as complete!
+    trailing_cut_block: _Block | None = None
+    body_main = list(body_blocks)
+    if (
+        body_main
+        and (caption_blocks or table_blocks)
+        and body_main[-1].kind == "body"
+        and not _TERMINAL_END_RE.search(body_main[-1].text.rstrip())
+    ):
+        trailing_cut_block = body_main.pop()
+
     sections: list[str] = []
-    for blk in body_blocks:
+    for blk in body_main:
         if blk.text.strip():
             sections.append(blk.text.strip())
     for blk in caption_blocks:
@@ -1123,6 +1375,8 @@ def _finalize_page_text(
     for blk in table_blocks:
         if blk.text.strip():
             sections.append(blk.text.strip())
+    if trailing_cut_block is not None and trailing_cut_block.text.strip():
+        sections.append(trailing_cut_block.text.strip())
     for pf in provenance_footers:
         if pf.strip():
             sections.append(pf.strip())
@@ -1142,7 +1396,12 @@ def _finalize_page_text(
     raw_txt = re.sub(r"([A-Za-z][-\u2010\u2011])[ \t]+\n", r"\1\n", raw_txt)
     raw_txt = re.sub(r"[ \t]+", " ", raw_txt)
     raw_txt = re.sub(r"\n{3,}", "\n\n", raw_txt)
-    return raw_txt.strip()
+    out = raw_txt.strip()
+    # Close a trailing floating caption block with a blank line so `segment_pages` keeps ALL sentences
+    # of the caption in `section="figure_caption"` (instead of leaking sentence 2+ into Methods/unknown).
+    if out and caption_blocks and not table_blocks and trailing_cut_block is None and not provenance_footers:
+        return out + "\n\n"
+    return out
 
 
 def reconstruct_document_pages(pages_in: list[PageLayoutInput]) -> list[str]:
@@ -1194,7 +1453,7 @@ def reconstruct_document_pages(pages_in: list[PageLayoutInput]) -> list[str]:
             )
 
     # Phase 2: Document-wide running header / footer / watermark stripping
-    cleaned_rows_list, provenance_list = _strip_headers_footers_watermarks(page_rows_list, page_boxes)
+    cleaned_rows_list, provenance_list = _strip_headers_footers_watermarks(page_rows_list, page_boxes, page_body_fs)
 
     # Phase 3: Document-wide 2-column gutter estimation (consensus across pages)
     initial_gutters: list[float] = []

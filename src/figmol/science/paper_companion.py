@@ -515,6 +515,10 @@ def _extract_balanced_pdf_dict(body: bytes, key: bytes) -> bytes | None:
 _FontEntry = tuple[dict[bytes, str], dict[int, str], FontMetrics]
 _DEFAULT_METRICS = FontMetrics()
 _IDENTITY_MATRIX: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_BT_ARR_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_BT_NAME_RE = re.compile(rb"/([A-Za-z0-9._+-]+)")
+_BT_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])")
+_BT_OP_RE = re.compile(rb"[A-Za-z*'\"0-9]+")
 
 
 def _extract_pdf_array(body: bytes, key: bytes, objects: dict[int, bytes]) -> bytes | None:
@@ -1009,31 +1013,31 @@ def _extract_spans_from_content_stream(
                                 pass
                             j = end + 1
                         else:
-                            m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", bt_blk[j:])
+                            m_num = _BT_ARR_NUM_RE.match(bt_blk, j)
                             if m_num:
                                 arr_items.append(("num", float(m_num.group(0))))
-                                j += m_num.end()
+                                j = m_num.end()
                             else:
                                 j += 1
                     tokens.append(("arr", arr_items))
                     i = min(n, j + 1)
                 elif b == 0x2F:  # /Name
-                    m_nm = re.match(rb"/([A-Za-z0-9._+-]+)", bt_blk[i:])
+                    m_nm = _BT_NAME_RE.match(bt_blk, i)
                     if m_nm:
                         tokens.append(("name", m_nm.group(1).decode("latin-1", errors="ignore")))
-                        i += m_nm.end()
+                        i = m_nm.end()
                     else:
                         i += 1
                 else:
-                    m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])", bt_blk[i:])
+                    m_num = _BT_NUM_RE.match(bt_blk, i)
                     if m_num:
                         tokens.append(("num", float(m_num.group(0))))
-                        i += m_num.end()
+                        i = m_num.end()
                     else:
-                        m_op = re.match(rb"[A-Za-z*'\"0-9]+", bt_blk[i:])
+                        m_op = _BT_OP_RE.match(bt_blk, i)
                         if m_op:
                             tokens.append(("op", m_op.group(0).decode("latin-1", errors="ignore")))
-                            i += m_op.end()
+                            i = m_op.end()
                         else:
                             i += 1
             _exec_bt_tokens(tokens, cur_ctm)
