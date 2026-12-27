@@ -17,6 +17,7 @@ disagree. The governing rules, all reviewer-mandated:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
@@ -25,17 +26,20 @@ from pathlib import Path
 import pytest
 
 from figmol.science.batch_triage import (
+    ASSAY_AFFINITY_SELF_CONTRADICTORY,
     ASSAY_AFFINITY_UNAVAILABLE_KINETIC,
     ASSAY_BARE_STEM_REJECTED,
     ASSAY_IDENTITY_AMBIGUOUS,
     ASSAY_IDENTITY_FIELD_DIVERGENCE,
     ASSAY_KEY_ALIAS_NORMALIZED,
+    ASSAY_KEY_UNRECOGNIZED,
     ASSAY_REPLICATE_DISAGREEMENT,
     ASSAY_WEAK_MATCH_SUPPRESSED,
     _classify_qc_token,
     _resolve_assay_gate,
     _SidecarLayerIndex,
     _SidecarWarningLog,
+    _squash_key,
     export_triage_csv,
     triage_folder,
 )
@@ -64,6 +68,11 @@ def _one_candidate(tdir: Path, rel: str = "a/pose.cif") -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(BENCH / "1M17.cif", out)
     return out
+
+
+def _safe_dirname(raw: str) -> str:
+    """Field names under test include tabs, NBSP and ideographic spaces; directories cannot."""
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _feedback(tdir: Path) -> dict:
@@ -829,6 +838,14 @@ def test_explicit_k_off_status_outranks_a_resolved_legacy_boolean(tmp_path: Path
         # Raw spellings that the gate used to match case-sensitively and therefore ignore outright.
         "QC_STATUS", "Overall_QC", "Assay_Status", "STATUS", "Qc_Verdict", "ASSAY_QC",
         " overall_qc", "overall_qc ", "  Status  ", "OVERALL_STATUS",
+        # Hyphenated: previously raised no alarm at all and never reached the gate.
+        "qc-status", "overall-qc", "assay-status", "QC-STATUS", "Overall-QC",
+        # camelCase: previously DID raise `assay_key_alias_normalized` yet still never reached the
+        # gate -- reported but ineffective, which is worse than silent.
+        "qcStatus", "overallQc", "assayStatus", "qcVerdict",
+        # Non-ASCII and invisible whitespace, inside the key as well as around it.
+        "qc\u3000status", "qc\xa0status", "\u3000overall_qc\u3000", "\xa0qc_status\xa0",
+        "qc\tstatus", "qc status", " QC Status ",
     ],
 )
 def test_gate_sees_qc_fields_under_any_spelling(tmp_path: Path, fail_field):
@@ -838,7 +855,7 @@ def test_gate_sees_qc_fields_under_any_spelling(tmp_path: Path, fail_field):
     carry raw spellings -- so folding has to happen inside the gate. Before that, `QC_STATUS: FAIL`
     beside any PASS produced a green badge with the Kd still published.
     """
-    tdir = tmp_path / f"spell_{fail_field.strip().lower()}"
+    tdir = tmp_path / f"spell_{_safe_dirname(fail_field)}"
     _one_candidate(tdir)
     _write_overlay(
         tdir / "a" / "a_wetlab_overlay.json", "pose.cif",
@@ -861,11 +878,13 @@ def test_gate_sees_qc_fields_under_any_spelling(tmp_path: Path, fail_field):
     [
         ("FDR_PASS", False), ("Fdr_Pass", "FAIL"), ("fdr_passed", False), (" FDR_OK ", False),
         ("K_Off_Identifiable", False), ("KOFF_OK", "FAIL"),
+        ("fdr-pass", False), ("fdr-passed", "FAIL"), ("fdrPass", False), ("fdr\u3000pass", False),
+        ("fdr\xa0pass", False), ("k-off-identifiable", False), ("kOffIdentifiable", False),
     ],
 )
 def test_gate_sees_boolean_gates_under_any_spelling(tmp_path: Path, fail_field, fail_value):
     """Same for the boolean gates and their aliases, in any casing, with or without padding."""
-    tdir = tmp_path / f"bspell_{fail_field.strip().lower()}_{fail_value}"
+    tdir = tmp_path / f"bspell_{_safe_dirname(fail_field)}_{fail_value}"
     _one_candidate(tdir)
     _write_overlay(
         tdir / "a" / "a_wetlab_overlay.json", "pose.cif",
@@ -958,3 +977,241 @@ def test_unrecognized_verdict_tokens_are_preserved_flagged_and_collapse_the_conc
     assert fb["qc_pass"] is None, f"an unreadable verdict resolved to {fb['qc_pass']!r}"
     assert fb["wet_strength_call"] == "unknown"
     assert c["dry_wet_concordance"] != "concordant_hit"
+
+
+# ----------------------------------------------------------------------------------------------
+# 12. Key normalisation is one general function, and a reported fold has always taken effect.
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "k_off_status", "k-off-status", "kOffStatus", "K_Off_Status", "K-OFF-STATUS",
+        "koff_status", "koffStatus", "k off status", "k\u3000off\u3000status", "k\xa0off\xa0status",
+        " k_off_status ", "K_Off_Status\t",
+    ],
+)
+def test_k_off_status_reaches_the_gate_under_any_spelling(tmp_path: Path, spelling):
+    """A hyphen must not be able to disable the whole off-rate censoring mechanism.
+
+    This was the worst of the three: `k-off-status` was unreadable, so the slow-dissociation handling
+    never ran and the Kd went out as a plain `strong` point estimate.
+    """
+    tdir = tmp_path / f"koffspell_{_safe_dirname(spelling)}"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, "kd_method": "kinetic", spelling: "below_limit"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert fb["k_off_status"] == "below_limit", (
+        f"{spelling!r} never reached the gate: k_off_status={fb['k_off_status']!r}, "
+        f"so the Kd went out as {fb['kd_nm']!r} / call={fb['wet_strength_call']!r}"
+    )
+    # Censoring therefore ran: bound instead of point estimate, and a censored-tier call.
+    assert fb["kd_nm"] is None and fb["kd_nm_upper_bound"] == 5.0
+    assert fb["wet_strength_call"] == "strong_censored"
+
+
+@pytest.mark.parametrize(
+    "spelling", ["kd-method", "kdMethod", "KD_METHOD", "kd\u3000method", "kd\xa0method", "Kd Method"]
+)
+def test_kd_method_reaches_the_gate_under_any_spelling(tmp_path: Path, spelling):
+    """Same for the Kd provenance field: a hyphen must not silently re-route to the kinetic branch."""
+    tdir = tmp_path / f"kdmspell_{_safe_dirname(spelling)}"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 4.0, "k_off_status": "below_limit", spelling: "steady_state"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert fb["kd_method"] == "steady_state", f"{spelling!r} was not read: {fb['kd_method']!r}"
+    assert fb["kd_nm"] == 4.0, "a steady-state Kd was censored because its method field was unreadable"
+
+
+def test_a_reported_normalization_has_always_taken_effect(tmp_path: Path):
+    """`assay_key_alias_normalized` may only be raised for a fold that actually landed on a field.
+
+    camelCase used to raise the alarm while STILL not reaching the gate -- reported but ineffective,
+    which misleads more than saying nothing. A key the vocabulary cannot place now says exactly that.
+    """
+    tdir = tmp_path / "effective_fold"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, "qcStatus": "FAIL"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert ASSAY_KEY_ALIAS_NORMALIZED in fb["qc_alarms"]
+    # ...and it took effect.
+    assert fb["qc_status"] == "FAIL" and fb["qc_pass"] is False
+    norms = fb["assay_key_normalizations"]
+    entry = next(n for n in norms if n["raw_key"] == "qcStatus")
+    assert entry["canonical_key"] == "qc_status" and entry["recognized"] is True
+
+
+def test_a_key_the_vocabulary_cannot_place_is_reported_as_unrecognized(tmp_path: Path):
+    """The alternative to an effective fold is an explicit "cannot place this key", never a silent one."""
+    tdir = tmp_path / "unknown_key"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, "Some-Vendor-Field": "whatever"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    assert any(a.startswith(f"{ASSAY_KEY_UNRECOGNIZED}:") for a in fb["qc_alarms"]), fb["qc_alarms"]
+    assert ASSAY_KEY_ALIAS_NORMALIZED not in fb["qc_alarms"], (
+        "an unplaceable key was reported as a successful normalisation"
+    )
+    entry = next(n for n in fb["assay_key_normalizations"] if n["raw_key"] == "Some-Vendor-Field")
+    assert entry["recognized"] is False
+
+
+def test_squash_key_folds_every_separator_form():
+    """The one normalisation function, exercised directly on the forms that used to slip through."""
+    for spelling in (
+        "qc_status", "qc-status", "qcStatus", "QC_STATUS", "QC-Status", "qc status",
+        "qc\u3000status", "qc\xa0status", "qc\tstatus", " qc_status ", "Qc.Status", "qc__status",
+    ):
+        assert _squash_key(spelling) == "qcstatus", spelling
+    # Camel boundaries are collapsed, never split: splitting would turn `Kd_nM` into `kd_n_m` and
+    # break the very alias the folding exists to unify.
+    assert _squash_key("Kd_nM") == _squash_key("kd_nm") == "kdnm"
+    assert _squash_key("IC50_nM") == _squash_key("ic50-nm") == _squash_key("ic50NM") == "ic50nm"
+    # Distinct fields must stay distinct.
+    assert _squash_key("fdr") != _squash_key("fdr_pass")
+    assert _squash_key("status") != _squash_key("assay_status")
+
+
+# ----------------------------------------------------------------------------------------------
+# 13. A record that contradicts itself yields no conclusion.
+# ----------------------------------------------------------------------------------------------
+
+
+def test_point_estimate_above_its_own_upper_bound_is_a_conflict(tmp_path: Path):
+    """`kd_nm = 180` with `kd_nm_upper_bound = 50` cannot both be true. Previously accepted in silence.
+
+    The old behaviour took the point estimate and published a clean `weak` call -- a conclusion drawn
+    out of contradictory data, with no censoring flag and no alarm.
+    """
+    tdir = tmp_path / "self_contradiction"
+    _one_candidate(tdir)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=180.0, kd_nm_upper_bound=50.0)
+
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    # No point estimate and no strength call.
+    assert fb["kd_nm"] is None, f"a contradictory point estimate was published as {fb['kd_nm']}"
+    assert fb["wet_strength_call"] == "unknown", fb["wet_strength_call"]
+    assert c["dry_wet_concordance"] == "wet_potency_ambiguous"
+    # Explicit status and alarm.
+    assert fb["affinity_self_contradiction"] == ASSAY_AFFINITY_SELF_CONTRADICTORY
+    assert ASSAY_AFFINITY_SELF_CONTRADICTORY in fb["qc_alarms"], fb["qc_alarms"]
+    assert fb["affinity_unavailable_reason"] and "180" in fb["affinity_unavailable_reason"]
+    # Both numbers laid out, through the same conflict renderer as everything else.
+    entry = next(c2 for c2 in fb["assay_conflicts"] if c2["kind"] == ASSAY_AFFINITY_SELF_CONTRADICTORY)
+    assert entry["overlay_value"] == 180.0 and entry["base_value"] == 50.0
+    assert fb["reported_kinetic_kd_nm"] == 180.0 and fb["kd_nm_upper_bound"] == 50.0
+
+
+def test_a_point_estimate_within_its_upper_bound_is_not_a_conflict(tmp_path: Path):
+    """The consistent case must stay untouched: `Kd = 20` with a bound of `50` is fine."""
+    tdir = tmp_path / "no_contradiction"
+    _one_candidate(tdir)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=20.0, kd_nm_upper_bound=50.0)
+    fb = _feedback(tdir)
+    assert fb["kd_nm"] == 20.0
+    assert fb["affinity_self_contradiction"] is None
+    assert fb["wet_strength_call"] == "strong"
+
+
+# ----------------------------------------------------------------------------------------------
+# 14. Evidence kept, conclusion withheld: a QC FAIL may not carry a potency call.
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fail_field,fail_value",
+    [
+        ("assay_status", "FAIL"), ("assay_status", "REJECT"), ("overall_qc", "FAIL"),
+        ("overall_qc", False), ("status", "INVALID"), ("qc_status", "FAIL"),
+        ("qc-status", "FAIL"), ("qcStatus", "REJECT"), ("fdr_pass", False), ("FDR-PASS", False),
+    ],
+)
+def test_qc_failure_keeps_the_number_but_withholds_the_potency_call(
+    tmp_path: Path, fail_field, fail_value
+):
+    """One rule, keyed on the gate verdict, not one patch per field.
+
+    Keeping the measured Kd on a QC-failed row is right -- deleting it would make "a measurement we
+    declined to use" indistinguishable from "an experiment never run". But the tool must not then go
+    on to conclude *strong binder* from a row the lab failed. Only `fdr_pass` used to suppress.
+    """
+    tdir = tmp_path / f"qcfail_{_safe_dirname(f'{fail_field}{fail_value}')}"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, fail_field: fail_value}
+        ]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    assert fb["qc_pass"] is False, f"{fail_field}={fail_value!r} did not reach the gate"
+    # Conclusion withheld...
+    assert fb["wet_strength_call"] == "unknown", (
+        f"a QC-failed row still claimed {fb['wet_strength_call']!r} from kd_nm={fb['kd_nm']!r}"
+    )
+    # ...and the row is kept out of the concordance rate entirely.
+    assert c["dry_wet_concordance"] == "assay_qc_fail"
+    # ...while the evidence survives somewhere readable (point estimate, or the reported-but-unused
+    # number when another gate also suppressed publication).
+    assert (fb["kd_nm"] == 5.0) or (fb["reported_kinetic_kd_nm"] == 5.0) or fb["fdr_pass"] is False
+
+
+def test_qc_warn_still_permits_a_potency_call(tmp_path: Path):
+    """WARN is not FAIL: the lab passed it with a caveat, so the call stands."""
+    tdir = tmp_path / "qc_warn"
+    _one_candidate(tdir)
+    _write_base(tdir / "a" / "assay_link.json", "pose", kd_nm=5.0, assay_status="BORDERLINE")
+    fb = _feedback(tdir)
+    assert fb["qc_status"] == "WARN" and fb["qc_pass"] is True
+    assert fb["wet_strength_call"] == "strong"
+
+
+def test_intra_record_alias_collision_does_not_destroy_a_fail(tmp_path: Path):
+    """`assay_status: PASS` plus `assayStatus: FAIL` in ONE record must not cancel into silence.
+
+    Canonicalisation nulls a field quoted twice under different aliases, which is right for values --
+    we cannot pick one. Applying that to gate readings destroyed the FAIL during normalisation, the
+    same failure as a collision deleting the gate. The gate therefore reads every value per canonical
+    key, deduplicating nothing.
+    """
+    tdir = tmp_path / "intra_alias_fail"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, "assay_status": "PASS", "assayStatus": "FAIL"}
+        ]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    c = res["candidates"][0]
+    fb = c["assay_feedback"]
+    assert fb["qc_status"] == "FAIL", f"the FAIL was cancelled by its own alias: {fb['qc_status']!r}"
+    assert fb["qc_pass"] is False
+    assert fb["wet_strength_call"] == "unknown"
+    assert c["dry_wet_concordance"] == "assay_qc_fail"
+    # The VALUE side still refuses to pick between the two spellings, and says so.
+    assert any(n.get("collision") for n in fb["assay_key_normalizations"]), fb["assay_key_normalizations"]

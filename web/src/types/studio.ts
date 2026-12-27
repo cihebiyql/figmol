@@ -160,6 +160,8 @@ export interface TriageCandidate {
     reported_kinetic_kd_nm?: number | null;
     affinity_unavailable_kinetic?: boolean;
     affinity_unavailable_reason?: string | null;
+    /** Set when the record contradicts itself, e.g. a point estimate above its own upper bound. */
+    affinity_self_contradiction?: string | null;
     /** Replicate intervals: both measurements, published rather than reduced to a pick. */
     kd_nm_range?: [number, number] | null;
     ic50_nm_range?: [number, number] | null;
@@ -193,7 +195,13 @@ export interface TriageCandidate {
       base_match_tier?: string | null;
       suppressed?: string;
     }>;
-    assay_key_normalizations?: Array<{ raw_key: string; canonical_key: string; collision: boolean }>;
+    /** `recognized` false means the key could not be placed in the known vocabulary at all. */
+    assay_key_normalizations?: Array<{
+      raw_key: string;
+      canonical_key: string;
+      recognized?: boolean;
+      collision: boolean;
+    }>;
     /** Which gate reading set the strictness floor, e.g. `qc:overall_qc`, `bool:fdr_pass`. */
     qc_floor_sources?: string[];
   } | null;
