@@ -149,12 +149,50 @@ def triage(
     anchors: str | None = typer.Option(None, "--anchors", help="Comma-separated hotspot residue labels (e.g. Tyr56,Met769)"),
     max_files: int = typer.Option(200, "--max-files", help="Max structures to scan"),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories recursively"),
+    affinity_threshold_nm: float | None = typer.Option(
+        None,
+        "--affinity-threshold-nm",
+        help="Override the declared Kd/Ki potency line for this project or batch (default 100 nM, recorded as threshold_source=user)",
+    ),
+    ec50_criterion: str | None = typer.Option(
+        None,
+        "--ec50-criterion",
+        help=(
+            "Declare a SCOPED EC50 criterion as JSON, e.g. "
+            '\'{"value_nm": 50, "readout": "cAMP accumulation", "cell_system": "HEK293-GPCR"}\'. '
+            "No default exists; a bare number is rejected, because a criterion only means something "
+            "together with the readout and cell system it was set for."
+        ),
+    ),
+    ambiguous_band_factor: float | None = typer.Option(
+        None,
+        "--ambiguous-band-factor",
+        help="Soft-zone width for the ambiguous band (default 10x; 3x is the defensible floor if you want to be more decisive)",
+    ),
 ) -> None:
     """Batch-triage a folder of predicted/experimental complexes by ipSAE, pDockQ2, ΔSASA, clashes & IFP heatmap."""
-    from figmol.science.batch_triage import export_triage_csv, triage_folder
+    from figmol.science.batch_triage import export_triage_csv, export_triage_policy_sidecar, triage_folder
 
     anchor_list = [x.strip() for x in anchors.split(",")] if anchors else None
-    res = triage_folder(folder, anchor_residues=anchor_list, max_files=max_files, recursive=recursive)
+    # Surface a rejected policy override as a clean CLI error, not a traceback. The failure itself
+    # must stay loud: silently falling back to the default would report `source="default"` for a
+    # value the user did in fact supply.
+    try:
+        criterion = json.loads(ec50_criterion) if ec50_criterion else None
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"--ec50-criterion must be valid JSON: {exc}") from exc
+    try:
+        res = triage_folder(
+            folder,
+            anchor_residues=anchor_list,
+            max_files=max_files,
+            recursive=recursive,
+            affinity_threshold_nm=affinity_threshold_nm,
+            ec50_criterion=criterion,
+            ambiguous_band_factor=ambiguous_band_factor,
+        )
+    except (ValueError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
     tbl = Table(title=f"FigMOL Batch Pose Triage ({res['succeeded_count']}/{res['scanned_count']})")
     tbl.add_column("#", justify="right", style="cyan bold")
     tbl.add_column("Candidate")
@@ -179,9 +217,14 @@ def triage(
         out_dir.mkdir(parents=True, exist_ok=True)
         csv_p = out_dir / "triage_summary.csv"
         svg_p = out_dir / "ifp_heatmap.svg"
+        pol_p = out_dir / "triage_summary.policy.json"
         csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
         svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
+        # Batch-level provenance that cannot live in a CSV row: the policy and the two concordance
+        # denominators. Without it nobody plotting from the CSV can state which line they used.
+        pol_p.write_text(export_triage_policy_sidecar(res), encoding="utf-8", newline="\n")
         console.print(f"[green]Exported CSV:[/green] {csv_p}")
+        console.print(f"[green]Exported policy sidecar:[/green] {pol_p}")
         console.print(f"[green]Exported IFP Heatmap SVG:[/green] {svg_p}")
 
 

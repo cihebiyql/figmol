@@ -17,6 +17,18 @@ import {
 } from 'lucide-react';
 import { studioApi } from '../api/client';
 import { TriageCandidate, TriageResponse } from '../types/studio';
+import {
+  ASSESSMENT_META,
+  CONCORDANCE_META,
+  PENDING_BADGE_CLASS,
+  compareByAssessment,
+  compareByWetAffinity,
+  hasRealAssay,
+  headlineConcordance,
+  pendingCaveat,
+  isPendingAssessment,
+  wetReadout,
+} from '../lib/wetPotency';
 
 interface Props {
   lang: 'zh' | 'en';
@@ -45,61 +57,6 @@ const VETO_LABELS: Record<string, { zh: string; en: string }> = {
   exposed_nh: { zh: '暴露 NH', en: 'Exposed NH' },
   developability_risk: { zh: '成药性红灯', en: 'Dev risk' },
 };
-
-const CONCORDANCE_META: Record<string, { zh: string; en: string; rank: number; tone: 'ok' | 'warn' | 'danger' | 'special' | 'muted' }> = {
-  concordant_hit: { zh: '干湿一致命中', en: 'Dry-Wet Hit', rank: 0, tone: 'ok' },
-  wet_surprise: { zh: '湿实验惊喜', en: 'Wet Hit', rank: 1, tone: 'special' },
-  concordant_inactive: { zh: '干湿一致弱', en: 'Both Weak', rank: 2, tone: 'muted' },
-  dry_false_positive: { zh: '干湿背离', en: 'Dry FP', rank: 3, tone: 'warn' },
-  dry_pose_fail: { zh: '构象质检未过', en: 'PB Fail', rank: 4, tone: 'danger' },
-  assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', rank: 5, tone: 'danger' },
-  unpaired: { zh: '未配对', en: 'Unpaired', rank: 6, tone: 'muted' },
-};
-
-function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
-  if (!af || typeof af !== 'object') return false;
-  return (
-    (af.kd_nm != null && Number.isFinite(af.kd_nm) && af.kd_nm > 0) ||
-    (af.kd_nm_upper_bound != null && Number.isFinite(af.kd_nm_upper_bound) && af.kd_nm_upper_bound > 0) ||
-    (af.ki_nm != null && Number.isFinite(af.ki_nm) && af.ki_nm > 0) ||
-    (af.ic50_nm != null && Number.isFinite(af.ic50_nm) && af.ic50_nm > 0) ||
-    (af.ec50_nm != null && Number.isFinite(af.ec50_nm) && af.ec50_nm > 0) ||
-    (af.tm_c != null && Number.isFinite(af.tm_c)) ||
-    (af.monomer_pct != null && Number.isFinite(af.monomer_pct)) ||
-    Boolean(af.assay_status && af.assay_status.trim()) ||
-    Boolean(af.qc_status && af.qc_status.trim()) ||
-    Boolean(af.qc_alarms && af.qc_alarms.length > 0)
-  );
-}
-
-function bestWetAffinityNm(
-  c: TriageCandidate,
-): { value: number; censored: boolean; modalityGroup: 0 | 1; label: string } | null {
-  const af = c.assay_feedback;
-  if (!hasRealAssay(af) || !af) return null;
-  if (af.kd_nm != null && Number.isFinite(af.kd_nm) && af.kd_nm > 0) {
-    return { value: af.kd_nm, censored: false, modalityGroup: 0, label: `Kd ${fmtNm(af.kd_nm)}` };
-  }
-  if (af.ki_nm != null && Number.isFinite(af.ki_nm) && af.ki_nm > 0) {
-    return { value: af.ki_nm, censored: false, modalityGroup: 0, label: `Ki ${fmtNm(af.ki_nm)}` };
-  }
-  if (af.kd_nm_upper_bound != null && Number.isFinite(af.kd_nm_upper_bound) && af.kd_nm_upper_bound > 0) {
-    return { value: af.kd_nm_upper_bound, censored: true, modalityGroup: 0, label: `Kd <${fmtNm(af.kd_nm_upper_bound)}` };
-  }
-  if (af.ic50_nm != null && Number.isFinite(af.ic50_nm) && af.ic50_nm > 0) {
-    return { value: af.ic50_nm, censored: false, modalityGroup: 1, label: `IC50 ${fmtNm(af.ic50_nm)}` };
-  }
-  if (af.ec50_nm != null && Number.isFinite(af.ec50_nm) && af.ec50_nm > 0) {
-    return { value: af.ec50_nm, censored: false, modalityGroup: 1, label: `EC50 ${fmtNm(af.ec50_nm)}` };
-  }
-  return null;
-}
-
-function fmtNm(v: number): string {
-  if (v >= 1000) return `${(v / 1000).toFixed(2)} µM`;
-  if (v >= 10) return `${v.toFixed(1)} nM`;
-  return `${v.toFixed(2)} nM`;
-}
 
 function toneBadgeClass(tone: 'ok' | 'warn' | 'danger' | 'special' | 'muted'): string {
   if (tone === 'ok') return 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]';
@@ -265,32 +222,9 @@ export function BatchTriageDrawer({
     if (sortBy === 'default') return filtered;
 
     return [...filtered].sort((a, b) => {
-      if (sortBy === 'wet_affinity') {
-        const wa = bestWetAffinityNm(a);
-        const wb = bestWetAffinityNm(b);
-        // Unmeasured N/A strictly last; group equilibrium binding (Kd/Ki) ahead of functional (IC50/EC50);
-        // within a modality group sort ascending by nM so Kd <0.8 nM outranks Kd 14.2 nM, exact beats censored tie.
-        if (wa && !wb) return -1;
-        if (!wa && wb) return 1;
-        if (wa && wb) {
-          if (wa.modalityGroup !== wb.modalityGroup) return wa.modalityGroup - wb.modalityGroup;
-          if (wa.value !== wb.value) return wa.value - wb.value;
-          if (wa.censored !== wb.censored) return wa.censored ? 1 : -1;
-        }
-        return a.rank - b.rank;
-      }
-      if (sortBy === 'concordance') {
-        const ra = CONCORDANCE_META[a.dry_wet_concordance ?? 'unpaired']?.rank ?? 9;
-        const rb = CONCORDANCE_META[b.dry_wet_concordance ?? 'unpaired']?.rank ?? 9;
-        if (ra !== rb) return ra - rb;
-        const wa = bestWetAffinityNm(a);
-        const wb = bestWetAffinityNm(b);
-        if (wa && wb) {
-          if (wa.modalityGroup !== wb.modalityGroup) return wa.modalityGroup - wb.modalityGroup;
-          if (wa.value !== wb.value) return wa.value - wb.value;
-        }
-        return a.rank - b.rank;
-      }
+      // Both comparators live in `../lib/wetPotency` so they can be unit-tested without React.
+      if (sortBy === 'wet_affinity') return compareByWetAffinity(a, b);
+      if (sortBy === 'concordance') return compareByAssessment(a, b);
       if (sortBy === 'vina') {
         const va = a.vina_kcal_mol != null && Number.isFinite(a.vina_kcal_mol) ? a.vina_kcal_mol : null;
         const vb = b.vina_kcal_mol != null && Number.isFinite(b.vina_kcal_mol) ? b.vina_kcal_mol : null;
@@ -443,6 +377,59 @@ export function BatchTriageDrawer({
                     {lang === 'zh'
                       ? `AssayLink 湿实验 ${batchFlags.assayCount}/${triageData.succeeded_count}`
                       : `AssayLink ${batchFlags.assayCount}/${triageData.succeeded_count}`}
+                  </span>
+                )}
+                {/* Explicit denominator disclosure: without it a concordance rate silently gets
+                    computed on a shrunken set that excludes every unassessable candidate. */}
+                {triageData.wet_assessment_summary && (
+                  <span
+                    data-testid="triage-assessment-disclosure"
+                    title={`${triageData.wet_assessment_summary.disclosure}${
+                      triageData.wet_potency_policy
+                        ? `\n${
+                            lang === 'zh' ? 'Kd/Ki 阈值' : 'Kd/Ki threshold'
+                          }: ${triageData.wet_potency_policy.affinity_threshold_nm} nM (${
+                            triageData.wet_potency_policy.affinity_threshold_source
+                          }) · ${triageData.wet_potency_policy.affinity_threshold_basis}`
+                        : ''
+                    }`}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ink-secondary)]"
+                  >
+                    {lang === 'zh'
+                      ? `已判定 ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} 个因缺阈值、实验上下文或抑制模式未判定`
+                      : `Assessed ${triageData.wet_assessment_summary.concordance_denominator}/${triageData.wet_assessment_summary.total_candidates} · ${triageData.wet_assessment_summary.not_assessed_count} not assessed (no threshold, assay context or comparable mode)`}
+                  </span>
+                )}
+                {/* Only ONE number may be shown, and it must be the direct tier: a mixed
+                    denominator is not homogeneous in evidence quality, and Cheng-Prusoff shifts a
+                    whole batch in one direction rather than merely adding noise. */}
+                {triageData.wet_assessment_summary && (
+                  <span
+                    data-testid="triage-concordance-direct"
+                    title={triageData.wet_assessment_summary.disclosure}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ink-secondary)]"
+                  >
+                    {(() => {
+                      const h = headlineConcordance(triageData.wet_assessment_summary);
+                      const incl = triageData.wet_assessment_summary.concordance_rate_including_derived;
+                      const pct = h.rate == null ? 'n/a' : `${Math.round(h.rate * 100)}%`;
+                      const inclPct = incl.rate == null ? 'n/a' : `${Math.round(incl.rate * 100)}%`;
+                      return lang === 'zh'
+                        ? `一致率(实测) ${pct} n=${h.n} · 含推导 ${inclPct} n=${incl.n}`
+                        : `Concordance (direct) ${pct} n=${h.n} · incl. derived ${inclPct} n=${incl.n}`;
+                    })()}
+                  </span>
+                )}
+                {triageData.wet_potency_policy && (
+                  <span
+                    data-testid="triage-threshold-line"
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-ink-muted)]"
+                  >
+                    {lang === 'zh'
+                      ? `Kd/Ki 线 ${triageData.wet_potency_policy.affinity_threshold_nm} nM (${
+                          triageData.wet_potency_policy.affinity_threshold_source === 'user' ? '项目设定' : '默认约定'
+                        })`
+                      : `Kd/Ki line ${triageData.wet_potency_policy.affinity_threshold_nm} nM (${triageData.wet_potency_policy.affinity_threshold_source})`}
                   </span>
                 )}
                 {batchFlags.hasAnyFigDock && (
@@ -755,10 +742,15 @@ export function BatchTriageDrawer({
               const active = activeCandidatePath === c.path;
               const starred = starredPaths.has(c.path) || c.starred || c.decision === 'accept';
               const vetoed = c.decision === 'veto';
-              const wetAff = bestWetAffinityNm(c);
+              // Every number and metric comes from the backend row; the UI never re-derives them.
+              const wetAff = wetReadout(c);
               const concMeta =
                 c.dry_wet_concordance && c.dry_wet_concordance !== 'unpaired'
                   ? CONCORDANCE_META[c.dry_wet_concordance]
+                  : null;
+              const pendingMeta =
+                !concMeta && isPendingAssessment(c.wet_assessment_status)
+                  ? ASSESSMENT_META[c.wet_assessment_status as string]
                   : null;
               const pbFailedList = c.pb_failed_checks ?? [];
               const showFigDockRow =
@@ -945,6 +937,22 @@ export function BatchTriageDrawer({
                           <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-primary)] border border-[var(--fm-border-hairline)] font-semibold">
                             {wetAff ? wetAff.label : 'Kd/IC50 N/A'}
                           </span>
+                          {/* Evidence tier, shown on the row so a derived Ki is never mistaken for
+                              a measurement when scanning the list. */}
+                          {wetAff?.isDerived && (
+                            <span
+                              data-testid={`triage-derived-${c.name}`}
+                              title={
+                                lang === 'zh'
+                                  ? '经 Cheng-Prusoff 推导，不计入头条一致率'
+                                  : 'Cheng-Prusoff derived; excluded from the headline concordance rate'
+                              }
+                              className={`px-1.5 py-0.5 rounded font-semibold ${PENDING_BADGE_CLASS}`}
+                            >
+                              {lang === 'zh' ? '推导值' : 'derived'}
+                              {wetAff.assumedCompetitive ? (lang === 'zh' ? '·假定竞争性' : ' · assumed competitive') : ''}
+                            </span>
+                          )}
                           {c.assay_feedback.tm_c != null && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
                               Tm {c.assay_feedback.tm_c.toFixed(1)}°C
@@ -958,6 +966,21 @@ export function BatchTriageDrawer({
                           {concMeta && (
                             <span className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(concMeta.tone)}`}>
                               {lang === 'zh' ? concMeta.zh : concMeta.en}
+                            </span>
+                          )}
+                          {/* Neutral "awaiting an input" badge: carries the actual value so
+                              EC50=0.85 nM and EC50=5000 nM can never look identical, names the
+                              missing input rather than judging the candidate, and uses a dashed
+                              pending outline instead of a warning or failure colour. */}
+                          {pendingMeta && (
+                            <span
+                              data-testid={`triage-pending-${c.name}`}
+                              data-assessment-status={c.wet_assessment_status}
+                              title={(c.wet_assessment_detail ?? '') + pendingCaveat(c.wet_assessment_status, lang)}
+                              className={`px-1.5 py-0.5 rounded font-semibold ${PENDING_BADGE_CLASS}`}
+                            >
+                              {wetAff ? `${wetAff.label} · ` : ''}
+                              {lang === 'zh' ? pendingMeta.zh : pendingMeta.en}
                             </span>
                           )}
                         </>

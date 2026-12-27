@@ -19,6 +19,15 @@ try:
 except ImportError:  # mcp 1.x fallback
     from mcp.server.fastmcp import FastMCP as MCPServer
 
+try:
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # pragma: no cover - mcp 1.x fallback keeps the message in a plain error
+    try:
+        from mcp.server.fastmcp.exceptions import ToolError
+    except ImportError:  # pragma: no cover
+        class ToolError(RuntimeError):  # type: ignore[no-redef]
+            """Fallback so a rejected override still reports its reason, not a generic failure."""
+
 from figmol.adapters.headless_renderer import HeadlessRenderer
 from figmol.engine import StudioEngine, safe_child_path, validate_safe_out_dir, validate_safe_stem
 
@@ -340,34 +349,60 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         out_dir: str | None = None,
         max_files: int = 100,
         session_id: str = "default",
+        affinity_threshold_nm: float | None = None,
+        ec50_criterion: dict[str, Any] | None = None,
+        ambiguous_band_factor: float | None = None,
     ) -> dict[str, Any]:
-        """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap."""
-        from figmol.science.batch_triage import export_triage_csv
+        """Batch-triage a folder of AF3/Boltz-2/PDB complexes by ipSAE, pDockQ2, ΔSASA, clashes, and IFP heatmap.
+
+        `affinity_threshold_nm` overrides the declared Kd/Ki potency line (default 100 nM).
+        `ec50_criterion` declares a SCOPED EC50 criterion -- {"value_nm", "readout", "cell_system"} --
+        which is absent by default, rejects a bare number, and is never pooled into dry-wet
+        concordance. `ambiguous_band_factor` is the soft-zone width (default 10x, floor 3x). All are
+        echoed back in `result["wet_potency_policy"]`.
+        """
+        from figmol.science.batch_triage import export_triage_csv, export_triage_policy_sidecar
         from figmol.science.batch_triage import triage_folder as _triage_folder
 
         safe_in = validate_safe_out_dir(folder)
         with pool.lock(session_id):
             eng = pool.engine(session_id)
-            res = _triage_folder(
-                safe_in,
-                store=eng.store,
-                interaction_engine=eng.interactions,
-                anchor_residues=anchor_residues,
-                max_files=max_files,
-            )
+            try:
+                res = _triage_folder(
+                    safe_in,
+                    store=eng.store,
+                    interaction_engine=eng.interactions,
+                    anchor_residues=anchor_residues,
+                    max_files=max_files,
+                    affinity_threshold_nm=affinity_threshold_nm,
+                    ec50_criterion=ec50_criterion,
+                    ambiguous_band_factor=ambiguous_band_factor,
+                )
+            except (ValueError, TypeError) as exc:
+                # Surface WHY a policy override was rejected. Letting this escape raw turns into a
+                # bare "Error executing tool triage_folder", which hides the one piece of
+                # information the caller needs to fix their request.
+                raise ToolError(f"Invalid triage policy override: {exc}") from exc
         out_files: dict[str, str] = {}
         if out_dir:
             safe_out = validate_safe_out_dir(out_dir)
             safe_out.mkdir(parents=True, exist_ok=True)
             csv_p = safe_child_path(safe_out, "triage_summary.csv")
             svg_p = safe_child_path(safe_out, "ifp_heatmap.svg")
+            pol_p = safe_child_path(safe_out, "triage_summary.policy.json")
             csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
             svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
-            out_files = {"csv": str(csv_p), "ifp_heatmap_svg": str(svg_p)}
+            pol_p.write_text(export_triage_policy_sidecar(res), encoding="utf-8", newline="\n")
+            out_files = {"csv": str(csv_p), "ifp_heatmap_svg": str(svg_p), "policy": str(pol_p)}
         return {
             "folder": res["folder"],
             "scanned_count": res["scanned_count"],
             "succeeded_count": res["succeeded_count"],
+            # Both blocks are promised by this docstring and by docs/WET_LAB_POTENCY_POLICY.md, so
+            # they must actually be returned: a caller seeing only `top_candidates` cannot tell which
+            # threshold was applied, nor that the headline concordance rate has a reduced denominator.
+            "wet_potency_policy": res["wet_potency_policy"],
+            "wet_assessment_summary": res["wet_assessment_summary"],
             "hotspots": res["hotspots"],
             "top_candidates": res["candidates"][:20],
             # Sidecar warnings must reach MCP clients too: a caller that only sees `succeeded_count`

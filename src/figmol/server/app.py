@@ -112,6 +112,13 @@ class BatchTriageRequest(BaseModel):
     recursive: bool = True
     seq_cluster_identity: float = 0.70
     epitope_jaccard_threshold: float = 0.45
+    # Declared, overridable potency policy (see `figmol.science.batch_triage.WetPotencyPolicy`).
+    # `affinity_threshold_nm` gates Kd/Ki only. `ec50_criterion` must be SCOPED --
+    # {"value_nm", "readout", "cell_system"} -- there is deliberately no default and a bare number is
+    # rejected. `ambiguous_band_factor` is the soft-zone width (default 10x, defensible floor 3x).
+    affinity_threshold_nm: float | None = None
+    ec50_criterion: dict[str, Any] | None = None
+    ambiguous_band_factor: float | None = None
 
 
 class TriageLedgerUpdateRequest(BaseModel):
@@ -561,9 +568,18 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 recursive=req.recursive,
                 seq_cluster_identity=req.seq_cluster_identity,
                 epitope_jaccard_threshold=req.epitope_jaccard_threshold,
+                affinity_threshold_nm=req.affinity_threshold_nm,
+                ec50_criterion=req.ec50_criterion,
+                ambiguous_band_factor=req.ambiguous_band_factor,
             )
+        except (ValueError, TypeError) as exc:
+            # Policy overrides are rejected with a specific reason; `str(exc)` alone can be empty
+            # for some exception types, which would leave the caller with a bare 400.
+            detail = str(exc).strip() or f"{type(exc).__name__} while applying the triage policy"
+            raise HTTPException(status_code=400, detail=f"Invalid triage policy override: {detail}") from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail = str(exc).strip() or type(exc).__name__
+            raise HTTPException(status_code=400, detail=detail) from exc
 
     @app.post("/api/triage/ledger")
     async def triage_ledger_update(
@@ -964,6 +980,9 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 anchor_residues=req.anchor_residues,
                 max_files=req.max_files,
                 recursive=req.recursive,
+                affinity_threshold_nm=req.affinity_threshold_nm,
+                ec50_criterion=req.ec50_criterion,
+                ambiguous_band_factor=req.ambiguous_band_factor,
             )
             return PlainTextResponse(export_triage_csv(res), media_type="text/csv")
         except Exception as exc:

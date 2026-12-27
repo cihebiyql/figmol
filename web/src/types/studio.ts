@@ -153,6 +153,70 @@ export interface TriageCandidate {
     qc_alarms?: string[];
     assay_note?: string | null;
   } | null;
+  /** Metric actually judged: `Ki` when an IC50 was converted via Cheng-Prusoff, else as reported. */
+  wet_affinity_metric?: string | null;
+  /** Metric exactly as the lab reported it; never dropped, even after a conversion. */
+  wet_affinity_reported_metric?: string | null;
+  /** The value that was judged, in nM. The UI reads THIS -- it never re-derives which metric won. */
+  wet_affinity_value_nm?: number | null;
+  wet_affinity_reported_value_nm?: number | null;
+  wet_affinity_censored?: boolean | null;
+  /** Metric-qualified label, e.g. `Kd=0.85 nM`, `Kd<=1000 nM`, `IC50=8.5 nM -> Ki~0.85 nM (...)`. */
+  wet_affinity_label?: string | null;
+  /** Set only when an IC50 was converted: `IC50 via Cheng-Prusoff`. Never a measured Ki. */
+  wet_affinity_derived_from?: string | null;
+  wet_affinity_conversion?: {
+    mode: 'enzyme_inhibition' | 'competition_binding';
+    shift_factor: number;
+    context: Record<string, number>;
+    source_metric: string;
+    source_value_nm: number;
+  } | null;
+  /**
+   * Banded affinity call on Kd/Ki (including Ki derived from IC50). `ambiguous` = inside the grey
+   * band, `indeterminate` = censored upper bound above the line. `null` = nothing judgeable.
+   */
+  wet_potency_call?: 'strong' | 'weak' | 'ambiguous' | 'indeterminate' | null;
+  /** Why the value is ambiguous. The band is a UNION of the two tests, never a fallback. */
+  wet_ambiguous_reason?: 'soft_zone' | 'reported_ci_crosses_threshold' | 'ci_and_soft_zone' | null;
+  /** Cheng-Prusoff derived Ki -- counted at its own evidence tier, never pooled into the headline. */
+  wet_affinity_is_derived?: boolean | null;
+  wet_affinity_ci_low_nm?: number | null;
+  wet_affinity_ci_high_nm?: number | null;
+  /** Only a competitive inhibitor's Ki is the same quantity as Kd. Admission gate, not a threshold. */
+  wet_inhibition_mode?: string | null;
+  /** Mode was not reported and competition was assumed; peelable from any statistic. */
+  wet_assumed_competitive?: boolean | null;
+  wet_conversion_refusal?: { code: string; reason: string; candidates?: Record<string, unknown> } | null;
+  /** Context fields the lab filled in with something unparseable -- distinct from leaving them out. */
+  wet_unparseable_context_fields?: string[] | null;
+  /** EC50 call against a declared functional criterion. Never pooled into dry-wet concordance. */
+  functional_potency_call?: 'strong' | 'weak' | 'ambiguous' | null;
+  wet_potency_threshold_nm?: number | null;
+  wet_potency_threshold_source?: 'default' | 'user' | 'undeclared' | null;
+  /**
+   * Neutral channel for everything FigMOL could NOT judge. These describe a missing input, not the
+   * candidate, which is why they never appear in `dry_wet_concordance`.
+   */
+  wet_assessment_status?:
+    | 'assessed'
+    | 'assessed_functional'
+    | 'ambiguous_band'
+    | 'censored_above_threshold'
+    | 'context_incomplete'
+    | 'context_unparseable'
+    | 'conversion_context_conflict'
+    | 'implausible_context'
+    | 'inhibition_mode_not_comparable'
+    | 'threshold_undeclared'
+    | 'gated'
+    | 'unmeasured'
+    | null;
+  /** Actionable sentence naming the missing input (e.g. "Add [S] and Km ..."). */
+  wet_assessment_detail?: string | null;
+  dry_strong?: boolean | null;
+  dry_strength_basis?: 'vina_kcal_mol' | 'ipsae' | 'iptm' | 'composite_score' | null;
+  /** `null` whenever no verdict is possible -- the reason lives in `wet_assessment_status`. */
   dry_wet_concordance?:
     | 'concordant_hit'
     | 'dry_false_positive'
@@ -160,7 +224,8 @@ export interface TriageCandidate {
     | 'concordant_inactive'
     | 'dry_pose_fail'
     | 'assay_qc_fail'
-    | 'unpaired';
+    | 'unpaired'
+    | null;
   ipsae?: number | null;
   pdockq2?: number | null;
   lis?: number | null;
@@ -178,6 +243,13 @@ export interface TriageCandidate {
   ifp: Record<string, string[]>;
 }
 
+export interface ConcordanceRate {
+  n: number;
+  concordant: number;
+  discordant: number;
+  rate: number | null;
+}
+
 export interface TriageResponse {
   folder: string;
   scanned_count: number;
@@ -191,6 +263,49 @@ export interface TriageResponse {
   epitope_clustering?: { method: string; threshold: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; signature_residues: string[] }> };
   pareto_frontier_paths?: string[];
   veto_reason_presets?: string[];
+  /** The declared, overridable potency policy this scan actually used. */
+  wet_potency_policy?: {
+    affinity_threshold_nm: number;
+    affinity_threshold_source: 'default' | 'user';
+    affinity_threshold_basis: string;
+    affinity_threshold_applies_to: string[];
+    /** Always null, deliberately: Kd and Ki are the same quantity for a competitive inhibitor. */
+    ki_threshold_nm: null;
+    ki_threshold_note: string;
+    /** A declared EC50 criterion always carries its scope; there is no default. */
+    ec50_criterion: { value_nm: number; readout: string; cell_system: string } | null;
+    functional_threshold_nm: number | null;
+    functional_threshold_source: 'user' | 'undeclared';
+    functional_threshold_applies_to: string[];
+    ambiguous_band_factor: number;
+    ambiguous_band_source: 'default' | 'user';
+    ambiguous_band_defensible_floor: number;
+    /** True when the caller chose a width below the documented defensible floor. */
+    ambiguous_band_below_floor: boolean;
+    ambiguous_band_warning: string | null;
+    ambiguous_band_rule: string;
+    ic50_conversion: string;
+  };
+  /** Explicit denominator disclosure so nobody computes a rate on a quietly shrunken set. */
+  wet_assessment_summary?: {
+    total_candidates: number;
+    by_status: Record<string, number>;
+    concordance_denominator: number;
+    /** THE headline claim: directly measured Kd/Ki only. */
+    concordance_rate_direct: ConcordanceRate;
+    /** Secondary: plus Cheng-Prusoff derived Ki. Never shown alone. */
+    concordance_rate_including_derived: ConcordanceRate;
+    headline_rate_key: 'concordance_rate_direct';
+    direct_count: number;
+    derived_count: number;
+    assumed_competitive_count: number;
+    functional_only_count: number;
+    not_assessed_count: number;
+    mode_blocked_count: number;
+    gated_count: number;
+    unmeasured_count: number;
+    disclosure: string;
+  };
   hotspots: string[];
   candidates: TriageCandidate[];
   ifp_heatmap_svg: string;

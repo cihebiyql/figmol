@@ -12,7 +12,10 @@ import json
 import math
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -192,7 +195,56 @@ _QC_WARN_ALIASES = frozenset({
 _QC_PASS_ALIASES = frozenset({
     "PASS", "PASSED", "OK", "VALID", "HIT", "CONFIRMED_HIT", "CONFIRMED", "ACTIVE",
 })
-_QC_SEVERITY = {"FAIL": 3, "WARN": 2, "PASS": 1}
+_QC_SEVERITY = {"FAIL": 4, "UNRECOGNIZED": 3, "WARN": 2, "PASS": 1}
+
+
+def _has_nonempty_value(raw: Any) -> bool:
+    """Return True when a field carries a non-blank value (as opposed to None / empty / whitespace)."""
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return True
+
+
+def _classify_bool_gate_value(raw: Any) -> bool | None:
+    """Classify a boolean safety gate (`fdr_pass`, `k_off_identifiable`) on the same QC vocabulary.
+
+    Explicit failure tokens (`False`, `0`, `"false"`, `"no"`, `"fail"`, `"invalid"`, `"reject"`, ...)
+    return `False`; explicit pass tokens (`True`, `1`, `"true"`, `"yes"`, `"pass"`, `"valid"`, ...)
+    return `True`. Anything else — unset/blank OR an unrecognized non-empty value — returns `None`,
+    so callers can distinguish silence from an unrecognized token and emit an alarm for the latter.
+    """
+    cls = _classify_qc_value(raw)
+    if cls == "FAIL":
+        return False
+    if cls == "PASS":
+        return True
+    return None
+
+
+def _classify_qc_value(raw: Any) -> str | None:
+    """Classify a QC verdict in ANY of the shapes labs actually send it.
+
+    Booleans and 0/1 are a real spelling of a QC verdict (`overall_qc: false`), and used to be
+    dropped entirely: `str(value or "")` turns `False` and `0` into the empty string, so a boolean
+    FAIL was simply not a failure route. Strings and booleans now share one decision path.
+    """
+    if isinstance(raw, bool):
+        return "PASS" if raw else "FAIL"
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        if raw in (0, 1):
+            return "PASS" if raw == 1 else "FAIL"
+        return None
+    if isinstance(raw, str):
+        tok = raw.strip().lower()
+        if tok in ("false", "no", "0"):
+            return "FAIL"
+        if tok in ("true", "yes", "1"):
+            return "PASS"
+    return _classify_qc_token(raw)
 
 
 def _classify_qc_token(raw: Any) -> str | None:
@@ -343,6 +395,774 @@ def _coerce_sidecar_raw_id(value: Any, *, path_like: bool = False) -> tuple[str 
             return str(int(value)), None
         return str(value), None
     return None, f"unsupported id type {type(value).__name__}"
+
+
+# ---------------------------------------------------------------------------
+# Wet-lab potency policy
+# ---------------------------------------------------------------------------
+# There is exactly ONE numeric threshold in FigMOL, and it acts on directly comparable equilibrium
+# constants (Kd / Ki). Assay dependence is NOT modelled by a per-assay lookup table -- a table of
+# {SPR: 50, FP: 200, ...} would just relocate the guesswork into configuration. Instead each record
+# carries its own experimental context and that context enters either an explicit conversion
+# (`cheng_prusoff_ki_nm`) or an explicit gate (`classify_inhibition_mode`).
+AFFINITY_METRICS: tuple[str, ...] = ("Kd", "Ki")
+FUNCTIONAL_METRICS: tuple[str, ...] = ("EC50",)
+
+# `AFFINITY_THRESHOLD_DEFAULT_NM` is NOT a scientific constant. It is a declared, overridable project
+# convention, chosen for small-molecule lead-like series and de novo mini-binder campaigns, where
+# 100 nM is a reasonable hit/lead gate. It is deliberately WRONG for other modalities FigMOL serves:
+# therapeutic antibodies are routinely sub-nanomolar, so 100 nM is weak there; for macrocyclic
+# peptides it is a decent hit. Override it per project or per batch via
+# `triage_folder(affinity_threshold_nm=...)`; every row records which line was used in
+# `wet_potency_threshold_nm` + `wet_potency_threshold_source`.
+AFFINITY_THRESHOLD_DEFAULT_NM = 100.0
+AFFINITY_THRESHOLD_BASIS = "small-molecule lead-like / de novo mini-binder hit gate"
+
+# Kd and Ki share this one line, and that is CORRECT rather than an approximation. For a competitive
+# inhibitor, Ki IS the dissociation constant of the inhibitor-target complex: the inhibitor binds at
+# the substrate site, and its Ki for the free enzyme is by definition the Kd of that inhibitor.
+# Giving Ki a different number would assert that "strong binding" means something different for Ki
+# than for Kd, which is false.
+#
+# What genuinely differs is the ERROR BUDGET, not the central quantity: a Ki arrives by a dirtier
+# route (the inhibition mode must be correctly identified, Km must be accurate, and a Cheng-Prusoff
+# conversion drags in the errors of [S] and Km as well), so its confidence interval is wider while
+# its centre is unchanged. "Wider interval" is expressed by the ambiguous band and by the direct vs
+# derived split in the concordance summary -- never by moving the threshold.
+#
+# The real gate for Ki is the INHIBITION MODE, which is an admission question, not a threshold
+# question: see `classify_inhibition_mode`. `WetPotencyPolicy.ki_threshold_nm` exists as a
+# deliberately EMPTY configuration slot -- see the docstring there before filling it in.
+
+# Soft-zone width for the ambiguous band. 10x is a judgement call, not a derived quantity; 3x is the
+# defensible floor (the commonly cited order of magnitude for cross-platform / cross-lab Kd
+# reproducibility) for projects that want to be more decisive. What matters is that this floor
+# exists, is named, is overridable and is written back into the output -- exactly the requirements
+# placed on the threshold itself.
+AMBIGUOUS_BAND_FACTOR = 10.0
+AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR = 3.0
+
+# EC50 is permanently excluded from the affinity channel and has NO conversion to affinity: receptor
+# reserve, signal amplification, intrinsic activity and permeability all sit in between and each is
+# an unknown. A functional gate exists ONLY when a project declares a scoped `Ec50Criterion`; there
+# is deliberately NO default value of any kind. See `Ec50Criterion`.
+FUNCTIONAL_THRESHOLD_DEFAULT_NM: None = None
+
+# Back-compat view for callers that only need the resolved affinity cut per metric.
+WET_POTENCY_THRESHOLD_NM: dict[str, float] = {m: AFFINITY_THRESHOLD_DEFAULT_NM for m in AFFINITY_METRICS}
+
+CHENG_PRUSOFF_DERIVATION = "IC50 via Cheng-Prusoff"
+
+# Only a competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex.
+COMPETITIVE_MODE = "competitive"
+# For these modes the reported "Ki" may be the constant of the ES complex (Ki' / alpha*Ki) rather
+# than a dissociation constant for the free target. It is not comparable to Kd and its error is not
+# quantifiable, so it is refused admission to the affinity channel outright.
+NON_COMPARABLE_INHIBITION_MODES: tuple[str, ...] = ("non_competitive", "uncompetitive", "mixed")
+
+_INHIBITION_MODE_ALIASES: dict[str, str] = {
+    "competitive": COMPETITIVE_MODE,
+    "comp": COMPETITIVE_MODE,
+    "atp_competitive": COMPETITIVE_MODE,
+    "substrate_competitive": COMPETITIVE_MODE,
+    "non_competitive": "non_competitive",
+    "noncompetitive": "non_competitive",
+    "allosteric": "non_competitive",
+    "uncompetitive": "uncompetitive",
+    "mixed": "mixed",
+    "mixed_type": "mixed",
+}
+
+
+def classify_inhibition_mode(raw: Any) -> tuple[str | None, bool]:
+    """Normalize a reported inhibition mode to `(mode, recognized)`.
+
+    `(None, True)` means nothing was reported -- the caller then proceeds under an explicit
+    `assumed_competitive` flag. `(raw_token, False)` means something was reported that cannot be
+    verified as competitive, which is NOT the same as unreported and must not be assumed away.
+    """
+    if raw is None:
+        return None, True
+    tok = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    while "__" in tok:
+        tok = tok.replace("__", "_")
+    if not tok:
+        return None, True
+    canon = _INHIBITION_MODE_ALIASES.get(tok)
+    if canon is not None:
+        return canon, True
+    return tok[:32], False
+
+
+def _require_override(name: str, raw: Any) -> float | None:
+    """`None` means "not supplied". Anything else MUST parse to a finite number, or this raises.
+
+    Silently falling back to the default on `nan` / `"abc"` / `""` loses the user's input twice: the
+    value never takes effect, and the output then claims `source="default"`, so there is no way to
+    discover that the override failed.
+    """
+    if raw is None:
+        return None
+    val = _safe_float(raw)
+    if val is None or not math.isfinite(val):
+        raise ValueError(
+            f"{name} was supplied as {raw!r}, which is not a finite number. "
+            f"Pass a positive number, or omit {name} entirely to use the declared default."
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class Ec50Criterion:
+    """A declared EC50 functional criterion. Every field is REQUIRED -- the scope is the point.
+
+    This whole review round started because an unsourced `100` was inherited across three releases.
+    Shipping a default EC50 value would simply manufacture the next inherited constant, so there is
+    none. But requiring a declaration creates friction, and friction tempts people to type any
+    number just to stop the UI saying "not assessed". The answer is not to relax the requirement but
+    to make a declaration carry its own scope: a bare number is rejected, and `readout` plus
+    `cell_system` must say which functional readout and which cell system the number applies to.
+    That both discourages careless reuse and makes figure captions self-describing.
+
+    Explicitly forbidden: any "soft default", e.g. flagging EC50 > 10 uM as "probably inactive in
+    most functional contexts". That is still an undeclared criterion, only reworded.
+    """
+
+    value_nm: float
+    readout: str
+    cell_system: str
+
+    @classmethod
+    def parse(cls, raw: Any) -> Ec50Criterion | None:
+        """Build from a mapping; `None` passes through. A bare number is rejected, with the reason."""
+        if raw is None:
+            return None
+        if isinstance(raw, Ec50Criterion):
+            return raw
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            raise ValueError(
+                "ec50_criterion must declare its scope, not just a number: pass "
+                "{'value_nm': <nM>, 'readout': <which functional readout>, 'cell_system': <which cells>}"
+            )
+        if not isinstance(raw, dict):
+            raise TypeError(f"ec50_criterion must be a mapping with value_nm/readout/cell_system, got {type(raw).__name__}")
+        value = _safe_float(raw.get("value_nm"))
+        readout = str(raw.get("readout") or "").strip()
+        cell_system = str(raw.get("cell_system") or "").strip()
+        missing = [
+            name
+            for name, ok in (("value_nm", value is not None and value > 0), ("readout", bool(readout)), ("cell_system", bool(cell_system)))
+            if not ok
+        ]
+        if missing:
+            raise ValueError(
+                f"ec50_criterion is missing required scope field(s): {', '.join(missing)}. "
+                "An EC50 criterion only means something together with the readout and cell system it was set for."
+            )
+        assert value is not None  # narrowed by the `missing` check above
+        return cls(value_nm=value, readout=readout[:120], cell_system=cell_system[:120])
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"value_nm": self.value_nm, "readout": self.readout, "cell_system": self.cell_system}
+
+    def scope_label(self) -> str:
+        return f"{_fmt_nm(self.value_nm)} nM ({self.readout}, {self.cell_system})"
+
+
+@dataclass(frozen=True)
+class WetPotencyPolicy:
+    """Resolved, self-describing potency policy for one triage run."""
+
+    affinity_threshold_nm: float = AFFINITY_THRESHOLD_DEFAULT_NM
+    affinity_threshold_source: str = "default"
+    affinity_threshold_basis: str = AFFINITY_THRESHOLD_BASIS
+    ec50_criterion: Ec50Criterion | None = None
+    ambiguous_band_factor: float = AMBIGUOUS_BAND_FACTOR
+    ambiguous_band_source: str = "default"
+    #: Set when the caller chose a width below `AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR`; surfaced in
+    #: `as_dict()` so the weakened band is visible in the output, not only at call time.
+    ambiguous_band_below_floor_warning: str | None = None
+    # DELIBERATELY EMPTY -- do not fill this in.
+    #
+    # This slot is kept so the question stays answered rather than re-opened, and its emptiness is
+    # the answer. A competitive inhibitor's Ki is the same thermodynamic quantity as Kd, so Kd and Ki
+    # share `affinity_threshold_nm` and that is correct, not an approximation. What differs is the
+    # error budget, which belongs to the ambiguous band and to the direct/derived concordance split.
+    # The admission question for Ki is the inhibition mode, handled by `classify_inhibition_mode`.
+    #
+    # One project-level exception, which this slot is still NOT the right tool for: when the design
+    # goal is occupancy in the presence of a physiological competitor, the practical meanings of Kd
+    # and Ki diverge. ATP-competitive kinase inhibitors are the standard case -- intracellular [ATP]
+    # of 1-5 mM is far above Km_ATP, so a 100 nM Ki corresponds to much weaker apparent cellular
+    # potency. That is a project-level consideration and is handled by overriding the one
+    # `affinity_threshold_nm`, never by globally splitting Ki from Kd.
+    ki_threshold_nm: None = None
+
+    @classmethod
+    def resolve(
+        cls,
+        affinity_threshold_nm: float | None = None,
+        ec50_criterion: Any = None,
+        ambiguous_band_factor: float | None = None,
+    ) -> WetPotencyPolicy:
+        """Build a policy, marking every threshold as `default` / `user` / `undeclared`."""
+        # An override that was SUPPLIED but cannot be parsed (nan, "abc", "") must never be swallowed
+        # and must never be reported back as `default` -- that would tell the user the project
+        # convention was applied when in fact their value was dropped on the floor.
+        aff = _require_override("affinity_threshold_nm", affinity_threshold_nm)
+        if aff is not None and aff <= 0:
+            raise ValueError(f"affinity_threshold_nm must be > 0, got {affinity_threshold_nm!r}")
+        band = _require_override("ambiguous_band_factor", ambiguous_band_factor)
+        band_warning: str | None = None
+        if band is not None:
+            if band <= 1.0:
+                # A factor of 1 collapses the soft zone to nothing, which silently switches the
+                # convention-softness half of the ambiguous band off entirely. Disabling a safeguard
+                # must not be reachable by passing an innocuous-looking number.
+                raise ValueError(
+                    f"ambiguous_band_factor must be > 1, got {ambiguous_band_factor!r}: a factor of"
+                    f" {band:g} removes the soft zone altogether and disables the convention-softness"
+                    f" half of the ambiguous band. The default is {AMBIGUOUS_BAND_FACTOR:g}x and"
+                    f" {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x is the defensible floor."
+                )
+            if band < AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:
+                # Allowed, but never silently: the documented floor has to bite somewhere.
+                band_warning = (
+                    f"ambiguous_band_factor={band:g}x is below the documented defensible floor of"
+                    f" {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x (the commonly cited order of magnitude for"
+                    " cross-platform Kd reproducibility). Calls near the threshold will be more decisive"
+                    " than the measurements support."
+                )
+                warnings.warn(band_warning, UserWarning, stacklevel=2)
+        return cls(
+            affinity_threshold_nm=aff if aff is not None else AFFINITY_THRESHOLD_DEFAULT_NM,
+            affinity_threshold_source="user" if aff is not None else "default",
+            ec50_criterion=Ec50Criterion.parse(ec50_criterion),
+            ambiguous_band_factor=band if band is not None else AMBIGUOUS_BAND_FACTOR,
+            ambiguous_band_source="user" if band is not None else "default",
+            ambiguous_band_below_floor_warning=band_warning,
+        )
+
+    @property
+    def functional_threshold_nm(self) -> float | None:
+        """The declared EC50 value, or `None`. There is deliberately no default."""
+        return self.ec50_criterion.value_nm if self.ec50_criterion else None
+
+    @property
+    def functional_threshold_source(self) -> str:
+        return "user" if self.ec50_criterion else "undeclared"
+
+    def threshold_for(self, metric: str) -> tuple[float | None, str]:
+        """Return `(threshold_nm, threshold_source)` for a metric; `(None, 'undeclared')` if ungated."""
+        if metric in AFFINITY_METRICS:
+            return self.affinity_threshold_nm, self.affinity_threshold_source
+        if metric in FUNCTIONAL_METRICS:
+            return self.functional_threshold_nm, self.functional_threshold_source
+        return None, "undeclared"
+
+    def as_dict(self) -> dict[str, Any]:
+        """Serializable policy record, written back into every triage result."""
+        return {
+            "affinity_threshold_nm": self.affinity_threshold_nm,
+            "affinity_threshold_source": self.affinity_threshold_source,
+            "affinity_threshold_basis": self.affinity_threshold_basis,
+            "affinity_threshold_applies_to": list(AFFINITY_METRICS),
+            # Intentionally null; see the field comment on `WetPotencyPolicy.ki_threshold_nm`.
+            "ki_threshold_nm": None,
+            "ki_threshold_note": (
+                "Intentionally empty: a competitive inhibitor's Ki is the same thermodynamic quantity as Kd, "
+                "so both use affinity_threshold_nm. Ki is gated by inhibition mode, not by a separate number."
+            ),
+            "ec50_criterion": self.ec50_criterion.as_dict() if self.ec50_criterion else None,
+            "functional_threshold_nm": self.functional_threshold_nm,
+            "functional_threshold_source": self.functional_threshold_source,
+            "functional_threshold_applies_to": list(FUNCTIONAL_METRICS),
+            "ambiguous_band_factor": self.ambiguous_band_factor,
+            "ambiguous_band_source": self.ambiguous_band_source,
+            "ambiguous_band_defensible_floor": AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+            "ambiguous_band_below_floor": self.ambiguous_band_factor < AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+            "ambiguous_band_warning": self.ambiguous_band_below_floor_warning,
+            "ambiguous_band_rule": "union: reported CI crosses the threshold OR value inside the soft zone",
+            "ic50_conversion": CHENG_PRUSOFF_DERIVATION,
+        }
+
+
+def _fmt_nm(value: float) -> str:
+    """Format a nanomolar concentration compactly without unit conversion (keeps every label in nM)."""
+    return f"{value:g}"
+
+
+# Plausibility envelopes for Cheng-Prusoff inputs. These are not precision limits -- they are
+# absurdity filters. A `km_uM` of 1e-9 (one femtomolar Km) produced a Ki of 1.25e-8 nM that sailed
+# through as `strong`; a conversion that cannot be sanity-checked must not be performed at all.
+# The default direction is deliberate: when in doubt, DO NOT convert.
+_PLAUSIBLE_CONC_UM = (1e-3, 1e5)      # 1 nM .. 100 mM, as uM
+_PLAUSIBLE_CONC_NM = (1e-3, 1e8)      # 1 fM .. 100 mM, as nM
+# [S]/Km and [L*]/Kd* run from ~1x to >100x in practice; 1e4 is already far outside any real design.
+_PLAUSIBLE_SHIFT_FACTOR = 1e4
+
+
+def _implausible(name: str, value: float, bounds: tuple[float, float], unit: str) -> str | None:
+    """Return a human-readable reason if `value` is outside its plausibility envelope."""
+    lo, hi = bounds
+    if value <= 0:
+        return f"{name} must be > 0, got {value:g} {unit}"
+    if value < lo:
+        return f"{name}={value:g} {unit} is implausibly small (below {lo:g} {unit}); check the units"
+    if value > hi:
+        return f"{name}={value:g} {unit} is implausibly large (above {hi:g} {unit}); check the units"
+    return None
+
+
+def cheng_prusoff_ki_nm(assay: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a reported IC50 to Ki via Cheng-Prusoff when the record carries a SANE assay context.
+
+    IC50 is not a property of the molecule: it is a joint product of the molecule and the assay
+    design. The shift factor in the bracket is set by the tracer / substrate concentration the
+    experimenter picked, and in practice ranges from ~1x to >100x, so one honest molecule can report
+    IC50 values spanning two orders of magnitude. No fixed IC50 threshold can absorb that; the only
+    sound fix is at the data layer.
+
+    Supported contexts (both in the units named by the field, never guessed):
+      * enzyme inhibition      `substrate_conc_uM` + `km_uM`   -> Ki = IC50 / (1 + [S]/Km)
+      * competition binding    `tracer_conc_nM` + `tracer_kd_nM` -> Ki = IC50 / (1 + [L*]/Kd*)
+
+    Both forms assume COMPETITIVE inhibition; the caller gates on that separately.
+
+    Returns `None` when there is no usable context at all. When a context is present but cannot be
+    trusted, returns `{"refused": True, "reason": ..., "code": ...}` so the caller can state WHY
+    nothing was converted instead of silently reporting the raw IC50:
+
+      * `implausible_context` -- a parameter is outside its plausibility envelope, or the resulting
+        shift factor is absurd. Converting anyway would produce a confidently wrong number.
+      * `conversion_context_conflict` -- BOTH contexts are supplied. A record carrying enzyme AND
+        competition-binding parameters is itself evidence of a data problem (mis-entered, or two
+        experiments merged), so FigMOL refuses to pick one silently and reports what each would give.
+
+    The returned Ki is tagged with `derived_from` and is NEVER written into the measured `ki_nm`.
+    """
+    ic50 = _safe_float(assay.get("ic50_nm"))
+    if ic50 is None or ic50 <= 0:
+        return None
+
+    sub_um = _pick_first_float(assay.get("substrate_conc_uM"), assay.get("substrate_conc_um"))
+    km_um = _pick_first_float(assay.get("km_uM"), assay.get("km_um"))
+    tracer_nm = _pick_first_float(assay.get("tracer_conc_nM"), assay.get("tracer_conc_nm"))
+    tracer_kd_nm = _pick_first_float(assay.get("tracer_kd_nM"), assay.get("tracer_kd_nm"))
+
+    has_enzyme = sub_um is not None and km_um is not None
+    has_binding = tracer_nm is not None and tracer_kd_nm is not None
+    if not has_enzyme and not has_binding:
+        return None
+
+    def _build(mode: str, numer: float, denom: float, context: dict[str, float]) -> dict[str, Any] | str:
+        checks = (
+            _implausible(*(("substrate_conc_uM", numer, _PLAUSIBLE_CONC_UM, "uM") if mode == "enzyme_inhibition" else ("tracer_conc_nM", numer, _PLAUSIBLE_CONC_NM, "nM"))),
+            _implausible(*(("km_uM", denom, _PLAUSIBLE_CONC_UM, "uM") if mode == "enzyme_inhibition" else ("tracer_kd_nM", denom, _PLAUSIBLE_CONC_NM, "nM"))),
+        )
+        bad = [c for c in checks if c]
+        if bad:
+            return "; ".join(bad)
+        shift = 1.0 + (numer / denom)
+        if not math.isfinite(shift) or shift <= 0 or shift > _PLAUSIBLE_SHIFT_FACTOR:
+            return (
+                f"the resulting Cheng-Prusoff shift factor {shift:g}x is implausible"
+                f" (above {_PLAUSIBLE_SHIFT_FACTOR:g}x); check that the two values share a consistent scale"
+            )
+        ki = ic50 / shift
+        if not math.isfinite(ki) or ki <= 0:
+            return f"the converted Ki ({ki:g} nM) is not a usable number"
+        return {
+            "ki_nm": ki,
+            "shift_factor": shift,
+            "mode": mode,
+            "derived_from": CHENG_PRUSOFF_DERIVATION,
+            "source_metric": "IC50",
+            "source_value_nm": ic50,
+            "context": context,
+        }
+
+    enzyme: dict[str, Any] | str | None = None
+    if sub_um is not None and km_um is not None:
+        enzyme = _build("enzyme_inhibition", sub_um, km_um, {"substrate_conc_uM": sub_um, "km_uM": km_um})
+    binding: dict[str, Any] | str | None = None
+    if tracer_nm is not None and tracer_kd_nm is not None:
+        binding = _build("competition_binding", tracer_nm, tracer_kd_nm, {"tracer_conc_nM": tracer_nm, "tracer_kd_nM": tracer_kd_nm})
+
+    # Both contexts present: never choose silently -- say what each would give and let a human decide.
+    if has_enzyme and has_binding:
+        def _describe(res: dict[str, Any] | str | None, label: str) -> str:
+            if isinstance(res, dict):
+                return f"{label} would give Ki~{_fmt_nm(res['ki_nm'])} nM ({_fmt_nm(res['shift_factor'])}x)"
+            return f"{label} is unusable ({res})"
+
+        return {
+            "refused": True,
+            "code": "conversion_context_conflict",
+            "reason": (
+                "This record carries BOTH an enzyme-inhibition context (substrate_conc_uM + km_uM) and a"
+                " competition-binding context (tracer_conc_nM + tracer_kd_nM), which usually means the"
+                f" fields were mis-entered or two experiments were merged. {_describe(enzyme, 'Enzyme inhibition')};"
+                f" {_describe(binding, 'competition binding')}. Remove the context that does not apply."
+            ),
+            "candidates": {
+                "enzyme_inhibition": enzyme if isinstance(enzyme, dict) else None,
+                "competition_binding": binding if isinstance(binding, dict) else None,
+            },
+        }
+
+    result = enzyme if has_enzyme else binding
+    if isinstance(result, dict):
+        return result
+    return {"refused": True, "code": "implausible_context", "reason": f"Cheng-Prusoff conversion refused: {result}"}
+
+
+def reported_interval_nm(assay: dict[str, Any]) -> tuple[float, float] | None:
+    """Read a reported confidence interval in nM, if the lab supplied one."""
+    lo = _pick_first_float(assay.get("ci_low_nm"), assay.get("ci_low_nM"), assay.get("value_ci_low_nm"))
+    hi = _pick_first_float(assay.get("ci_high_nm"), assay.get("ci_high_nM"), assay.get("value_ci_high_nm"))
+    if lo is None or hi is None or lo <= 0 or hi <= 0:
+        return None
+    return (lo, hi) if lo <= hi else (hi, lo)
+
+
+def _band_call(
+    value_nm: float,
+    threshold_nm: float,
+    band_factor: float,
+    interval_nm: tuple[float, float] | None = None,
+) -> tuple[str, str | None]:
+    """Banded call as a UNION of two independent questions. Returns `(call, ambiguous_reason)`.
+
+    Two things get conflated and must not be:
+
+    1. **Measurement uncertainty** -- "is this value distinguishable from the threshold?" That is
+       answered by the error the experiment actually reported, and the correct phrasing is "does the
+       confidence interval cross the threshold?".
+    2. **Softness of the threshold itself** -- "does a 2x difference in Kd mean anything for which
+       design to push forward?" This has nothing to do with measurement error. The threshold is a
+       convention, not a physical boundary, so even a perfectly measured 105 nM against 95 nM is not
+       a meaningful distinction at a 100 nM convention line.
+
+    So the rule is a UNION, never a fallback:
+        ambiguous  iff  the reported interval crosses the threshold  OR  the value is in the soft
+        zone -- whichever is wider.
+
+    A fallback rule ("use the interval if reported, otherwise fall back to the soft zone") would
+    give labs that report no error the WIDER ambiguous band and penalise labs that report error
+    carefully with a narrower one: the sloppier the report, the harder it becomes to call a
+    candidate weak. The union removes that inversion -- reporting an interval can only ever widen
+    the ambiguous zone, never narrow it.
+    """
+    soft_high = threshold_nm * band_factor
+    ci_crosses = interval_nm is not None and interval_nm[0] <= threshold_nm <= interval_nm[1]
+    in_soft_zone = threshold_nm < value_nm < soft_high
+    if ci_crosses and in_soft_zone:
+        return "ambiguous", "ci_and_soft_zone"
+    if ci_crosses:
+        return "ambiguous", "reported_ci_crosses_threshold"
+    if in_soft_zone:
+        return "ambiguous", "soft_zone"
+    return ("strong" if value_nm <= threshold_nm else "weak"), None
+
+
+def _wet_potency_readout(
+    assay: dict[str, Any] | None,
+    policy: WetPotencyPolicy | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the wet-lab readout, keeping metric identity bound to the number and the threshold.
+
+    Returns `None` when no usable value is present. Otherwise a dict with:
+      `metric`            metric actually judged (`Kd` / `Ki` / `EC50`, or `Ki` derived from IC50);
+      `reported_metric`   the metric as reported by the lab -- NEVER dropped;
+      `value_nm`          the value that was judged;
+      `reported_value_nm` the value as reported (differs from `value_nm` after a conversion);
+      `censored`          whether the value is an upper bound rather than a point estimate;
+      `label`             metric-qualified label, never a bare number;
+      `call`              `strong` / `ambiguous` / `weak` / `indeterminate`, or `None`;
+      `status`            see `NOT_ASSESSED_STATUSES` plus `assessed` / `assessed_functional`;
+      `detail`            actionable sentence naming the MISSING INPUT, never a verdict on the candidate;
+      `inhibition_mode`, `assumed_competitive`, `interval_nm`, `ambiguous_reason`,
+      `threshold_nm`, `threshold_source`, `derived_from`, `conversion`, `is_derived`.
+    """
+    if not isinstance(assay, dict):
+        return None
+    pol = policy or WetPotencyPolicy()
+    reported = assay.get("affinity_metric")
+    if not isinstance(reported, str) or not reported:
+        return None
+    censored = bool(assay.get("affinity_censored"))
+    field = {"Kd": "kd_nm", "Ki": "ki_nm", "IC50": "ic50_nm", "EC50": "ec50_nm"}.get(reported)
+    reported_value = _safe_float(assay.get("kd_nm_upper_bound")) if censored else (
+        _safe_float(assay.get(field)) if field else None
+    )
+    if reported_value is None or reported_value <= 0:
+        return None
+
+    metric = reported
+    value = reported_value
+    derived_from: str | None = None
+    conversion: dict[str, Any] | None = None
+    detail: str | None = None
+    interval = reported_interval_nm(assay)
+
+    conversion_refusal: dict[str, Any] | None = None
+    unparseable_fields: list[str] = []
+    if reported == "IC50":
+        cp = cheng_prusoff_ki_nm(assay)
+        if isinstance(cp, dict) and cp.get("refused"):
+            # A context was supplied but cannot be trusted. Reporting the raw IC50 with a bare
+            # "add [S] and Km" message would be misleading, since those fields ARE present.
+            conversion_refusal = cp
+            cp = None
+            detail = str(cp_reason) if (cp_reason := conversion_refusal.get("reason")) else None
+        if cp is not None:
+            # Judged on the converted Ki, but the label and `reported_metric` keep the IC50 identity
+            # so nothing downstream can mistake this for a measured Ki.
+            metric = "Ki"
+            value = cp["ki_nm"]
+            derived_from = cp["derived_from"]
+            conversion = {
+                "mode": cp["mode"],
+                "shift_factor": cp["shift_factor"],
+                "context": cp["context"],
+                "source_metric": cp["source_metric"],
+                "source_value_nm": cp["source_value_nm"],
+            }
+            # Cheng-Prusoff divides by a constant, so a reported IC50 interval scales with it.
+            if interval is not None:
+                shift = float(cp["shift_factor"])
+                interval = (interval[0] / shift, interval[1] / shift)
+        elif conversion_refusal is None:
+            # "You did not fill this in" and "you filled it in with something unreadable" are
+            # different problems. Telling someone to add Km when they already typed km_uM="abc"
+            # sends them hunting for the wrong thing.
+            bad_ctx = assay.get("unparseable_context_fields")
+            if isinstance(bad_ctx, dict) and bad_ctx:
+                spelled = ", ".join(f"{k}={v!r}" for k, v in sorted(bad_ctx.items()))
+                unparseable_fields = sorted(bad_ctx)
+                detail = (
+                    f"Cheng-Prusoff context was supplied but could not be parsed as a number: {spelled}."
+                    " Correct the value (plain decimal, in the unit named by the field) rather than adding the field again"
+                )
+            else:
+                detail = "Add [S] and Km (substrate_conc_uM + km_uM), or tracer and tracer Kd (tracer_conc_nM + tracer_kd_nM), to convert to Ki via Cheng-Prusoff"
+
+    # Inhibition-mode gate. This is an ADMISSION question, not a threshold question: only a
+    # competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex and
+    # therefore the same quantity as Kd. Applies to reported Ki and to Ki derived from an IC50,
+    # since Cheng-Prusoff assumes competition too.
+    mode_reported_empty = bool(assay.get("inhibition_mode_reported_empty"))
+    inhibition_mode, mode_recognized = classify_inhibition_mode(
+        assay.get("inhibition_mode") if "inhibition_mode" in assay else assay.get("inhibition_type")
+    )
+    assumed_competitive = False
+    mode_blocks_affinity = False
+    if metric == "Ki":
+        if mode_reported_empty:
+            # The field was present and blank. That is a defect in the record, not an absence, so
+            # it must not take the benign `assumed_competitive` path.
+            mode_blocks_affinity = True
+            inhibition_mode = None
+        elif inhibition_mode is None:
+            # Unreported: proceed as competitive, but flag it so it can be peeled out of any
+            # statistic separately rather than silently inflating the denominator.
+            assumed_competitive = True
+            inhibition_mode = COMPETITIVE_MODE
+        elif not mode_recognized or inhibition_mode in NON_COMPARABLE_INHIBITION_MODES:
+            mode_blocks_affinity = True
+
+    threshold, threshold_source = pol.threshold_for(metric)
+    rel = "<=" if censored else "="
+    if derived_from is not None and conversion is not None:
+        label = (
+            f"IC50{rel}{_fmt_nm(float(conversion['source_value_nm']))} nM"
+            f" -> Ki~{_fmt_nm(value)} nM (Cheng-Prusoff, {_fmt_nm(float(conversion['shift_factor']))}x)"
+        )
+    else:
+        label = f"{reported}{rel}{_fmt_nm(reported_value)} nM"
+
+    call: str | None = None
+    ambiguous_reason: str | None = None
+    if mode_blocks_affinity:
+        status = "inhibition_mode_not_comparable"
+        if mode_reported_empty:
+            detail = (
+                "inhibition_mode was reported but left empty, so competition cannot be verified."
+                " An empty value is a defect in the record, not an absence, and is not treated as"
+                f" unreported. Report one of: {COMPETITIVE_MODE}, {', '.join(NON_COMPARABLE_INHIBITION_MODES)}"
+            )
+        elif mode_recognized:
+            detail = (
+                f"Reported inhibition mode is {inhibition_mode}; the quoted Ki may be the constant of the"
+                " ES complex (Ki' / alpha*Ki) rather than a dissociation constant for the free target,"
+                " so it is not comparable to Kd and its error is not quantifiable"
+            )
+        else:
+            detail = (
+                f"Inhibition mode {inhibition_mode!r} is not recognized, so competition cannot be"
+                f" verified. Report one of: {COMPETITIVE_MODE}, {', '.join(NON_COMPARABLE_INHIBITION_MODES)}"
+            )
+    elif threshold is None:
+        if metric in FUNCTIONAL_METRICS:
+            status = "threshold_undeclared"
+            detail = detail or (
+                f"No functional-potency criterion declared for {metric}; declare an ec50_criterion"
+                " with value_nm, readout and cell_system to enable a call"
+            )
+        elif reported == "IC50":
+            if conversion_refusal:
+                status = str(conversion_refusal["code"])
+            else:
+                status = "context_unparseable" if unparseable_fields else "context_incomplete"
+        else:
+            status = "threshold_undeclared"
+            detail = detail or f"No threshold declared for {metric}"
+    elif censored and value > threshold:
+        # An upper bound ABOVE the line says nothing: `Kd <= 1000 nM` is equally consistent with
+        # 0.1 nM. Calling it `weak` -- and propagating that into `dry_false_positive` -- would freeze
+        # a conclusion the data does not support, so neither is emitted.
+        call = "indeterminate"
+        status = "censored_above_threshold"
+        detail = (
+            f"Only an upper bound is known ({reported}<={_fmt_nm(reported_value)} nM), above the"
+            f" {_fmt_nm(threshold)} nM line; the true value may be far stronger. Report a point estimate to decide"
+        )
+    else:
+        call, ambiguous_reason = _band_call(value, threshold, pol.ambiguous_band_factor, interval)
+        if call == "ambiguous":
+            status = "ambiguous_band"
+            soft_high = threshold * pol.ambiguous_band_factor
+            if ambiguous_reason == "soft_zone":
+                detail = (
+                    f"{_fmt_nm(value)} nM sits inside the soft zone between the {_fmt_nm(threshold)} nM"
+                    f" convention line and {_fmt_nm(soft_high)} nM; that line is a convention, not a physical"
+                    " boundary, so this is not a meaningful distinction"
+                )
+            elif interval is not None:
+                detail = (
+                    f"The reported interval {_fmt_nm(interval[0])}-{_fmt_nm(interval[1])} nM crosses the"
+                    f" {_fmt_nm(threshold)} nM line, so this value is not distinguishable from the threshold"
+                )
+                if ambiguous_reason == "ci_and_soft_zone":
+                    detail += f", and it also sits inside the soft zone up to {_fmt_nm(soft_high)} nM"
+        elif metric in FUNCTIONAL_METRICS:
+            # A declared functional criterion yields a functional call, tracked under its own status
+            # so it is structurally impossible to pool EC50 into an affinity concordance rate.
+            status = "assessed_functional"
+            scope = pol.ec50_criterion.scope_label() if pol.ec50_criterion else f"{_fmt_nm(threshold)} nM"
+            detail = f"Judged against the declared {metric} criterion {scope}; excluded from dry-wet concordance"
+        else:
+            status = "assessed"
+
+    return {
+        "metric": metric,
+        "reported_metric": reported,
+        "value_nm": value,
+        "reported_value_nm": reported_value,
+        "censored": censored,
+        "label": label,
+        "call": call,
+        "status": status,
+        "detail": detail,
+        "threshold_nm": threshold,
+        "threshold_source": threshold_source,
+        "derived_from": derived_from,
+        "conversion": conversion,
+        "is_derived": derived_from is not None,
+        "inhibition_mode": inhibition_mode if metric == "Ki" else None,
+        "assumed_competitive": assumed_competitive,
+        "interval_nm": list(interval) if interval else None,
+        "ambiguous_reason": ambiguous_reason,
+        "conversion_refusal": conversion_refusal,
+        "unparseable_context_fields": unparseable_fields or None,
+        "is_functional": metric in FUNCTIONAL_METRICS,
+    }
+
+
+# Statuses that are NOT statements about the candidate: they say FigMOL lacked an input.
+NOT_ASSESSED_STATUSES: tuple[str, ...] = (
+    "ambiguous_band",
+    "censored_above_threshold",
+    "context_incomplete",
+    "context_unparseable",
+    "conversion_context_conflict",
+    "implausible_context",
+    "inhibition_mode_not_comparable",
+    "threshold_undeclared",
+)
+
+# A dry-wet pair agrees when dry and wet point the same way.
+_CONCORDANT_VALUES = ("concordant_hit", "concordant_inactive")
+_DISCORDANT_VALUES = ("dry_false_positive", "wet_surprise")
+
+
+def _concordance_rate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Agreement rate over an explicitly listed set of rows, always carrying its own `n`."""
+    agree = sum(1 for r in rows if r.get("dry_wet_concordance") in _CONCORDANT_VALUES)
+    disagree = sum(1 for r in rows if r.get("dry_wet_concordance") in _DISCORDANT_VALUES)
+    n = agree + disagree
+    return {
+        "n": n,
+        "concordant": agree,
+        "discordant": disagree,
+        "rate": (agree / n) if n else None,
+    }
+
+
+def _summarize_wet_assessment(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count assessment outcomes and report concordance at two evidence tiers.
+
+    A concordance rate is a headline number, so its denominator must be HOMOGENEOUS in evidence
+    quality. A Ki derived via Cheng-Prusoff carries the IC50 measurement error, the Km measurement
+    error, the accuracy of [S], AND the assumption that inhibition is competitive. Worse, the
+    conversion produces a SYSTEMATIC SHIFT rather than just extra noise: if one batch's [S]/Km is
+    wrong by 2x, every derived Ki in that batch moves ~2x in the SAME direction, and a subset of the
+    denominator shifting as a block can manufacture apparent agreement or apparent divergence
+    wholesale.
+
+    Excluding derived values entirely is equally wrong: it discards real information and creates a
+    selection effect, because "happens to have direct binding data" correlates with how well
+    resourced the experiment was -- a biased denominator again.
+
+    So both are reported, each with its own `n`:
+      * `concordance_rate_direct`            -- directly measured Kd/Ki. THE headline claim.
+      * `concordance_rate_including_derived` -- plus Cheng-Prusoff derived Ki. Secondary.
+    When only one number can be shown, show the direct one.
+    """
+    counts = Counter(str(r.get("wet_assessment_status") or "unmeasured") for r in rows)
+    not_assessed = sum(counts[s] for s in NOT_ASSESSED_STATUSES)
+    assessed_rows = [r for r in rows if r.get("wet_assessment_status") == "assessed"]
+    direct_rows = [r for r in assessed_rows if not r.get("wet_affinity_is_derived")]
+    derived_rows = [r for r in assessed_rows if r.get("wet_affinity_is_derived")]
+    direct = _concordance_rate(direct_rows)
+    including = _concordance_rate(assessed_rows)
+    assumed_competitive = sum(1 for r in rows if r.get("wet_assumed_competitive"))
+    return {
+        "total_candidates": len(rows),
+        "by_status": dict(sorted(counts.items())),
+        # EC50 judged against a declared functional criterion is reported separately and is NEVER
+        # pooled with Kd/Ki, so it is excluded from the concordance denominator by construction.
+        "concordance_denominator": len(assessed_rows),
+        "concordance_rate_direct": direct,
+        "concordance_rate_including_derived": including,
+        "headline_rate_key": "concordance_rate_direct",
+        "direct_count": len(direct_rows),
+        "derived_count": len(derived_rows),
+        "assumed_competitive_count": assumed_competitive,
+        "functional_only_count": counts.get("assessed_functional", 0),
+        "not_assessed_count": not_assessed,
+        "mode_blocked_count": counts.get("inhibition_mode_not_comparable", 0),
+        "gated_count": counts.get("gated", 0),
+        "unmeasured_count": counts.get("unmeasured", 0),
+        "disclosure": (
+            f"{not_assessed} candidate(s) were not assessed for lack of a declared threshold, assay context "
+            f"or a comparable inhibition mode. Headline dry-wet concordance uses directly measured Kd/Ki only "
+            f"(n={direct['n']}); including Cheng-Prusoff derived Ki gives n={including['n']} "
+            f"({len(derived_rows)} derived, {assumed_competitive} assumed competitive). "
+            "Any figure or caption showing these must state the split."
+        ),
+    }
 
 
 def _normalize_safe_sidecar_id(
@@ -884,6 +1704,331 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
     return merged
 
 
+# ---------------------------------------------------------------------------
+# Field identity: protection hangs on WHAT a field is, not on how it is spelled
+# ---------------------------------------------------------------------------
+# Hanging the overlay allow/deny lists on literal spellings left an alias-shaped hole: `status` sat
+# in the correctable list while its synonym `assay_status` sat in the protected one, so an overlay
+# could launder a base `status="INVALID"` into a PASS without tripping the anti-laundering test,
+# which only exercised the `assay_status` spelling. Every list decision now resolves the spelling to
+# a canonical identity first, and aliases are declared in one table so synonyms cannot land on
+# opposite sides.
+
+
+def _squash_key(name: Any) -> str:
+    """Collapse a field name to its comparison form: lowercase, alphanumerics only.
+
+    Folds case, hyphens, underscores, camelCase humps and stray whitespace together, so
+    `Kd_nM`, `kd-nm` and `KDNM` are one key.
+    """
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+# Canonical identity -> every spelling the triage reader actually accepts for it. This table is the
+# single source of truth for alias relationships; it mirrors the lookups in `triage_folder` and
+# `_wet_potency_readout`, and `test_alias_table_matches_the_reader` pins it to them.
+ASSAY_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    # --- QC verdicts and gates (strictest wins, from either layer) ---
+    "assay_status": ("assay_status", "status"),
+    "overall_qc": ("overall_qc",),
+    "qc_status": ("qc_status",),
+    "qc_pass": ("qc_pass",),
+    "fdr_pass": ("fdr_pass",),
+    "k_off_identifiable": ("k_off_identifiable",),
+    "inhibition_mode": ("inhibition_mode", "inhibition_type"),
+    # --- Accumulated, never replaced ---
+    "qc_alarms": ("qc_alarms",),
+    "assay_note": ("assay_note", "note"),
+    # --- Measurements and context (overlay corrects base) ---
+    "kd_nm": ("kd_nm", "Kd_nM"),
+    "kd_nm_upper_bound": ("kd_nm_upper_bound",),
+    "ic50_nm": ("ic50_nm", "IC50_nM"),
+    "ec50_nm": ("ec50_nm", "EC50_nM"),
+    "ki_nm": ("ki_nm", "Ki_nM"),
+    "xc50_nm": ("xc50_nm",),
+    "xc50_metric": ("xc50_metric",),
+    "tm_c": ("tm_c",),
+    "monomer_pct": ("monomer_pct",),
+    "substrate_conc_uM": ("substrate_conc_uM", "substrate_conc_um"),
+    "km_uM": ("km_uM", "km_um"),
+    "tracer_conc_nM": ("tracer_conc_nM", "tracer_conc_nm"),
+    "tracer_kd_nM": ("tracer_kd_nM", "tracer_kd_nm"),
+    "ci_low_nm": ("ci_low_nm", "ci_low_nM", "value_ci_low_nm"),
+    "ci_high_nm": ("ci_high_nm", "ci_high_nM", "value_ci_high_nm"),
+    "plate": ("plate",),
+    "well": ("well",),
+    "spr_model": ("spr_model", "spr_recommended_model"),
+}
+
+_IDENTITY_BY_SQUASHED: dict[str, str] = {
+    _squash_key(spelling): canonical
+    for canonical, spellings in ASSAY_FIELD_ALIASES.items()
+    for spelling in spellings
+}
+
+
+def canonical_assay_field(name: Any) -> str:
+    """Resolve any spelling (or alias) of an assay field to its canonical identity."""
+    squashed = _squash_key(name)
+    return _IDENTITY_BY_SQUASHED.get(squashed, squashed)
+
+
+# Strictest value from EITHER layer wins. A correction layer must be able to tighten a verdict, and
+# must never be able to loosen one, so these are resolved by comparing severity rather than by
+# picking a layer.
+OVERLAY_STRICTEST_WINS_IDENTITIES: frozenset[str] = frozenset({
+    "assay_status", "overall_qc", "qc_status", "qc_pass",
+    "fdr_pass", "k_off_identifiable",
+    # The inhibition-mode gate is only as strong as this field: letting an overlay flip
+    # `non_competitive` back to `competitive` would re-open the affinity channel it exists to close.
+    "inhibition_mode",
+})
+
+# Accumulated across layers; neither layer may erase the other.
+OVERLAY_UNIONED_IDENTITIES: frozenset[str] = frozenset({"qc_alarms", "assay_note"})
+
+# Neither freely overridable nor silently droppable.
+OVERLAY_PROTECTED_IDENTITIES: frozenset[str] = OVERLAY_STRICTEST_WINS_IDENTITIES | OVERLAY_UNIONED_IDENTITIES
+
+# Plain data: the overlay exists to correct these, so the overlay wins outright.
+OVERLAY_CORRECTABLE_IDENTITIES: frozenset[str] = (
+    frozenset(ASSAY_FIELD_ALIASES) - OVERLAY_PROTECTED_IDENTITIES
+)
+
+
+def _spellings_of(identities: frozenset[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted({sp for ident in identities for sp in ASSAY_FIELD_ALIASES.get(ident, (ident,))})
+    )
+
+
+# Spelling-level views, kept so every known alias is enumerable by callers and by the tests.
+OVERLAY_CORRECTABLE_FIELDS: tuple[str, ...] = _spellings_of(OVERLAY_CORRECTABLE_IDENTITIES)
+OVERLAY_NON_CORRECTABLE_FIELDS: tuple[str, ...] = _spellings_of(OVERLAY_PROTECTED_IDENTITIES)
+
+
+def _qc_severity_of(raw: Any) -> int:
+    """Severity of any QC-shaped value: string token, boolean, or 0/1.
+
+    Order: FAIL (4) > UNRECOGNIZED (3) > WARN (2) > PASS (1) > UNSET (0).
+    An unrecognized non-empty value outranks PASS (and WARN) so an overlay saying PASS can never
+    silently launder an unknown lab verdict and erase its `unrecognized_*` alarm; an explicit FAIL
+    from either layer still outranks everything.
+    """
+    cls = _classify_qc_value(raw)
+    if cls is not None:
+        return _QC_SEVERITY[cls]
+    if _has_nonempty_value(raw):
+        return _QC_SEVERITY["UNRECOGNIZED"]
+    return 0
+
+
+def _bool_gate_strictness(raw: Any) -> int:
+    """Rank a boolean safety gate (`fdr_pass`, `k_off_identifiable`) for strictest-wins resolution.
+
+    Order: FAIL (3) > UNRECOGNIZED (2) > PASS (1) > UNSET (0).
+    """
+    parsed = _classify_bool_gate_value(raw)
+    if parsed is False:
+        return 3
+    if parsed is True:
+        return 1
+    if _has_nonempty_value(raw):
+        return 2
+    return 0
+
+
+def _inhibition_strictness(raw: Any, present: bool) -> int:
+    """Rank an inhibition-mode value so the stricter of two layers can be chosen.
+
+    2 = blocks the affinity channel (non-comparable mode, unrecognized token, or reported-but-empty),
+    1 = competitive, 0 = not reported at all.
+    """
+    if not present:
+        return 0
+    if raw is None or not str(raw).strip():
+        return 2  # reported empty: a data problem, stricter than silence
+    mode, recognized = classify_inhibition_mode(raw)
+    if not recognized or mode in NON_COMPARABLE_INHIBITION_MODES:
+        return 2
+    return 1
+
+
+def _layer_matching_items(layer: dict[str, Any], identity: str) -> list[tuple[str, Any]]:
+    """Return every `(key, value)` in `layer` resolving to `identity` via `canonical_assay_field`."""
+    spellings = ASSAY_FIELD_ALIASES.get(identity, (identity,))
+    seen: set[str] = set()
+    items: list[tuple[str, Any]] = []
+    for sp in spellings:
+        if sp in layer and sp not in seen:
+            seen.add(sp)
+            items.append((sp, layer[sp]))
+    for key in sorted(layer):
+        if key not in seen and canonical_assay_field(key) == identity:
+            seen.add(key)
+            items.append((key, layer[key]))
+    return items
+
+
+def _layer_lookup(layer: dict[str, Any], identity: str) -> tuple[bool, Any]:
+    """Find `identity` in a layer under any of its spellings. Returns `(present, value)`."""
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None
+    return True, items[0][1]
+
+
+def _pick_layer_strictest(layer: dict[str, Any] | None, identity: str) -> tuple[bool, Any, int]:
+    """Pick the strictest value for a `strictest-wins` identity across all spellings in one layer."""
+    if not isinstance(layer, dict):
+        return False, None, 0
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None, 0
+    best_val = items[0][1]
+    best_rank = -1
+    for _, val in items:
+        if identity == "inhibition_mode":
+            rank = _inhibition_strictness(val, True)
+        elif identity in ("fdr_pass", "k_off_identifiable"):
+            rank = _bool_gate_strictness(val)
+        else:
+            rank = _qc_severity_of(val)
+        if rank > best_rank:
+            best_rank = rank
+            best_val = val
+    return True, best_val, best_rank
+
+
+def _pick_layer_data(layer: dict[str, Any] | None, identity: str) -> tuple[bool, Any]:
+    """Pick a data value for a correctable identity in one layer, preferring non-empty entries."""
+    if not isinstance(layer, dict):
+        return False, None
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None
+    for _, val in items:
+        if val is not None and val != "" and val != []:
+            return True, val
+    return True, items[0][1]
+
+
+def _pop_identity(merged: dict[str, Any], identity: str) -> None:
+    """Remove every key in `merged` whose canonical identity is `identity`."""
+    for key in [k for k in merged if canonical_assay_field(k) == identity]:
+        merged.pop(key, None)
+
+
+def _write_identity(merged: dict[str, Any], identity: str, value: Any) -> None:
+    """Write `value` under the canonical spelling and drop every sibling alias.
+
+    Without the drop, a stale base value left under a different spelling could still be picked up
+    by a reader that happens to try that alias first.
+    """
+    canonical_key = ASSAY_FIELD_ALIASES.get(identity, (identity,))[0]
+    for key in [k for k in merged if k != canonical_key and canonical_assay_field(k) == identity]:
+        merged.pop(key, None)
+    merged[canonical_key] = value
+
+
+def _apply_overlay_corrections(
+    merged: dict[str, Any] | None,
+    overlay: dict[str, Any] | None,
+    base_rec: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Canonicalize and resolve layer precedence by field IDENTITY after `_merge_assay_layers`.
+
+    Runs for single-layer records (base-only or overlay-only) as well as two-layer merges so
+    non-canonical spellings (`FDR_PASS`, `fdr-pass`, `QC_ALARMS`, `ASSAY_NOTE`, `NOTE`, ...) are
+    never skipped just because one layer is absent.
+
+    Three rules, chosen per canonical identity rather than per spelling:
+
+    * `OVERLAY_CORRECTABLE_IDENTITIES` -- the overlay wins when non-empty; otherwise base.
+    * `OVERLAY_STRICTEST_WINS_IDENTITIES` -- the stricter value wins in BOTH directions, with
+      unrecognized non-empty tokens outranking PASS so PASS can never erase an `unrecognized_*`
+      alarm while an explicit FAIL still tightens.
+    * `OVERLAY_UNIONED_IDENTITIES` -- unioned (`qc_alarms`) / concatenated (`assay_note`) across
+      every spelling of the field in both layers and written under the canonical key.
+    """
+    if merged is None:
+        return None
+    ov = overlay if isinstance(overlay, dict) else None
+    ba = base_rec if isinstance(base_rec, dict) else None
+    if ov is None and ba is None:
+        return merged
+
+    for identity in sorted(OVERLAY_CORRECTABLE_IDENTITIES):
+        ov_present, ov_val = _pick_layer_data(ov, identity)
+        if ov_present and ov_val is not None and ov_val != "" and ov_val != []:
+            _write_identity(merged, identity, ov_val)
+            continue
+        ba_present, ba_val = _pick_layer_data(ba, identity)
+        if ba_present:
+            _write_identity(merged, identity, ba_val)
+        elif ov_present:
+            _write_identity(merged, identity, ov_val)
+
+    for identity in sorted(OVERLAY_STRICTEST_WINS_IDENTITIES):
+        ov_present, ov_val, ov_rank = _pick_layer_strictest(ov, identity)
+        ba_present, ba_val, ba_rank = _pick_layer_strictest(ba, identity)
+        if not ov_present and not ba_present:
+            continue
+        # Ties keep the base value, so an equally strict overlay changes nothing.
+        if ov_present and (not ba_present or ov_rank > ba_rank):
+            _write_identity(merged, identity, ov_val)
+        else:
+            _write_identity(merged, identity, ba_val)
+
+    # Unioned identities: collect across ALL spellings in both layers so an empty canonical key
+    # cannot shadow a non-canonical alias (e.g. `qc_alarms: []` beside `QC_ALARMS: ['high_chi2']`).
+    alarm_items = (
+        (_layer_matching_items(ba, "qc_alarms") if ba is not None else [])
+        + (_layer_matching_items(ov, "qc_alarms") if ov is not None else [])
+    )
+    if alarm_items:
+        unioned_alarms = sorted({a for _, raw in alarm_items for a in _safe_str_list(raw)})
+        if unioned_alarms:
+            _write_identity(merged, "qc_alarms", unioned_alarms)
+        else:
+            _pop_identity(merged, "qc_alarms")
+
+    note_items = (
+        (_layer_matching_items(ba, "assay_note") if ba is not None else [])
+        + (_layer_matching_items(ov, "assay_note") if ov is not None else [])
+    )
+    if note_items:
+        unioned_notes = list(
+            dict.fromkeys(
+                raw.strip() for _, raw in note_items if isinstance(raw, str) and raw.strip()
+            )
+        )
+        if unioned_notes:
+            _write_identity(merged, "assay_note", " | ".join(unioned_notes))
+        else:
+            _pop_identity(merged, "assay_note")
+
+    return merged
+
+
+def _inhibition_mode_raw(meta: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return `(mode_text, reported_empty)` for the inhibition mode.
+
+    `reported_empty` is True when the key IS present but carries nothing usable (`""`, whitespace,
+    `None`). That is a defect in the upstream record, distinct from never reporting the field, and
+    the two must not collapse into the same downstream treatment.
+    """
+    present, raw = _layer_lookup(meta, "inhibition_mode")
+    if not present:
+        return None, False
+    if raw is None:
+        return None, True
+    text = str(raw).strip()[:32]
+    if not text:
+        return None, True
+    return text, False
+
+
 def _load_bundle_and_assay_sidecars(
     base: Path,
     sidecar_warnings: _SidecarWarnings,
@@ -1140,6 +2285,52 @@ def _pick_first_float(*vals: Any) -> float | None:
         f = _safe_float(v)
         if f is not None:
             return f
+    return None
+
+
+def _assay_number_or_bad(meta: dict[str, Any], *preferred_keys: str) -> tuple[float | None, str | None]:
+    """Like `_assay_number`, but distinguishes "absent" from "supplied and unparseable".
+
+    Returns `(value, bad_raw)`. A `bad_raw` of `None` with a `None` value means the field was simply
+    not provided. A non-`None` `bad_raw` means the user DID fill the field and it could not be
+    parsed -- those two cases must never produce the same message, because telling someone to
+    "add Km" when they already typed `km_uM="abc"` sends them looking for the wrong problem.
+    """
+    present_raw: Any = None
+    wanted = {k.casefold() for k in preferred_keys}
+    for key in (*preferred_keys, *sorted(k for k in meta if k.casefold() in wanted)):
+        if key not in meta:
+            continue
+        raw = meta.get(key)
+        if raw is None:
+            continue
+        val = _safe_float(raw)
+        if val is not None:
+            return val, None
+        if present_raw is None:
+            present_raw = raw
+    if present_raw is None:
+        return None, None
+    return None, str(present_raw)[:48]
+
+
+def _assay_number(meta: dict[str, Any], *preferred_keys: str) -> float | None:
+    """Read a numeric assay field, tolerating AssayLink key-casing variants (`ic50_nm`, `IC50_nM`, `ic50_nM`).
+
+    Explicit `preferred_keys` win in the order given; only then is a case-insensitive match tried,
+    scanning in sorted key order so the result stays deterministic when a file carries two spellings.
+    """
+    for key in preferred_keys:
+        if key in meta:
+            val = _safe_float(meta.get(key))
+            if val is not None:
+                return val
+    wanted = {k.casefold() for k in preferred_keys}
+    for key in sorted(meta):
+        if key.casefold() in wanted:
+            val = _safe_float(meta.get(key))
+            if val is not None:
+                return val
     return None
 
 
@@ -1456,8 +2647,24 @@ def triage_folder(
     seq_cluster_identity: float = 0.70,
     epitope_jaccard_threshold: float = 0.45,
     ledger_path: Path | None = None,
+    affinity_threshold_nm: float | None = None,
+    ec50_criterion: dict[str, Any] | None = None,
+    ambiguous_band_factor: float | None = None,
 ) -> dict[str, Any]:
-    """Scan a heterogeneous folder of Boltz-2/BoltzGen/RFD3/BindCraft/Chai-1/Protenix-v1/AF3/PDB complexes."""
+    """Scan a heterogeneous folder of Boltz-2/BoltzGen/RFD3/BindCraft/Chai-1/Protenix-v1/AF3/PDB complexes.
+
+    `affinity_threshold_nm` overrides the one declared convention for Kd / Ki (and for Ki derived from
+    IC50) for this project or batch. `ec50_criterion` declares a SCOPED EC50 criterion
+    (`{"value_nm": ..., "readout": ..., "cell_system": ...}`); there is deliberately no default, and a
+    bare number is rejected. `ambiguous_band_factor` sets the soft-zone width (default 10x; 3x is the
+    defensible floor). All three are written back into every row and into
+    `result["wet_potency_policy"]` so any downstream figure can state which lines it used.
+    """
+    policy = WetPotencyPolicy.resolve(
+        affinity_threshold_nm=affinity_threshold_nm,
+        ec50_criterion=ec50_criterion,
+        ambiguous_band_factor=ambiguous_band_factor,
+    )
     base = Path(folder).expanduser().resolve()
     if not base.exists() or not base.is_dir():
         raise FileNotFoundError(f"Triage folder does not exist: {base}")
@@ -1556,20 +2763,51 @@ def triage_folder(
         # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
         ov_meta = assay_overlay_index.lookup(fpath, base)
         bs_meta = assay_base_index.lookup(fpath, base)
-        a_meta = _merge_assay_layers(ov_meta, bs_meta)
+        a_meta = _apply_overlay_corrections(_merge_assay_layers(ov_meta, bs_meta), ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
-            k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
-            fdr_ok = _safe_bool(a_meta.get("fdr_pass"), None)
-            alarms = _safe_str_list(a_meta.get("qc_alarms"))
+            alarms: list[str] = []
+            for _, _raw_alarms in _layer_matching_items(a_meta, "qc_alarms"):
+                alarms.extend(_safe_str_list(_raw_alarms))
+
+            k_off_present, k_off_raw, _ = _pick_layer_strictest(a_meta, "k_off_identifiable")
+            if k_off_present:
+                k_off_parsed = _classify_bool_gate_value(k_off_raw)
+                if k_off_parsed is None and _has_nonempty_value(k_off_raw):
+                    alarms.append(f"unrecognized_k_off_identifiable:{str(k_off_raw).strip()[:24]}")
+                k_off_ok: bool | None = True if k_off_parsed is None else k_off_parsed
+            else:
+                k_off_ok = True
+
+            fdr_present, fdr_raw, _ = _pick_layer_strictest(a_meta, "fdr_pass")
+            if fdr_present:
+                fdr_ok = _classify_bool_gate_value(fdr_raw)
+                if fdr_ok is None and _has_nonempty_value(fdr_raw):
+                    alarms.append(f"unrecognized_fdr_pass:{str(fdr_raw).strip()[:24]}")
+            else:
+                fdr_ok = None
+
             if fdr_ok is False and "fdr_failed" not in alarms:
                 alarms.append("fdr_failed")
 
-            raw_status_s = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
-            raw_ov_qc_s = str(a_meta.get("overall_qc") or "").strip()[:48] or None
-            qc_cls_1 = _classify_qc_token(raw_status_s)
-            qc_cls_2 = _classify_qc_token(raw_ov_qc_s)
-            qc_candidates = [c for c in (qc_cls_1, qc_cls_2) if c is not None]
+            # Every QC-shaped input field feeds ONE verdict through ONE classifier, so no shape and
+            # no spelling is a blind spot. `qc_status` / `qc_pass` are read as inputs too: they are
+            # part of the schema FigMOL itself emits, so a round-tripped or lab-authored record can
+            # carry them, and not reading them would mean ignoring the lab's own verdict.
+            _st_present, _st_raw, _ = _pick_layer_strictest(a_meta, "assay_status")
+            raw_status_s = _st_raw.strip()[:48] or None if (_st_present and isinstance(_st_raw, str)) else None
+            _oq_present, _oq_raw, _ = _pick_layer_strictest(a_meta, "overall_qc")
+            raw_ov_qc_s = _oq_raw.strip()[:48] or None if (_oq_present and isinstance(_oq_raw, str)) else None
+            qc_candidates = []
+            for _qc_identity in ("assay_status", "overall_qc", "qc_status", "qc_pass"):
+                _present, _raw, _ = _pick_layer_strictest(a_meta, _qc_identity)
+                if not _present:
+                    continue
+                _cls = _classify_qc_value(_raw)
+                if _cls is not None:
+                    qc_candidates.append(_cls)
+                elif _has_nonempty_value(_raw):
+                    alarms.append(f"unrecognized_{_qc_identity}:{str(_raw).strip()[:24]}")
             qc_status = max(qc_candidates, key=lambda c: _QC_SEVERITY[c]) if qc_candidates else None
             if fdr_ok is False:
                 qc_status = "FAIL"
@@ -1578,14 +2816,17 @@ def triage_folder(
             )
             a_status = raw_status_s or qc_status or raw_ov_qc_s
 
-            raw_kd = _safe_float(a_meta.get("kd_nm") if "kd_nm" in a_meta else a_meta.get("Kd_nM"))
+            raw_kd = _assay_number(a_meta, "kd_nm", "Kd_nM")
             kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
-            kd_ub = _safe_float(a_meta.get("kd_nm_upper_bound"))
+            if k_off_ok is False and raw_kd is not None and raw_kd > 0:
+                # Dropping a reported Kd silently leaves no trace of why the row has no affinity.
+                alarms.append("k_off_unidentifiable_kd_suppressed")
+            kd_ub = _assay_number(a_meta, "kd_nm_upper_bound")
             if kd_ub is not None and kd_ub <= 0:
                 kd_ub = None
-            raw_ic50 = _safe_float(a_meta.get("ic50_nm") if "ic50_nm" in a_meta else a_meta.get("IC50_nM"))
-            raw_ec50 = _safe_float(a_meta.get("ec50_nm") if "ec50_nm" in a_meta else a_meta.get("EC50_nM"))
-            raw_ki = _safe_float(a_meta.get("ki_nm") if "ki_nm" in a_meta else a_meta.get("Ki_nM"))
+            raw_ic50 = _assay_number(a_meta, "ic50_nm", "IC50_nM")
+            raw_ec50 = _assay_number(a_meta, "ec50_nm", "EC50_nM")
+            raw_ki = _assay_number(a_meta, "ki_nm", "Ki_nM")
 
             if a_meta.get("xc50_nm") is not None:
                 xc_val = _safe_float(a_meta.get("xc50_nm"))
@@ -1595,8 +2836,11 @@ def triage_folder(
                         raw_ic50 = xc_val
                     elif xm_raw == "EC50" and raw_ec50 is None:
                         raw_ec50 = xc_val
-                    elif xm_raw == "KD" and kd_nm is None and k_off_ok is not False:
-                        kd_nm = xc_val
+                    elif xm_raw == "KD" and kd_nm is None:
+                        if k_off_ok is not False:
+                            kd_nm = xc_val
+                        elif "k_off_unidentifiable_kd_suppressed" not in alarms:
+                            alarms.append("k_off_unidentifiable_kd_suppressed")
                     elif xm_raw == "KI" and raw_ki is None:
                         raw_ki = xc_val
                     elif xm_raw and xm_raw not in ("IC50", "EC50", "KD", "KI"):
@@ -1604,19 +2848,69 @@ def triage_folder(
                     elif not xm_raw and raw_ic50 is None:
                         alarms.append("unspecified_xc50_metric")
 
-            # Gate ALL potency values on FDR pass: if `fdr_pass is False`, suppress potency calls from hit metrics
-            if fdr_ok is False:
+            # ONE potency gate, keyed on the single resolved QC verdict rather than on any individual
+            # field. `qc_pass is False` already subsumes every route to a failure -- `fdr_pass=False`
+            # (which forces `qc_status="FAIL"` above), a FAIL-classified `assay_status`, and a
+            # FAIL-classified `overall_qc`. Gating on `fdr_ok` alone used to let an
+            # `assay_status=FAIL` row keep `wet_potency_call="strong"` in the row and in the CSV,
+            # with only `wet_assessment_status` disclosing that it had been gated: a QC FAIL leaking
+            # into a strength verdict carried in a different field. Any future QC route that lands in
+            # `qc_pass` is covered here automatically, with no per-field patch.
+            if qc_pass is False:
                 kd_nm = None
                 kd_ub = None
                 raw_ic50 = None
                 raw_ec50 = None
                 raw_ki = None
+                if "qc_failed_potency_suppressed" not in alarms:
+                    alarms.append("qc_failed_potency_suppressed")
 
             ic50_nm = raw_ic50 if (raw_ic50 is not None and raw_ic50 > 0) else None
             ec50_nm = raw_ec50 if (raw_ec50 is not None and raw_ec50 > 0) else None
             ki_nm = raw_ki if (raw_ki is not None and raw_ki > 0) else None
             tm_c = _safe_float(a_meta.get("tm_c"))
             monomer_pct = _safe_float(a_meta.get("monomer_pct"))
+
+            # Cheng-Prusoff assay context, carried per record so the experiment dependence of an
+            # IC50 enters the conversion explicitly rather than hiding in a per-assay config table.
+            # Accepted in either camelCase-unit or lowercase spelling; never unit-guessed.
+            # Every numeric context field is read strictly: a value that was supplied but cannot be
+            # parsed raises a named alarm quoting the offending text, instead of silently looking
+            # like an empty field.
+            cp_bad: dict[str, str] = {}
+            for _ctx_key, _ctx_aliases in (
+                ("substrate_conc_uM", ("substrate_conc_uM", "substrate_conc_um")),
+                ("km_uM", ("km_uM", "km_um")),
+                ("tracer_conc_nM", ("tracer_conc_nM", "tracer_conc_nm")),
+                ("tracer_kd_nM", ("tracer_kd_nM", "tracer_kd_nm")),
+                ("ci_low_nm", ("ci_low_nm", "ci_low_nM", "value_ci_low_nm")),
+                ("ci_high_nm", ("ci_high_nm", "ci_high_nM", "value_ci_high_nm")),
+            ):
+                _bad = _assay_number_or_bad(a_meta, *_ctx_aliases)[1]
+                if _bad is not None:
+                    cp_bad[_ctx_key] = _bad
+                    alarms.append(f"unparseable_{_ctx_key}:{_bad}")
+            cp_ctx = {
+                "substrate_conc_uM": _pick_first_float(
+                    a_meta.get("substrate_conc_uM"), a_meta.get("substrate_conc_um")
+                ),
+                "km_uM": _pick_first_float(a_meta.get("km_uM"), a_meta.get("km_um")),
+                "tracer_conc_nM": _pick_first_float(
+                    a_meta.get("tracer_conc_nM"), a_meta.get("tracer_conc_nm")
+                ),
+                "tracer_kd_nM": _pick_first_float(a_meta.get("tracer_kd_nM"), a_meta.get("tracer_kd_nm")),
+                "unparseable_context_fields": dict(sorted(cp_bad.items())) or None,
+                # Admission gate for Ki, kept per record so it is auditable (see
+                # `classify_inhibition_mode`). Unreported stays None and becomes `assumed_competitive`.
+                # "Not reported" and "reported as an empty value" are different facts. A key that
+                # is present but blank / None / falsy says the pipeline that wrote it had a problem,
+                # and must not be laundered into the benign `assumed_competitive` path.
+                "inhibition_mode": _inhibition_mode_raw(a_meta)[0],
+                "inhibition_mode_reported_empty": _inhibition_mode_raw(a_meta)[1],
+                # Reported confidence interval, one half of the ambiguous-band union.
+                "ci_low_nm": _assay_number(a_meta, "ci_low_nm", "ci_low_nM", "value_ci_low_nm"),
+                "ci_high_nm": _assay_number(a_meta, "ci_high_nm", "ci_high_nM", "value_ci_high_nm"),
+            }
 
             affinity_metric: str | None = None
             affinity_censored = False
@@ -1633,7 +2927,12 @@ def triage_folder(
                 affinity_censored = True
 
             alarms = sorted(dict.fromkeys(alarms))
-            raw_note = str(a_meta.get("assay_note") or a_meta.get("note") or "").strip()
+            note_parts = [
+                val.strip()
+                for _, val in _layer_matching_items(a_meta, "assay_note")
+                if isinstance(val, str) and val.strip()
+            ]
+            raw_note = " | ".join(dict.fromkeys(note_parts))
             a_note = (raw_note or "; ".join(alarms))[:240] or None
             plate_s = str(a_meta.get("plate") or "").strip()[:48] or None
             well_s = str(a_meta.get("well") or "").strip()[:16] or None
@@ -1647,6 +2946,7 @@ def triage_folder(
                     "ki_nm": ki_nm,
                     "affinity_metric": affinity_metric,
                     "affinity_censored": affinity_censored,
+                    **cp_ctx,
                     "tm_c": tm_c,
                     "monomer_pct": monomer_pct,
                     "plate": plate_s,
@@ -1756,42 +3056,92 @@ def triage_folder(
             if (row["ipsae"] is not None or row["iptm"] is not None)
             else "interface_geometry"
         )
-        # Honest dry-wet concordance label (strictly gates on QC/FDR AND PoseBusters validity; never fabricates!)
-        concordance = "unpaired"
+        # ---------------------------------------------------------------
+        # Dry-side strength: computed unconditionally so candidates whose only wet readout is an
+        # unassessable IC50 / EC50 still expose their dry evidence instead of silently losing it.
+        vina_v = _safe_float(row.get("vina_kcal_mol"))
+        ipsae_v = _safe_float(row.get("ipsae"))
+        iptm_v = _safe_float(row.get("iptm"))
+        if vina_v is not None:
+            dry_strong = vina_v <= -7.5
+            dry_basis = "vina_kcal_mol"
+        elif ipsae_v is not None:
+            dry_strong = ipsae_v >= 0.55
+            dry_basis = "ipsae"
+        elif iptm_v is not None:
+            dry_strong = iptm_v >= 0.65
+            dry_basis = "iptm"
+        else:
+            dry_strong = float(row["composite_score"]) >= 0.55
+            dry_basis = "composite_score"
+        row["dry_strong"] = dry_strong
+        row["dry_strength_basis"] = dry_basis
+
+        # ---------------------------------------------------------------
+        # Wet readout. One threshold, acting only on comparable equilibrium constants; IC50 reaches
+        # that channel only through an explicit Cheng-Prusoff conversion driven by the record's own
+        # context; EC50 never reaches it at all.
+        wet_readout = _wet_potency_readout(assay_summary, policy)
+        row["wet_affinity_metric"] = wet_readout["metric"] if wet_readout else None
+        row["wet_affinity_reported_metric"] = wet_readout["reported_metric"] if wet_readout else None
+        row["wet_affinity_value_nm"] = wet_readout["value_nm"] if wet_readout else None
+        row["wet_affinity_reported_value_nm"] = wet_readout["reported_value_nm"] if wet_readout else None
+        row["wet_affinity_censored"] = wet_readout["censored"] if wet_readout else None
+        row["wet_affinity_label"] = wet_readout["label"] if wet_readout else None
+        # The affinity column stays strictly Kd/Ki (incl. Ki derived from IC50). A functional EC50
+        # call is reported in `functional_potency_call` and nowhere else, so no downstream consumer
+        # can read it as an affinity verdict.
+        row["wet_potency_call"] = (
+            wet_readout["call"] if (wet_readout and not wet_readout["is_functional"]) else None
+        )
+        row["wet_potency_threshold_nm"] = wet_readout["threshold_nm"] if wet_readout else None
+        row["wet_potency_threshold_source"] = wet_readout["threshold_source"] if wet_readout else None
+        row["wet_affinity_derived_from"] = wet_readout["derived_from"] if wet_readout else None
+        row["wet_affinity_conversion"] = wet_readout["conversion"] if wet_readout else None
+        # Derived Ki is kept countable so it can be reported at its own evidence tier and never
+        # silently pooled into the headline concordance rate.
+        row["wet_affinity_is_derived"] = bool(wet_readout["is_derived"]) if wet_readout else False
+        row["wet_inhibition_mode"] = wet_readout["inhibition_mode"] if wet_readout else None
+        row["wet_assumed_competitive"] = bool(wet_readout["assumed_competitive"]) if wet_readout else False
+        row["wet_affinity_ci_low_nm"] = wet_readout["interval_nm"][0] if (wet_readout and wet_readout["interval_nm"]) else None
+        row["wet_affinity_ci_high_nm"] = wet_readout["interval_nm"][1] if (wet_readout and wet_readout["interval_nm"]) else None
+        row["wet_ambiguous_reason"] = wet_readout["ambiguous_reason"] if wet_readout else None
+        row["wet_conversion_refusal"] = wet_readout["conversion_refusal"] if wet_readout else None
+        row["wet_unparseable_context_fields"] = (
+            wet_readout["unparseable_context_fields"] if wet_readout else None
+        )
+        row["functional_potency_call"] = None
+
+        # `dry_wet_concordance` carries ONLY statements about the candidate. Anything FigMOL cannot
+        # judge goes to the separate, neutral `wet_assessment_status` channel with a `detail` that
+        # names the missing INPUT -- never a verdict dressed up as one of the concordance values.
+        concordance: str | None = "unpaired"
+        assessment_status = "unmeasured"
+        assessment_detail: str | None = None
         if assay_summary is not None:
             qc_pass_flag = assay_summary.get("qc_pass")
             fdr_pass_flag = assay_summary.get("fdr_pass")
-            wet_aff_nm = next(
-                (
-                    v
-                    for v in (
-                        assay_summary.get("kd_nm"),
-                        assay_summary.get("ki_nm"),
-                        assay_summary.get("ic50_nm"),
-                        assay_summary.get("ec50_nm"),
-                        assay_summary.get("kd_nm_upper_bound"),
-                    )
-                    if v is not None
-                ),
-                None,
-            )
             if qc_pass_flag is False or fdr_pass_flag is False:
                 concordance = "assay_qc_fail"
+                assessment_status = "gated"
+                assessment_detail = "Assay QC/FDR gate failed; no dry-wet comparison is attempted"
             elif row.get("pb_valid") is False:
                 concordance = "dry_pose_fail"
-            elif wet_aff_nm is not None:
-                wet_strong = float(wet_aff_nm) <= 100.0
-                vina_v = _safe_float(row.get("vina_kcal_mol"))
-                ipsae_v = _safe_float(row.get("ipsae"))
-                iptm_v = _safe_float(row.get("iptm"))
-                if vina_v is not None:
-                    dry_strong = vina_v <= -7.5
-                elif ipsae_v is not None:
-                    dry_strong = ipsae_v >= 0.55
-                elif iptm_v is not None:
-                    dry_strong = iptm_v >= 0.65
-                else:
-                    dry_strong = float(row["composite_score"]) >= 0.55
+                assessment_status = "gated"
+                assessment_detail = "PoseBusters validity gate failed; no dry-wet comparison is attempted"
+            elif wet_readout is None:
+                assessment_detail = "No affinity or potency value reported for this candidate"
+            elif wet_readout["is_functional"]:
+                # EC50 is permanently out of the affinity channel: no conversion to affinity exists.
+                # A declared functional criterion yields a functional call only, and that call is
+                # NEVER pooled into any dry-wet concordance statistic.
+                concordance = None
+                row["functional_potency_call"] = wet_readout["call"]
+                assessment_status = wet_readout["status"]
+                assessment_detail = wet_readout["detail"]
+            elif wet_readout["call"] in ("strong", "weak"):
+                assessment_status = "assessed"
+                wet_strong = wet_readout["call"] == "strong"
                 if dry_strong and wet_strong:
                     concordance = "concordant_hit"
                 elif dry_strong and not wet_strong:
@@ -1800,7 +3150,15 @@ def triage_folder(
                     concordance = "wet_surprise"
                 else:
                     concordance = "concordant_inactive"
+            else:
+                # `ambiguous`, `indeterminate` (censored above the line) or no threshold at all:
+                # not a conclusion about the candidate, so it must not occupy the concordance column.
+                concordance = None
+                assessment_status = wet_readout["status"]
+                assessment_detail = wet_readout["detail"]
         row["dry_wet_concordance"] = concordance
+        row["wet_assessment_status"] = assessment_status
+        row["wet_assessment_detail"] = assessment_detail
         rows.append(row)
 
     # Deterministic multi-key sort with filename + path tie-breakers (100% invariant across PYTHONHASHSEED!)
@@ -1860,6 +3218,7 @@ def triage_folder(
 
     hotspots = [k for k, _ in sorted(hotspot_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:18]]
     heatmap_svg = render_ifp_heatmap_svg(rows[:20], hotspots)
+    wet_summary = _summarize_wet_assessment(rows)
 
     # The buffer itself materializes the trailing notice inside the cap (see `_SidecarWarnings`),
     # so consumers that render only the list are not misled and cannot cut the notice off.
@@ -1867,6 +3226,8 @@ def triage_folder(
 
     return {
         "folder": str(base),
+        "wet_potency_policy": policy.as_dict(),
+        "wet_assessment_summary": wet_summary,
         "scanned_count": len(unique_files),
         "succeeded_count": len(rows),
         "error_count": len(errors),
@@ -2077,6 +3438,29 @@ def render_ifp_heatmap_svg(rows: list[dict[str, Any]], hotspots: list[str]) -> s
     return "\n".join(parts)
 
 
+def export_triage_policy_sidecar(triage_result: dict[str, Any]) -> str:
+    """Serialize the run-level policy and assessment summary that accompany a triage CSV.
+
+    A CSV alone cannot carry batch-level facts: which threshold was applied, how wide the soft zone
+    was, and what the two concordance denominators are. Per-row provenance columns cover the first
+    two, but the concordance split is a property of the batch, so it ships beside the CSV as
+    `<name>.policy.json`. Anyone plotting from the CSV can state which line they used without
+    having to re-run the scan.
+    """
+    payload = {
+        "schema": "figmol.triage_policy.v1",
+        "folder": triage_result.get("folder"),
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "wet_potency_policy": triage_result.get("wet_potency_policy"),
+        "wet_assessment_summary": triage_result.get("wet_assessment_summary"),
+        "caption_note": (
+            "Headline dry-wet concordance uses directly measured Kd/Ki only. Any figure or caption "
+            "reporting a concordance rate must state the direct vs derived split and the threshold used."
+        ),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
 def export_triage_csv(triage_result: dict[str, Any]) -> str:
     """Serialize triage leaderboard to formula-injection-safe RFC 4180 CSV (including FigDock PoseBusters & AssayLink wet-lab columns)."""
     buf = io.StringIO()
@@ -2087,7 +3471,18 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "ipsae", "pdockq2", "lis", "iptm", "ptm", "confidence_score", "vina_kcal_mol", "vinardo_kcal_mol",
         "pb_valid", "pb_status", "pb_pass_ratio", "pb_failed_checks", "figdock_consensus_rank_score", "dual_paradigm_consensus",
         "affinity_pred_value",
+        "wet_assessment_status", "wet_assessment_detail", "dry_strong", "dry_strength_basis",
         "assay_plate", "assay_well", "assay_affinity_metric", "assay_affinity_censored",
+        "wet_affinity_metric", "wet_affinity_reported_metric", "wet_affinity_value_nm",
+        "wet_affinity_reported_value_nm", "wet_affinity_label", "wet_affinity_derived_from",
+        "wet_potency_call", "functional_potency_call", "wet_ambiguous_reason",
+        "wet_affinity_is_derived", "wet_inhibition_mode", "wet_assumed_competitive",
+        "wet_affinity_ci_low_nm", "wet_affinity_ci_high_nm", "wet_conversion_refusal_code",
+        "wet_unparseable_context_fields",
+        "wet_potency_threshold_nm", "wet_potency_threshold_source",
+        "wet_ambiguous_band_factor", "wet_ambiguous_band_source", "wet_ambiguous_band_below_floor",
+        "assay_substrate_conc_uM", "assay_km_uM", "assay_tracer_conc_nM", "assay_tracer_kd_nM",
+        "assay_inhibition_mode",
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
         "assay_ki_nm", "assay_tm_c", "assay_monomer_pct", "assay_qc_status", "assay_qc_pass", "assay_fdr_pass",
         "assay_status", "assay_note",
@@ -2097,16 +3492,32 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
     ]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow([sanitize_csv_cell(c) for c in cols])
+    policy = triage_result.get("wet_potency_policy") or {}
     for row in triage_result.get("candidates", []):
         out_r = dict(row)
+        # Run-level provenance stamped onto every row: a CSV read on its own must still be able to
+        # say which threshold line and which soft-zone width produced its calls.
+        out_r["wet_ambiguous_band_factor"] = policy.get("ambiguous_band_factor")
+        out_r["wet_ambiguous_band_source"] = policy.get("ambiguous_band_source")
+        out_r["wet_ambiguous_band_below_floor"] = policy.get("ambiguous_band_below_floor")
         out_r["pb_failed_checks"] = ";".join(_safe_str_list(row.get("pb_failed_checks")))
         out_r["veto_reasons"] = ";".join(_safe_str_list(row.get("veto_reasons")))
+        refusal = row.get("wet_conversion_refusal")
+        out_r["wet_conversion_refusal_code"] = refusal.get("code") if isinstance(refusal, dict) else None
+        out_r["wet_unparseable_context_fields"] = ";".join(
+            _safe_str_list(row.get("wet_unparseable_context_fields"))
+        )
         af = row.get("assay_feedback")
         if isinstance(af, dict):
             out_r["assay_plate"] = af.get("plate")
             out_r["assay_well"] = af.get("well")
             out_r["assay_affinity_metric"] = af.get("affinity_metric")
             out_r["assay_affinity_censored"] = af.get("affinity_censored")
+            out_r["assay_substrate_conc_uM"] = af.get("substrate_conc_uM")
+            out_r["assay_km_uM"] = af.get("km_uM")
+            out_r["assay_tracer_conc_nM"] = af.get("tracer_conc_nM")
+            out_r["assay_tracer_kd_nM"] = af.get("tracer_kd_nM")
+            out_r["assay_inhibition_mode"] = af.get("inhibition_mode")
             out_r["assay_kd_nm"] = af.get("kd_nm")
             out_r["assay_kd_upper_bound_nm"] = af.get("kd_nm_upper_bound")
             out_r["assay_ic50_nm"] = af.get("ic50_nm")
