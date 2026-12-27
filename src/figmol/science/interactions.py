@@ -52,6 +52,34 @@ _REEXPORTS = (
 )
 
 
+# Detection limits that are not user settings (Å)
+METAL_CUTOFF = 2.75
+WATER_LEG_CUTOFF = 3.5  # each of the two water-atom distances of a water bridge
+SPI_CUTOFF = 5.2
+CHPI_CUTOFF = 4.2
+AMIDE_PI_CUTOFF = 4.4
+# Bonds annotated in the file are taken as they are; this is the longest one the structure loader infers itself
+COVALENT_CUTOFF = 2.25
+
+
+def contact_distance_limits(rules: InteractionRuleSpec) -> dict[str, float]:
+    """Longest distance a contact record of each kind can carry in a run with these rules. A water bridge counts per leg."""
+    limits = {
+        "HBond": rules.hbond_cutoff,
+        "SaltBridge": rules.salt_bridge_cutoff,
+        "PiStacking": rules.pi_stacking_cutoff,
+        "CationPi": rules.cation_pi_cutoff,
+        "Halogen": rules.halogen_cutoff,
+        "Hydrophobic": rules.hydrophobic_cutoff,
+        "WaterBridge": WATER_LEG_CUTOFF,
+        "Metal": METAL_CUTOFF,
+        "CovalentBridge": COVALENT_CUTOFF,
+    }
+    if rules.include_weak_pi:
+        limits |= {"SPi": SPI_CUTOFF, "CHPi": CHPI_CUTOFF, "AmidePi": AMIDE_PI_CUTOFF}
+    return limits
+
+
 # Charged heavy-atom groups (NO carbon ARG.CZ! HIS only charged when protonate_his=True)
 POS_GROUPS: dict[str, set[str]] = {
     "ARG": {"NE", "NH1", "NH2"},
@@ -1134,7 +1162,7 @@ class InteractionEngine:
                     if (pa.get("is_metal") and ra["element"] in {"N", "O", "S"}) or (
                         ra.get("is_metal") and pa["element"] in {"N", "O", "S"}
                     ):
-                        if 1.70 <= d <= 2.75:
+                        if 1.70 <= d <= METAL_CUTOFF:
                             m_atom = pa if pa.get("is_metal") else ra
                             mkey = (m_atom["chain"], m_atom["auth_seq"], m_atom["icode"], m_atom["atom_name"])
                             if metal_coord_count.get(mkey, 0) < 6:
@@ -1419,7 +1447,7 @@ class InteractionEngine:
                 for a in a_list:
                     if a["element"] == "S" and a["resname"] in {"MET", "CYS"}:
                         for ring in rings_other:
-                            ok_sp, d = _above_ring(a["coord"], ring, 5.2, 2.2, 45.0)
+                            ok_sp, d = _above_ring(a["coord"], ring, SPI_CUTOFF, 2.2, 45.0)
                             if ok_sp:
                                 pa_d, ra_d = (a, ring) if p_is_atom else (ring, a)
                                 wkey = (pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"], "SPi")
@@ -1451,7 +1479,7 @@ class InteractionEngine:
                                     cid_counter += 1
                     elif a["is_apolar_carbon"] and not a.get("in_aromatic_ring"):
                         for ring in rings_other:
-                            ok_chp, d = _above_ring(a["coord"], ring, 4.2, 1.9, 55.0)
+                            ok_chp, d = _above_ring(a["coord"], ring, CHPI_CUTOFF, 1.9, 55.0)
                             if ok_chp:
                                 pa_d, ra_d = (a, ring) if p_is_atom else (ring, a)
                                 wkey = (pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"], "CHPi")
@@ -1490,7 +1518,7 @@ class InteractionEngine:
                     for ring in r_list_pi:
                         vec = ring["center"] - am["center"]
                         d = float(np.linalg.norm(vec))
-                        if 1e-4 < d <= 4.4:
+                        if 1e-4 < d <= AMIDE_PI_CUTOFF:
                             cos_ang = abs(float(np.dot(am["normal"], ring["normal"])))
                             ang = math.degrees(math.acos(min(1.0, max(0.0, cos_ang))))
                             proj = abs(float(np.dot(vec, ring["normal"])))
@@ -1540,10 +1568,10 @@ class InteractionEngine:
                     if ow is None:
                         continue
                     wc = np.array([ow.pos.x, ow.pos.y, ow.pos.z], dtype=float)
-                    p_hits = p_pol_tree.query_ball_point(wc, r=3.5)
+                    p_hits = p_pol_tree.query_ball_point(wc, r=WATER_LEG_CUTOFF)
                     if not p_hits:
                         continue
-                    r_hits = r_pol_tree.query_ball_point(wc, r=3.5)
+                    r_hits = r_pol_tree.query_ball_point(wc, r=WATER_LEG_CUTOFF)
                     if not r_hits:
                         continue
                     # Cap bifurcated pairs per water molecule at 3 closest geometrically valid bridges

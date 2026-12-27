@@ -14,13 +14,13 @@ import pytest
 
 from figmol.engine import StudioEngine
 from figmol.science.paper_claims import (
-    MAX_VERIFIABLE_DISTANCE,
     Entity,
     classify_sentence,
     extract_quantities,
     segment_pages,
 )
 from figmol.science.paper_companion import ground_paper_on_complex
+from figmol.spec.models import InteractionRuleSpec
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
 HB = "Met769 forms a hydrogen bond with erlotinib"
@@ -44,6 +44,11 @@ def _claim(eng: StudioEngine, text: str) -> dict[str, Any]:
     claims = eng.analyze_paper_text(text)["claims"]
     assert len(claims) == 1, claims
     return claims[0]
+
+
+def _confirmed(res: dict[str, Any]) -> int:
+    """Sentences counted as confirmed in either tier."""
+    return res["summary"]["claims_confirmed_with_distance"] + res["summary"]["claims_confirmed_kind_only"]
 
 
 def _entities(text: str) -> list[Entity]:
@@ -78,9 +83,10 @@ UNITS = [
 @pytest.mark.parametrize(("unit", "accepted"), UNITS)
 def test_wrong_value_in_every_unit_spelling(egfr: StudioEngine, unit: str, accepted: bool):
     in_nm = re.search(r"nm\b", unit) is not None
-    wrong = _claim(egfr, f"{HB} at {unit.format('0.59' if in_nm else '5.9')}.")
-    assert wrong["verdict"] == ("distance_mismatch" if accepted else "not_checked"), wrong["verdict_reason"]
-    assert wrong["claimed_distances"] == ([5.9] if accepted else [])
+    for value, verdict in ((3.9, "distance_mismatch"), (5.9, "out_of_scope")):  # inside and outside the range of a hydrogen bond
+        wrong = _claim(egfr, f"{HB} at {unit.format(f'{value / 10:.2f}' if in_nm else value)}.")
+        assert wrong["verdict"] == (verdict if accepted else "not_checked"), wrong["verdict_reason"]
+        assert wrong["claimed_distances"] == ([value] if accepted else [])
     # The same spelling with the right number: accepted spellings are really read, the others stay unread
     right = _claim(egfr, f"{HB} at {unit.format('0.27' if in_nm else '2.7')}.")
     assert right["verdict"] == ("confirmed" if accepted else "not_checked"), right["verdict_reason"]
@@ -116,34 +122,40 @@ WRONG_VALUE_BY_PATH = [
 ]
 
 
+# The same paths with wrong values that are short enough to be compared
+WRONG_VALUE_BY_PATH += [t.replace("5.9", "3.9").replace("5.1", "3.6") for t in WRONG_VALUE_BY_PATH if "5.9" in t]
+
+
 @pytest.mark.parametrize("text", WRONG_VALUE_BY_PATH)
 def test_wrong_value_on_every_extraction_path(egfr: StudioEngine, text: str):
     res = egfr.analyze_paper_text(text)
     assert res["claims"], "must stay visible"
-    assert res["summary"]["claims_confirmed"] == res["summary"]["claims_confirmed_wide_tolerance"] == 0
+    assert _confirmed(res) == res["summary"]["claims_confirmed_wide_tolerance"] == 0
     assert res["claims"][0]["verdict"] in ("distance_mismatch", "not_checked", "out_of_scope"), res["claims"][0]
 
 
-@pytest.mark.parametrize("noise", [" ", "\n", "\n\n", "-\n", "\u00a0", ".", ". ", ",", ";", "; ", "(", ")", "-", "1", "x", "\ufffd", None], ids=repr)
-def test_wrong_value_survives_extraction_damage(egfr: StudioEngine, noise: str | None):
-    """Damage the sentence at every position (None deletes a character): the wrong 5.9 Å must never turn into a confirmation."""
-    text = f"{HB} at 5.9 Å."
+@pytest.mark.parametrize("value", ["3.9", "5.9"])
+@pytest.mark.parametrize("noise", [" ", "\n", "\n\n", "-\n", "\u00a0", ".", ". ", ",", ";", "; ", "(", ")", "-", "8", "x", "\ufffd", None], ids=repr)
+def test_wrong_value_survives_extraction_damage(egfr: StudioEngine, noise: str | None, value: str):
+    """Damage the sentence at every position (None deletes a character): the wrong distance must never turn into a confirmation."""
+    text = f"{HB} at {value} Å."
     for i in range(len(text)):
         damaged = text[:i] + (noise if noise is not None else "") + text[i + (noise is None) :]
         res = egfr.analyze_paper_text(damaged)
-        assert res["summary"]["claims_confirmed"] == 0, repr(damaged)
+        assert _confirmed(res) == 0, repr(damaged)
 
 
 @pytest.mark.parametrize("paper_id", ["1M17", "6M0J", "5O45", "1CWA", "7C8V"])
 def test_falsified_distances_in_the_curated_papers(tmp_path: Path, paper_id: str):
     eng = StudioEngine(cache_dir=tmp_path)
     paper = eng.open_curated_paper(paper_id, open_structure=True)
-    quoted = [c for c in paper["claims"] if c["claimed_distances"] and c["verdict"] == "confirmed"]
+    quoted = [c for c in paper["claims"] if c["distance_check"] and c["verdict"].startswith("confirmed")]
     assert quoted
     for claim in quoted:
         for m in re.finditer(r"\d\.\d\d(?= Å)", claim["sentence"]):
-            wrong = claim["sentence"][: m.start()] + f"{float(m[0]) + 2:.2f}" + claim["sentence"][m.end() :]
-            assert eng.analyze_paper_text(wrong)["summary"]["claims_confirmed"] == 0, wrong
+            for shift in (0.9, 2.0):
+                wrong = claim["sentence"][: m.start()] + f"{float(m[0]) + shift:.2f}" + claim["sentence"][m.end() :]
+                assert _confirmed(eng.analyze_paper_text(wrong)) == 0, wrong
 
 
 @pytest.mark.parametrize(
@@ -154,23 +166,24 @@ def test_sentence_cut_by_a_page_break_is_not_confirmed(egfr: StudioEngine, page_
     res = ground_paper_on_complex(
         pages=[page_1, page_2], title="Cut", source_kind="pdf", extraction_status="ok", cpx=egfr.active_complex, report=egfr._compute_interactions(egfr.spec, egfr.active_complex)
     )
-    assert res["claims"] and res["summary"]["claims_confirmed"] == 0
+    assert res["claims"] and _confirmed(res) == 0
 
 
 @pytest.mark.parametrize(
     ("text", "verdict"),
     [
         # The other pair has the quoted distance, the named one does not
-        ("Lys417 forms a salt bridge with Asp30 (5.9 Å), and Asn487 forms a hydrogen bond with Tyr83 (2.7 Å).", "distance_mismatch"),
-        ("Asn487 forms a hydrogen bond with Tyr83 (2.8 Å), and Lys417 forms a salt bridge with Asp30 (5.9 Å).", "distance_mismatch"),
+        ("Lys417 forms a salt bridge with Asp30 (3.9 Å), and Asn487 forms a hydrogen bond with Tyr83 (2.7 Å).", "distance_mismatch"),
+        ("Asn487 forms a hydrogen bond with Tyr83 (2.8 Å), and Lys417 forms a salt bridge with Asp30 (3.9 Å).", "distance_mismatch"),
+        ("Lys417 forms a salt bridge with Asp30 (5.9 Å), and Asn487 forms a hydrogen bond with Tyr83 (2.7 Å).", "out_of_scope"),
         ("Lys417 and Asn487 contact Asp30 and Tyr83 at 2.8 Å.", "not_checked"),
         ("Lys417 forms a salt bridge with Tyr41 (2.9 Å).", "unverified"),
         ("Lys417 forms a salt bridge at 2.9 Å.", "partial"),
         ("The Cα distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),
         ("The distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),  # neither atoms nor interaction given: no accusation
         ("The Ca distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),  # Cα without its Greek letter
-        ("The hydrogen bond between Lys417 (Nζ) and Asp30 (Oδ1) is 5.9 Å.", "partial"),
-        ("The salt bridge between Lys417 (Nζ) and Asp30 (Oδ1) is 5.9 Å.", "not_checked"),
+        ("The hydrogen bond between Lys417 (Nζ) and Asp30 (Oδ1) is 3.9 Å.", "partial"),
+        ("The salt bridge between Lys417 (Nζ) and Asp30 (Oδ1) is 3.9 Å.", "not_checked"),
         ("The ligand forms a salt bridge with Lys417 at 2.9 Å and Asp30.", "not_checked"),
         ("Lys417 lies 2.9 Å from Asp30 in a salt bridge.", "confirmed"),
         ("In the T500A mutant Lys417 forms a salt bridge with Asp30 (2.9 Å).", "not_checked"),
@@ -267,7 +280,7 @@ DEFINITIONS = [
 @pytest.mark.parametrize(("template", "rule"), DEFINITIONS)
 def test_definitions_are_dropped_whole(egfr: StudioEngine, template: str, rule: str, value: str):
     res = egfr.analyze_paper_text(template.format(value))
-    assert res["claims"] == [] and res["summary"]["claims_confirmed"] == 0
+    assert res["claims"] == [] and _confirmed(res) == 0
     assert res["summary"]["definition_sentences_excluded"] == 1
     assert any(e.startswith(rule) for e in res["excluded_sentences"][0]["class_evidence"])
     assert "Met769" in {r["key"] for r in res["residues"]}  # the residue itself is not lost
@@ -352,20 +365,31 @@ def test_intervals_are_read_but_not_measured(written: str):
     assert ex.measurements == [] and len(ex.ranges) == 1
 
 
-@pytest.mark.parametrize(
-    ("written", "reason"),
-    [
-        ("404 Å²", "area"), ("404.5 Å2", "area"), ("404 Å^2", "area"), ("404 A2", "area"), ("404 A^2", "area"), ("404 Å 2", "area"), ("404 square Å", "area"), ("404 Å squared", "area"), ("burying 404 Å", "area"),
-        ("SASA of 404 Å", "area"), ("interface area of 404 Å", "area"), ("50-2.6 Å resolution", "resolution"), ("2.6 Å resolution", "resolution"), ("resolution (2.6 Å)", "resolution"), ("2.6 and 2.9 Å resolution", "resolution"),
-        ("RMSD of 1.2 Å", "RMSD"), ("r.m.s.d. = 1.2 Å", "RMSD"), ("pH 7.5", "pH"), ("300 K", "other unit"), ("Fig. 4 A", "figure"), ("3 hydrogen bonds", "count"),
-    ],
-)
+OTHER_QUANTITIES = [
+    ("404 Å²", "area"), ("404.5 Å2", "area"), ("404 Å^2", "area"), ("404 A2", "area"), ("404 A^2", "area"), ("404 Å 2", "area"), ("404 square Å", "area"), ("404 Å squared", "area"), ("burying 404 Å", "area"),
+    ("SASA of 404 Å", "area"), ("interface area of 404 Å", "area"), ("50-2.6 Å resolution", "resolution"), ("2.6 Å resolution", "resolution"), ("resolution (2.6 Å)", "resolution"), ("2.6 and 2.9 Å resolution", "resolution"),
+    ("RMSD of 1.2 Å", "RMSD"), ("r.m.s.d. = 1.2 Å", "RMSD"), ("pH 7.5", "pH"), ("300 K", "other unit"), ("Fig. 4 A", "figure"), ("3 hydrogen bonds", "count"),
+]
+
+
+@pytest.mark.parametrize(("written", "reason"), OTHER_QUANTITIES)
 def test_other_quantities_are_recognised(egfr: StudioEngine, written: str, reason: str):
     ex = _extract(f"Met769 contacts the ligand, {written}.")
     assert ex.measurements == [] and ex.unread == [] and ex.ranges == []
     assert ex.other[0].reason.startswith(reason)
     # ... and do not stand in the way of the real distance
     assert _claim(egfr, f"{HB} at 2.7 Å ({written}).")["verdict"] == "confirmed"
+
+
+@pytest.mark.parametrize("value", ["3.9", "5.9"])
+@pytest.mark.parametrize("written", [w for w, _ in OTHER_QUANTITIES])
+def test_other_quantities_never_swallow_a_wrong_distance(egfr: StudioEngine, written: str, value: str):
+    """"at 5.9 Å (RMSD of 1.2 Å)" was once read as an RMSD of 5.9 Å, which left a contact without a distance."""
+    for text in (
+        f"{HB} at {value} Å ({written}).", f"{HB} at {value} Å, {written}.", f"{HB} at {value} Å and {written}.", f"{HB} at {value} Å; {written}.", f"{HB} at {value} Å {written}.",
+        f"{HB} ({written}) at {value} Å.", f"{HB}, {written}, at {value} Å.", f"{HB}, {written} and {value} Å.", f"{HB} ({written}, {value} Å).", f"With {written}, {HB} at {value} Å.",
+    ):
+        assert _confirmed(egfr.analyze_paper_text(text)) == 0, text
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -378,8 +402,8 @@ def test_other_quantities_are_recognised(egfr: StudioEngine, written: str, reaso
     [
         ("2.7 ± 0.2 Å", 0.2, "confirmed"), ("2.7 Å ± 0.2 Å", 0.2, "confirmed"), ("2.7 (± 0.2) Å", 0.2, "confirmed"), ("2.7 Å (± 0.2 Å)", 0.2, "confirmed"), ("0.27 ± 0.02 nm", 0.2, "confirmed"),
         ("3.4 Å", None, "distance_mismatch"), ("3.4 ± 0.1 Å", 0.1, "distance_mismatch"), ("3.4 ± 0.2 Å", 0.2, "confirmed"),  # 0.70 against 0.55, 0.65, 0.75
-        ("3.5 ± 0.55 Å", 0.55, "confirmed"), ("3.5 ± 0.56 Å", 0.56, "confirmed_wide_tolerance"), ("2.7 ± 2.0 Å", 2.0, "confirmed_wide_tolerance"), ("5.9 ± 2.0 Å", 2.0, "distance_mismatch"),
-        ("5.9 ± 5.0 Å", 5.0, "confirmed_wide_tolerance"),  # wrong centre, saved by a huge error: visible, but not counted as confirmed
+        ("3.5 ± 0.55 Å", 0.55, "confirmed"), ("3.5 ± 0.56 Å", 0.56, "confirmed_wide_tolerance"), ("2.7 ± 2.0 Å", 2.0, "confirmed_wide_tolerance"), ("3.9 ± 0.5 Å", 0.5, "distance_mismatch"),
+        ("3.9 ± 5.0 Å", 5.0, "confirmed_wide_tolerance"),  # wrong centre, saved by a huge error: visible, but not counted as confirmed
     ],
 )
 def test_claimed_error_widens_the_tolerance(egfr: StudioEngine, written: str, error: float | None, verdict: str):
@@ -387,21 +411,130 @@ def test_claimed_error_widens_the_tolerance(egfr: StudioEngine, written: str, er
     claim = res["claims"][0]
     assert (claim["verdict"], claim["claimed_uncertainties"]) == (verdict, [error])
     assert claim["distance_check"]["effective_tolerance_a"] == pytest.approx(0.55 + (error or 0.0))
-    assert res["summary"]["claims_confirmed"] == (verdict == "confirmed")
+    assert res["summary"]["claims_confirmed_with_distance"] == (verdict == "confirmed")
     assert res["summary"]["claims_confirmed_wide_tolerance"] == (verdict == "confirmed_wide_tolerance")
 
 
-def test_scope_gate(egfr: StudioEngine):
-    from figmol.spec.models import LayerStyleSpec
+def _with_rules(eng: StudioEngine, text: str, **rules: Any) -> dict[str, Any]:
+    """Analyse with other detection settings, leaving the shared engine untouched."""
+    r = InteractionRuleSpec(**rules)
+    spec = eng.spec.model_copy(update={"interactions": r})
+    cpx = eng.active_complex
+    res = ground_paper_on_complex(pages=[text], title="T", source_kind="text", extraction_status="ok", cpx=cpx, report=eng._compute_interactions(spec, cpx), rules=r)
+    return res["claims"][0]
 
-    assert LayerStyleSpec.model_json_schema()["properties"]["interface_cutoff_angstrom"]["maximum"] == MAX_VERIFIABLE_DISTANCE
-    for written, verdict, warned in [("6.6", "distance_mismatch", False), ("8.0", "distance_mismatch", False), ("8.1", "out_of_scope", False), ("200", "out_of_scope", False), ("948", "out_of_scope", True)]:
-        res = egfr.analyze_paper_text(f"{HB} at {written} Å.")
-        claim = res["claims"][0]
-        assert (claim["verdict"], bool(claim["extraction_warnings"])) == (verdict, warned), written
-        if verdict == "out_of_scope":
-            assert claim["distance_check"] is None and "beyond the contact detection range" in claim["verdict_reason"]
-            assert res["summary"]["claims_mismatch"] == 0 and res["summary"]["claims_out_of_scope"] == 1
+
+@pytest.mark.parametrize(
+    ("contact", "limit"),
+    [
+        ("a hydrogen bond", 4.05), ("a salt bridge", 4.55), ("π–π stacking", 6.35), ("a cation–π interaction", 6.35), ("a halogen bond", 4.25), ("a hydrophobic contact", 4.85),
+        ("a water bridge", 4.05), ("a water-mediated hydrogen bond", 4.05), ("a CH–π contact", 5.05),
+        ("a contact", 6.35), ("a hydrogen bond and a salt bridge", 6.35),  # no kind, or several: the widest one
+    ],
+)
+def test_range_follows_the_claimed_kind(egfr: StudioEngine, contact: str, limit: float):
+    inside = _claim(egfr, f"Met769 forms {contact} with erlotinib at {limit:.2f} Å.")
+    assert inside["verdict"] != "out_of_scope" and inside["scope_check"] is None
+    outside = _claim(egfr, f"Met769 forms {contact} with erlotinib at {limit + 0.01:.2f} Å.")
+    assert outside["verdict"] == "out_of_scope" and outside["distance_check"] is None
+    assert outside["scope_check"]["limit_a"] == limit
+    # The reader must see that this is the range of the tool, with the number
+    assert f"{limit + 0.01:g} Å exceeds this run's detection limit of {limit:g} Å" in outside["verdict_reason"] and f"{limit:.2f} Å" in outside["verdict_badge"]
+
+
+def test_same_distance_is_in_range_for_one_kind_only(egfr: StudioEngine):
+    assert _claim(egfr, f"{HB} at 5.2 Å.")["verdict"] == "out_of_scope"
+    assert _claim(egfr, "Met769 forms π–π stacking with erlotinib at 5.2 Å.")["verdict"] == "partial"
+
+
+@pytest.mark.parametrize(("field", "contact"), [("hbond_cutoff", "a hydrogen bond"), ("salt_bridge_cutoff", "a salt bridge"), ("pi_stacking_cutoff", "π–π stacking"), ("halogen_cutoff", "a halogen bond")])
+def test_range_is_read_from_the_rules_of_this_run(egfr: StudioEngine, field: str, contact: str):
+    for cutoff in (3.5, 4.4):
+        claim = _with_rules(egfr, f"Met769 forms {contact} with erlotinib at 7.5 Å.", **{field: cutoff})
+        assert claim["scope_check"]["cutoff_a"] == cutoff
+    # interface_cutoff_angstrom selects residues, it has no say here
+    spec = egfr.spec.model_copy(deep=True)
+    spec.layers.interface_cutoff_angstrom = 8.0
+    res = ground_paper_on_complex(
+        pages=[f"{HB} at 7.0 Å."], title="T", source_kind="text", extraction_status="ok", cpx=egfr.active_complex, report=egfr._compute_interactions(spec, egfr.active_complex), rules=spec.interactions
+    )
+    assert res["claims"][0]["verdict"] == "out_of_scope"
+
+
+def test_engine_passes_its_current_rules(tmp_path: Path):
+    from figmol.spec.models import SpecPatch
+
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(BENCH / "1M17.cif"))
+    assert _claim(eng, f"{HB} at 4.5 Å.")["scope_check"]["limit_a"] == 4.05
+    eng.apply_patch(SpecPatch(reason="wider", updates={"interactions": {"hbond_cutoff": 4.5}}))
+    assert _claim(eng, f"{HB} at 4.5 Å.")["verdict"] == "distance_mismatch"
+
+
+def test_no_dead_band_at_the_cutoff(ace2: StudioEngine):
+    """3.6 Å claimed, cutoff 3.5 Å: a contact at 3.1-3.5 Å still agrees within the tolerance."""
+    contact = next(c for c in ace2._compute_interactions(ace2.spec, ace2.active_complex).contacts if c.kind == "HBond" and 3.1 <= c.distance <= 3.5)
+    a, b = (f"{n.capitalize()}{q}" for n, q in ((contact.receptor_resname, contact.receptor_auth_seq), (contact.partner_resname, contact.partner_auth_seq)))
+    claim = _claim(ace2, f"{a} forms a hydrogen bond with {b} at 3.6 Å.")
+    assert claim["verdict"] == "confirmed", claim["verdict_reason"]
+
+
+def test_water_bridge_is_judged_per_leg(egfr: StudioEngine):
+    # Thr766: legs of 2.78 and 3.10 Å; the end-to-end span is not what the model records
+    assert _claim(egfr, "Thr766 forms a water bridge with erlotinib at 3.1 Å.")["verdict"] == "confirmed"
+    span = _claim(egfr, "Thr766 forms a water bridge with erlotinib at 5.0 Å.")
+    assert span["verdict"] == "out_of_scope" and "per water leg" in span["verdict_reason"]
+
+
+def test_misread_warning_decides_nothing(egfr: StudioEngine):
+    for written, warned in (("199", False), ("200", False), ("948", True)):
+        claim = _claim(egfr, f"{HB} at {written} Å.")
+        assert (claim["verdict"], bool(claim["extraction_warnings"])) == ("out_of_scope", warned)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Verdict: contacts without a distance, and the summary
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "verdict"),
+    [
+        ("Lys417 forms a salt bridge with Asp30.", "confirmed_kind_only"),
+        ("Thr500 forms a hydrogen bond with Tyr41.", "confirmed_kind_only"),
+        ("Phe486 forms hydrophobic contacts with Met82.", "partial"),
+        ("Lys417 forms a noncovalent salt bridge with Asp30.", "confirmed_kind_only"),  # not a covalent bond
+        ("Lys417 forms π–π stacking with Asp30.", "partial"),
+        ("Phe486 forms a cation–π interaction with Met82.", "partial"),  # other π contacts do not stand in for it
+        ("Lys417 and Asp30 are conserved.", "context_only"),
+        ("Lys417 forms a salt bridge with Asp30 (2.9 Å).", "confirmed"),
+        ("Lys417 forms a salt bridge with Asp30 (2.9 Å), and Thr500 forms a hydrogen bond with Tyr41.", "confirmed_kind_only"),  # the weaker half counts
+    ],
+)
+def test_contacts_without_a_distance(ace2: StudioEngine, text: str, verdict: str):
+    claim = _claim(ace2, text)
+    assert claim["verdict"] == verdict, claim["verdict_reason"]
+
+
+def test_summary_adds_up(ace2: StudioEngine):
+    res = ace2.analyze_paper_text(
+        "Lys417 forms a salt bridge with Asp30 (2.9 Å). Thr500 forms a hydrogen bond with Tyr41. Phe486 forms hydrophobic contacts with Met82. Lys417 forms a salt bridge with Asp30 (3.9 Å). "
+        "Lys417 forms a salt bridge with Asp30 (7.0 Å). Lys417 forms a salt bridge with Asp30 at 2.9 ± 2.0 Å. Lys417 does not form a salt bridge with Asp30. Lys417 forms a salt bridge with Tyr41. "
+        "Lys417 and Asp30 are conserved."
+    )
+    s = res["summary"]
+    fields = ["confirmed_with_distance", "confirmed_kind_only", "partial", "mismatch", "out_of_scope", "confirmed_wide_tolerance", "not_checked", "unverified", "context_only"]
+    assert [s[f"claims_{f}"] for f in fields] == [1] * 9
+    assert s["claims_total"] == 9 == len(res["claims"])
+    assert "claims_confirmed" not in s  # no pooled number that hides the split
+    assert s["confirmed_rate"] == {"n": 1, "of": 9, "rate": 0.1111} and s["confirmed_rate_including_kind_only"] == {"n": 2, "of": 9, "rate": 0.2222}
+
+
+def test_every_card_that_is_counted_is_returned(ace2: StudioEngine):
+    res = ace2.analyze_paper_text("Lys417 forms a salt bridge with Asp30. " * 40)
+    assert res["summary"]["claims_total"] == len(res["claims"]) == 36 and res["summary"]["claims_beyond_limit"] == 4
+    empty = ace2.analyze_paper_text("Nothing about residues here.")["summary"]
+    assert empty["claims_total"] == 0 and empty["confirmed_rate"] == {"n": 0, "of": 0, "rate": None}
 
 
 def test_probable_hydrogen_atom_distance_is_no_accusation(egfr: StudioEngine):

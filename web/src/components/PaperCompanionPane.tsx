@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { CuratedPaperItem, PaperAnalysisResult, PaperClaimCard, PaperResidueMention } from '../types/studio';
 import { Lang } from './i18n';
+import { confirmedRates, confirmedSplit, remainingClaims } from './paperClaims';
 
 export type PaperSubTab = 'pdf' | 'digest' | 'library';
 
@@ -46,7 +47,11 @@ function claimNoteZh(cl: PaperClaimCard): string {
   if (cl.sentence_class === 'negation') return '否定句，不核对';
   switch (cl.verdict) {
     case 'out_of_scope':
-      return '声称距离超出接触判定范围，本工具不核对';
+      return cl.scope_check
+        ? `声称 ${cl.scope_check.claimed_a} Å 超出本次运行的接触判定上限 ${cl.scope_check.limit_a} Å，未核对；这是工具的量程限制，不代表论文有误`
+        : '声称距离超出本次运行的接触判定上限，未核对';
+    case 'confirmed_kind_only':
+      return '仅类型吻合：找到同类接触，但没有距离可比';
     case 'confirmed_wide_tolerance':
       return '论文给出的误差大于判定容差本身，不计入已证实';
     case 'distance_mismatch':
@@ -387,8 +392,8 @@ export function PaperCompanionPane({
                 <span className="flex items-center gap-2 fm-num">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fm-ok-ink)]" />
                   {lang === 'zh'
-                    ? `${paper.summary.verified_contact} 残基实证 · ${paper.summary.claims_confirmed} 论断确认`
-                    : `${paper.summary.verified_contact} residues verified · ${paper.summary.claims_confirmed} claims confirmed`}
+                    ? `${paper.summary.verified_contact} 残基实证 · 论断：${confirmedSplit(paper.summary, lang)}`
+                    : `${paper.summary.verified_contact} residues verified · claims: ${confirmedSplit(paper.summary, lang)}`}
                 </span>
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--fm-accent-ink)]">
                   {stripExpanded ? (lang === 'zh' ? '收起' : 'Collapse') : lang === 'zh' ? '展开 3D 联动条' : 'Live 3D Strip'}
@@ -555,16 +560,19 @@ export function PaperCompanionPane({
           <div className="space-y-2">
             <div className="fm-eyebrow">
               {lang === 'zh'
-                ? `原文互作论断逐句验真 (${paper.summary.claims_confirmed}/${paper.summary.claims_total} 实证)`
-                : `Claim-by-Claim 3D Verification (${paper.summary.claims_confirmed}/${paper.summary.claims_total} confirmed)`}
+                ? `原文互作论断逐句验真（${confirmedSplit(paper.summary, lang)}）`
+                : `Claim-by-Claim 3D Verification (${confirmedSplit(paper.summary, lang)})`}
             </div>
+            <p data-testid="paper-claim-breakdown" className="text-[10.5px] text-[var(--fm-ink-muted)] fm-num">
+              {[confirmedRates(paper.summary, lang), remainingClaims(paper.summary, lang)].filter(Boolean).join(lang === 'zh' ? '。其余：' : '. Others: ')}
+            </p>
             {paper.claims.map((cl) => {
               const borderCol =
                 cl.verdict === 'confirmed'
                   ? 'border-l-[var(--fm-ok-ink)]'
                   : cl.verdict === 'distance_mismatch'
                     ? 'border-l-[var(--fm-danger-ink)]'
-                    : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance'
+                    : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance' || cl.verdict === 'confirmed_kind_only'
                       ? 'border-l-[var(--fm-accent)]'
                       : 'border-l-[var(--fm-border-strong)]';
               const firstRes = cl.residue_keys
@@ -583,7 +591,7 @@ export function PaperCompanionPane({
                           ? 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]'
                           : cl.verdict === 'distance_mismatch'
                             ? 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]'
-                            : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance'
+                            : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance' || cl.verdict === 'confirmed_kind_only'
                               ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
                               : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                       }`}

@@ -19,8 +19,6 @@ import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-# No contact rule can report a longer distance (upper limit of interface_cutoff_angstrom): longer claims are out of scope.
-MAX_VERIFIABLE_DISTANCE = 8.0
 # A longer "distance" is probably a misread number. Only raises an extraction warning, decides nothing.
 MAX_PLAUSIBLE_DISTANCE = 200.0
 # Shorter than any covalent bond between heavy atoms: an error term, a coordinate or a truncated number.
@@ -460,13 +458,16 @@ _REFERENCE_RES = [
         re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|K(?![A-Za-z\d])|°\s?C\b|k?Da\b|kcal\b|kJ\b|mg\b|mL\b|ml\b|(?:ns|ps|ms|min|Hz|MHz)\b)"),
     ),
 ]
-_RESOLUTION_AFTER_RE = re.compile(r"\s*-?\s*(?:(?:crystallographic|crystal|cryo-?\s?EM|X-?ray|nominal|global|overall)\s+)*(?:resolution\b|(?:crystal|cryo-?\s?EM|X-?ray)\s+(?:structure|map|data|model)|structure\b|electron\s+density)", re.IGNORECASE)
+# A label belongs to one number: in "at 5.9 Å RMSD of 1.2 Å" it has its own, and "(2.6 Å resolution) at 5.9 Å" has closed
+_LABEL_TAKEN = rf"(?!\.?\)?\s*(?:[=:(]|\b(?:of|is|was|at|to|from)\b)\s*{_APPROX}?\s*\d)"
+_LABEL_CLOSED = r"(?:\)(?=\s*(?:[=:]|of\b|is\b|was\b)))?"
+_RESOLUTION_AFTER_RE = re.compile(r"(?:\s*-?\s*(?:(?:crystallographic|crystal|cryo-?\s?EM|X-?ray|nominal|global|overall)\s+)*(?:resolution\b|(?:crystal|cryo-?\s?EM|X-?ray)\s+(?:structure|map|data|model)|structure\b|electron\s+density))" + _LABEL_TAKEN, re.IGNORECASE)
 _LINK = rf"(?:\s*(?:[=:(]|{_APPROX}|\b(?:of|is|was|to|at|limit|range|from)\b))*\s*$"
-_RESOLUTION_BEFORE_RE = re.compile(rf"resolution\)?{_LINK}", re.IGNORECASE)
-_RMSD_AFTER_RE = re.compile(r"\s*\(?\s*(?:Cα\s+)?r\.?\s?m\.?\s?s\.?\s?(?:d|f)\b", re.IGNORECASE)
-_RMSD_BEFORE_RE = re.compile(rf"(?:r\.?\s?m\.?\s?s\.?\s?[df]?\.?|root[- ]mean[- ]squared?(?:\s+deviations?)?)\)?{_LINK}", re.IGNORECASE)
+_RESOLUTION_BEFORE_RE = re.compile(rf"resolution{_LABEL_CLOSED}{_LINK}", re.IGNORECASE)
+_RMSD_AFTER_RE = re.compile(r"(?:\s*(?:Cα\s+)?r\.?\s?m\.?\s?s\.?\s?[df]\b|\s*\(\s*r\.?\s?m\.?\s?s\.?\s?[df]\.?\s*\))" + _LABEL_TAKEN, re.IGNORECASE)
+_RMSD_BEFORE_RE = re.compile(rf"(?:r\.?\s?m\.?\s?s\.?\s?[df]?\.?|root[- ]mean[- ]squared?(?:\s+deviations?)?){_LABEL_CLOSED}{_LINK}", re.IGNORECASE)
 _AREA_WORD_RE = re.compile(r"\b(?:bury|buries|buried|burying|surface|sasa|bsa|asa|interface\s+area|areas?|accessible)\b|SASA|BSA", re.IGNORECASE)
-_AREA_BEFORE_RE = re.compile(rf"(?:\b(?:bury|buries|burying|area|surface)|SASA|BSA)\)?(?:\s*(?:[=:(,]|{_APPROX}|\b(?:of|is|was|near)\b))*\s*$", re.IGNORECASE)
+_AREA_BEFORE_RE = re.compile(rf"(?:\b(?:bury|buries|burying|area|surface)|SASA|BSA){_LABEL_CLOSED}(?:\s*(?:[=:(,]|{_APPROX}|\b(?:of|is|was|near)\b))*\s*$", re.IGNORECASE)
 
 # Words that make any length in the sentence something other than a distance between the named residues
 _OTHER_LENGTH_RE = re.compile(

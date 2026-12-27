@@ -686,6 +686,7 @@ class StudioEngine:
             doi=doc.get("doi"),
             cpx=cpx,
             report=eff_report,
+            rules=spec.interactions,
             numbering=spec.numbering,
             cache_dir=self.store.cache_dir,
         )

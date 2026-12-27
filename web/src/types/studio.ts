@@ -254,6 +254,7 @@ export interface PaperClaimCard {
   claimed_distances: number[];
   verdict:
     | 'confirmed'
+    | 'confirmed_kind_only'
     | 'confirmed_wide_tolerance'
     | 'distance_mismatch'
     | 'partial'
@@ -263,6 +264,7 @@ export interface PaperClaimCard {
     | 'unverified';
   verdict_badge: string;
   verdict_reason?: string;
+  scope_check?: { claimed_a: number; limit_a: number; cutoff_a: number; tolerance_a: number; kind: string; kind_stated: boolean } | null;
   section?: string;
   sentence_class?: 'claim' | 'negation' | 'other';
   class_evidence?: string[];
@@ -316,12 +318,18 @@ export interface PaperAnalysisResult {
     mismatch_resname: number;
     not_in_structure: number;
     claims_total: number;
-    claims_confirmed: number;
-    claims_mismatch?: number;
+    // One counter per verdict; together they add up to claims_total
+    claims_confirmed_with_distance: number;
+    claims_confirmed_kind_only: number;
+    claims_confirmed_wide_tolerance: number;
+    claims_mismatch: number;
     claims_partial: number;
-    claims_confirmed_wide_tolerance?: number;
-    claims_out_of_scope?: number;
-    claims_not_checked?: number;
+    claims_out_of_scope: number;
+    claims_not_checked: number;
+    claims_unverified: number;
+    claims_context_only: number;
+    confirmed_rate: { n: number; of: number; rate: number | null };
+    confirmed_rate_including_kind_only: { n: number; of: number; rate: number | null };
     claims_beyond_limit?: number;
     definition_sentences_excluded?: number;
   };

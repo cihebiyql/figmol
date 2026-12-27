@@ -15,9 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from figmol.science.interactions import InteractionReport, format_res_label
+from figmol.science.interactions import InteractionReport, contact_distance_limits, format_res_label
 from figmol.science.paper_claims import (
-    MAX_VERIFIABLE_DISTANCE,
     Entity,
     Extraction,
     Measurement,
@@ -30,6 +29,7 @@ from figmol.science.paper_claims import (
     split_assertions,
 )
 from figmol.science.structure import CanonicalComplex
+from figmol.spec.models import InteractionRuleSpec
 
 MAX_PDF_BYTES = 30 * 1024 * 1024  # 30 MB upload ceiling
 MAX_STREAM_BYTES = 4 * 1024 * 1024
@@ -1272,8 +1272,11 @@ _INTERACTION_CUES: list[tuple[str, re.Pattern[str]]] = [
     ("WaterBridge", re.compile(r"water[- ]mediated|water[- ]bridge|bridging\s+water", re.IGNORECASE)),
     ("SaltBridge", re.compile(r"salt[- ]?bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
     ("HBond", re.compile(r"hydrogen[- ]?bond|h-?bond", re.IGNORECASE)),
-    ("PiStacking", re.compile(r"π[–-]π|pi[–-]pi|stacking|stacks|stacked|aromatic\s+interaction|t-?shaped|ch[–-]π|ch-pi|cation[–-]π", re.IGNORECASE)),
-    ("CovalentBridge", re.compile(r"covalent|disulfide|thioether|lactam|adduct", re.IGNORECASE)),
+    ("PiStacking", re.compile(r"(?:π|\bpi)[-\u2010-\u2015\u2212](?:π|pi\b)|stacking|stacks|stacked|aromatic\s+interaction|t-?shaped", re.IGNORECASE)),
+    ("CationPi", re.compile(r"cation[-\u2010-\u2015\u2212]\s?(?:π|pi\b)|(?:π|\bpi)[-\u2010-\u2015\u2212]\s?cation", re.IGNORECASE)),
+    ("CHPi", re.compile(r"\bC[-\u2010-\u2015\u2212]?H[-\u2010-\u2015\u2212]\s?(?:π|pi\b)", re.IGNORECASE)),
+    ("Halogen", re.compile(r"halogen[- ]?bond", re.IGNORECASE)),
+    ("CovalentBridge", re.compile(r"(?<!non)(?<!non[- \u2010\u2011])covalent|disulfide|thioether|lactam|adduct", re.IGNORECASE)),
     ("Metal", re.compile(r"metal\s+coordinat|zn2\+|mg2\+|chelat", re.IGNORECASE)),
     ("Hydrophobic", re.compile(r"hydrophobic|van\s+der\s+waals|vdw|lipophilic", re.IGNORECASE)),
 ]
@@ -1287,7 +1290,12 @@ _CONTEXT_CUES: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# One interaction named with the words of two: "water-mediated hydrogen bond", "cation–π stacking"
+_COMPOUND_NAME_RE = re.compile(r"(water[- ]mediated)\s+(?:hydrogen[- ]?bond|h-?bond)\w*|((?:cation|C[-\u2010-\u2015\u2212]?H)[-\u2010-\u2015\u2212]\s?(?:π|pi\b))[- ]?(?:stacking|stacks|stacked)", re.IGNORECASE)
+
+
 def _stated_kinds(text: str) -> list[str]:
+    text = _COMPOUND_NAME_RE.sub(lambda m: m[1] or m[2], text)
     return [k for k, pat in _INTERACTION_CUES if pat.search(text)]
 
 
@@ -1372,7 +1380,21 @@ _NAMED_ATOM_RE = re.compile(r"\b[NOCS]\s?[γδεζη]\s?\d?\b|\b(?:O[DEGH]\d?|N[
 _SHORTEST_HEAVY_ATOM_HBOND = 2.4
 
 # Most decisive first: one part of a sentence that could not be checked keeps the whole sentence from being confirmed
-_VERDICT_PRIORITY = ("out_of_scope", "distance_mismatch", "not_checked", "unverified", "partial", "confirmed_wide_tolerance", "confirmed", "context_only")
+_VERDICT_PRIORITY = (
+    "out_of_scope", "distance_mismatch", "not_checked", "unverified", "partial", "confirmed_wide_tolerance", "confirmed_kind_only", "confirmed", "context_only",
+)
+# Every verdict has its own counter, so the counters always add up to claims_total
+_SUMMARY_FIELDS: dict[str, str] = {
+    "confirmed": "claims_confirmed_with_distance",
+    "confirmed_kind_only": "claims_confirmed_kind_only",
+    "confirmed_wide_tolerance": "claims_confirmed_wide_tolerance",
+    "distance_mismatch": "claims_mismatch",
+    "partial": "claims_partial",
+    "out_of_scope": "claims_out_of_scope",
+    "not_checked": "claims_not_checked",
+    "unverified": "claims_unverified",
+    "context_only": "claims_context_only",
+}
 
 _NO_LINK_REASON = "the contact list holds no contact between the named residues (contacts inside one partner are not computed)"
 
@@ -1401,6 +1423,11 @@ class _Verdict:
     reason: str
     check: dict[str, Any] | None = None
     contacts: list[Any] = field(default_factory=list)
+    scope: dict[str, Any] | None = None
+
+
+def _rate(n: int, of: int) -> dict[str, Any]:
+    return {"n": n, "of": of, "rate": round(n / of, 4) if of else None}
 
 
 def _not_checked(reason: str, contacts: list[Any] | None = None) -> _Verdict:
@@ -1419,8 +1446,9 @@ def _all_matched(allowed: list[set[int]]) -> bool:
 class _ClaimJudge:
     """Compares claim sentences with the contacts of the loaded model. Whatever is ambiguous is not checked."""
 
-    def __init__(self, grounded: dict[str, dict[str, Any]], cpx: CanonicalComplex | None, report: InteractionReport | None) -> None:
+    def __init__(self, grounded: dict[str, dict[str, Any]], cpx: CanonicalComplex | None, report: InteractionReport | None, rules: InteractionRuleSpec) -> None:
         self.grounded = grounded
+        self.limits = contact_distance_limits(rules)
         self.contacts: list[Any] = list(report.contacts) if report is not None else []
         self.ligand = (report.partner_resname or "").upper() if report is not None and cpx is not None and cpx.partner_kind == "ligand" else ""
 
@@ -1455,7 +1483,32 @@ class _ClaimJudge:
         results = [v for a, b in split_assertions(text, ex) if (v := self._judge_part(text, a, b, entities, asides, ex, inherited)) is not None]
         if not results:
             return _Verdict("context_only", "○ Mapped in 3D", "no contact between named residues is stated")
-        return min(results, key=lambda v: _VERDICT_PRIORITY.index(v.verdict))
+        weakest = min(results, key=lambda v: _VERDICT_PRIORITY.index(v.verdict))
+        if weakest.verdict == "confirmed_kind_only" and (with_distance := next((v for v in results if v.check), None)):
+            weakest.check = with_distance.check
+            weakest.reason = "only one part of the sentence quotes a distance; the other part was checked for its kind of contact only"
+        return weakest
+
+    def _out_of_scope(self, value: float, kinds: set[str]) -> _Verdict | None:
+        """A distance longer than any contact record of the claimed kind can carry cannot be compared.
+
+        The tolerance is added because a contact just inside the cutoff may still agree with a claim just outside it.
+        Without a single stated kind the widest of the enabled kinds applies.
+        """
+        stated = next(iter(kinds)) if len(kinds) == 1 else None
+        kind = stated if stated in self.limits else max(self.limits, key=lambda k: self.limits[k] + _DIST_TOL[k])
+        cutoff, tol = self.limits[kind], _DIST_TOL[kind]
+        limit = round(cutoff + tol, 2)
+        if value <= limit + 1e-9:
+            return None
+        per_leg = " per water leg" if kind == "WaterBridge" else ""
+        return _Verdict(
+            "out_of_scope",
+            f"– Out of range: {value:.2f} Å > {limit:.2f} Å",
+            f"the claimed {value:g} Å exceeds this run's detection limit of {limit:g} Å ({kind} cutoff {cutoff:g} Å{per_leg} + {tol:g} Å tolerance); "
+            "not checked. This is a limit of the tool, not a finding about the paper",
+            scope={"claimed_a": value, "limit_a": limit, "cutoff_a": cutoff, "tolerance_a": tol, "kind": kind, "kind_stated": stated == kind},
+        )
 
     def _judge_part(
         self, text: str, start: int, end: int, entities: list[Entity], asides: tuple[tuple[int, int], ...], ex: Extraction, inherited: list[str]
@@ -1469,16 +1522,9 @@ class _ClaimJudge:
         residues = [e for e in here if not e.is_mutation]
         if not residues:
             return _not_checked("the distance is not tied to a named residue pair") if measured else None
-        if any(m.value_a > MAX_VERIFIABLE_DISTANCE for m in measured):
-            far = max(m.value_a for m in measured)
-            return _Verdict(
-                "out_of_scope",
-                f"– Out of scope (paper {far:.2f} Å)",
-                f"claimed distance is beyond the contact detection range ({MAX_VERIFIABLE_DISTANCE:g} Å); this tool does not check it",
-            )
         kinds = set(_stated_kinds(part) or inherited)
-        if "PiStacking" in kinds:
-            kinds |= {"CHPi", "CationPi"}
+        if measured and (far := self._out_of_scope(max(m.value_a for m in measured), kinds)) is not None:
+            return far
         if len(here) != len(residues):
             return _not_checked("the statement involves a mutant, the loaded structure may differ")
         recs = {e.key: self.grounded.get(e.key) for e in residues}
@@ -1519,10 +1565,13 @@ class _ClaimJudge:
         if not flat:
             return _Verdict("unverified", "? No direct contact detected", _NO_LINK_REASON)
         same_kind = [c for c in flat if c.kind in kinds]
-        stated = {k for k in kinds if k not in ("CHPi", "CationPi")}
-        covered = {("PiStacking" if c.kind in ("CHPi", "CationPi") else c.kind) for c in same_kind}
-        if same_kind and stated <= covered and all(any(c.kind in kinds for c in cs) for cs in per_residue):
-            return _Verdict("confirmed", f"✓ {same_kind[0].kind} {same_kind[0].distance:.2f} Å", "contact found; the sentence quotes no distance", contacts=same_kind)
+        if kinds <= {c.kind for c in same_kind} and all(any(c.kind in kinds for c in cs) for cs in per_residue):
+            if "Hydrophobic" in kinds:
+                # Two residues that touch nearly always share some apolar contact, so finding one says next to nothing
+                return _Verdict("partial", "◐ Hydrophobic", "a hydrophobic contact without a distance is too unspecific to be confirmed", contacts=same_kind)
+            return _Verdict(
+                "confirmed_kind_only", f"✓ {same_kind[0].kind} (kind only)", "this kind of contact was found between the named residues; the sentence quotes no distance", contacts=same_kind
+            )
         return _Verdict("partial", f"◐ {flat[0].kind} {flat[0].distance:.2f} Å", "only part of the stated contacts was found", contacts=flat)
 
     def _judge_distance(self, part: str, a: _ResKey, b: _ResKey | None, measured: list[Measurement], kinds: set[str]) -> _Verdict:
@@ -1597,6 +1646,7 @@ def ground_paper_on_complex(
     doi: str | None = None,
     cpx: CanonicalComplex | None = None,
     report: InteractionReport | None = None,
+    rules: InteractionRuleSpec | None = None,
     numbering: str = "auth",
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -1937,7 +1987,7 @@ def ground_paper_on_complex(
             }
 
     # 5. Compare every claim sentence with the live contacts
-    judge = _ClaimJudge(grounded_by_key, cpx, report)
+    judge = _ClaimJudge(grounded_by_key, cpx, report, rules or InteractionRuleSpec())
     verified_claims: list[dict[str, Any]] = []
     for idx, rc in enumerate(raw_claims[:MAX_CLAIMS], start=1):
         kind = rc.card["sentence_class"]
@@ -1959,6 +2009,7 @@ def ground_paper_on_complex(
                 "verdict_badge": v.badge,
                 "verdict_reason": v.reason,
                 "distance_check": v.check,
+                "scope_check": v.scope,
                 "matched_contacts": [_contact_entry(c) for c in v.contacts[:6]],
             }
         )
@@ -1969,11 +2020,15 @@ def ground_paper_on_complex(
         key=lambda r: (status_rank.get(r["status"], 9), -r["mention_count"], r["seq_num"]),
     )
     verdict_rank = {
-        "confirmed": 0, "distance_mismatch": 1, "confirmed_wide_tolerance": 2, "partial": 3, "out_of_scope": 4, "not_checked": 5, "context_only": 6, "unverified": 7,
+        "confirmed": 0, "distance_mismatch": 1, "confirmed_kind_only": 2, "confirmed_wide_tolerance": 3, "partial": 4, "out_of_scope": 5, "not_checked": 6, "context_only": 7, "unverified": 8,
     }
     verified_claims.sort(key=lambda c: (verdict_rank.get(c["verdict"], 9), c["page"]))
 
     words = sum(len(p.split()) for p in pages)
+    claim_counts = dict.fromkeys(_SUMMARY_FIELDS.values(), 0)
+    for card in verified_claims:
+        claim_counts[_SUMMARY_FIELDS[card["verdict"]]] += 1
+    with_distance, kind_only = claim_counts["claims_confirmed_with_distance"], claim_counts["claims_confirmed_kind_only"]
     summary = {
         "total_residues": len(sorted_residues),
         "verified_contact": sum(1 for r in sorted_residues if r["status"] == "verified_contact"),
@@ -1982,12 +2037,9 @@ def ground_paper_on_complex(
         "mismatch_resname": sum(1 for r in sorted_residues if r["status"] == "mismatch_resname"),
         "not_in_structure": sum(1 for r in sorted_residues if r["status"] == "not_in_structure"),
         "claims_total": len(verified_claims),
-        "claims_confirmed": sum(1 for c in verified_claims if c["verdict"] == "confirmed"),
-        "claims_mismatch": sum(1 for c in verified_claims if c["verdict"] == "distance_mismatch"),
-        "claims_partial": sum(1 for c in verified_claims if c["verdict"] == "partial"),
-        "claims_confirmed_wide_tolerance": sum(1 for c in verified_claims if c["verdict"] == "confirmed_wide_tolerance"),
-        "claims_out_of_scope": sum(1 for c in verified_claims if c["verdict"] == "out_of_scope"),
-        "claims_not_checked": sum(1 for c in verified_claims if c["verdict"] == "not_checked"),
+        **claim_counts,
+        "confirmed_rate": _rate(with_distance, len(verified_claims)),  # headline: a distance was there to compare
+        "confirmed_rate_including_kind_only": _rate(with_distance + kind_only, len(verified_claims)),
         "claims_beyond_limit": max(0, len(raw_claims) - MAX_CLAIMS),
         "definition_sentences_excluded": len(excluded_sentences),
     }
@@ -2009,7 +2061,7 @@ def ground_paper_on_complex(
         "pdb_ids": sorted(pdb_hits.values(), key=lambda x: (-int(x["is_active"]), -int(x["is_bundled"]), -x["mentions"], x["pdb_id"])),
         "summary": summary,
         "residues": sorted_residues[:60],
-        "claims": verified_claims[:28],
+        "claims": verified_claims,
         "excluded_sentences": excluded_sentences[:20],
     }
 
