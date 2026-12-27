@@ -11,11 +11,24 @@ import base64
 import re
 import unicodedata
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from figmol.science.interactions import InteractionReport, format_res_label
+from figmol.science.paper_claims import (
+    MAX_VERIFIABLE_DISTANCE,
+    Entity,
+    Extraction,
+    Measurement,
+    Quantity,
+    classify_sentence,
+    extract_quantities,
+    has_length_sign,
+    mentions_contact,
+    segment_pages,
+    split_assertions,
+)
 from figmol.science.structure import CanonicalComplex
 
 MAX_PDF_BYTES = 30 * 1024 * 1024  # 30 MB upload ceiling
@@ -1252,24 +1265,30 @@ _AA3_LIST = "|".join(
 )
 _RES3_RE = re.compile(rf"(?<![A-Za-z])(?:([A-Z]):)?({_AA3_LIST})[\s\-]?(\d{{1,4}})([A-Za-z])?(?![A-Za-z0-9])")
 _MUT1_RE = re.compile(r"(?<![A-Za-z0-9])([ACDEFGHIKLMNPQRSTVWY])(\d{2,4})([ACDEFGHIKLMNPQRSTVWY])(?![A-Za-z0-9])")
-_DIST_RE = re.compile(r"(\d\.\d{1,2})\s*(?:Å|angstrom)", re.IGNORECASE)
+# "Met 5.9 Å" names no residue 5: the digits belong to the distance
+_NUMBER_GOES_ON_RE = re.compile(r"[.,·]\d|\s*(?:Å|\u212b|A\u030a|[˚°º∘]\s?A|[Aa]ngstr)")
 
 _INTERACTION_CUES: list[tuple[str, re.Pattern[str]]] = [
-    ("WaterBridge", re.compile(r"water[- ]mediated|water\s+bridge|bridging\s+water|ordered\s+water|crystallographic\s+water|bound\s+water", re.IGNORECASE)),
-    ("SaltBridge", re.compile(r"salt\s+bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
-    ("HBond", re.compile(r"hydrogen\s+bond|h-?bond|hinge|backbone\s+amide|backbone\s+nh|backbone\s+carbonyl|donor|acceptor", re.IGNORECASE)),
-    ("PiStacking", re.compile(r"π[–-]π|pi[–-]pi|stacking|aromatic\s+interaction|t-?shaped|ch[–-]π|ch-pi|cation[–-]π", re.IGNORECASE)),
-    ("CovalentBridge", re.compile(r"covalent|disulfide|thioether|macrocycl|cycliz|warhead|lactam|adduct", re.IGNORECASE)),
-    ("Metal", re.compile(r"metal\s+coordinat|zinc|zn2\+|mg2\+|chelat", re.IGNORECASE)),
-    ("Hydrophobic", re.compile(r"hydrophobic|van\s+der\s+waals|vdw|apolar|packing|pocket|lipophilic", re.IGNORECASE)),
+    ("WaterBridge", re.compile(r"water[- ]mediated|water[- ]bridge|bridging\s+water", re.IGNORECASE)),
+    ("SaltBridge", re.compile(r"salt[- ]?bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
+    ("HBond", re.compile(r"hydrogen[- ]?bond|h-?bond", re.IGNORECASE)),
+    ("PiStacking", re.compile(r"π[–-]π|pi[–-]pi|stacking|stacks|stacked|aromatic\s+interaction|t-?shaped|ch[–-]π|ch-pi|cation[–-]π", re.IGNORECASE)),
+    ("CovalentBridge", re.compile(r"covalent|disulfide|thioether|lactam|adduct", re.IGNORECASE)),
+    ("Metal", re.compile(r"metal\s+coordinat|zn2\+|mg2\+|chelat", re.IGNORECASE)),
+    ("Hydrophobic", re.compile(r"hydrophobic|van\s+der\s+waals|vdw|lipophilic", re.IGNORECASE)),
+]
+# Words that go with an interaction without stating one ("hinge", "pocket"). They label the card, but neither confirm nor refute.
+_CONTEXT_CUES: list[tuple[str, re.Pattern[str]]] = [
+    ("WaterBridge", re.compile(r"ordered\s+water|crystallographic\s+water|bound\s+water", re.IGNORECASE)),
+    ("HBond", re.compile(r"hinge|backbone\s+amide|backbone\s+nh|backbone\s+carbonyl|donor|acceptor", re.IGNORECASE)),
+    ("CovalentBridge", re.compile(r"macrocycl|cycliz|warhead", re.IGNORECASE)),
+    ("Metal", re.compile(r"zinc", re.IGNORECASE)),
+    ("Hydrophobic", re.compile(r"apolar|packing|pocket", re.IGNORECASE)),
 ]
 
 
-def _split_sentences(text: str) -> list[str]:
-    protected = re.sub(r"\b(Fig|Figs|Eq|Table|Ref|et al|e\.g|i\.e|vs|Dr|Prof|No)\.", r"\1<DOT>", text)
-    protected = re.sub(r"(\d)\.(\d)", r"\1<DEC>\2", protected)
-    raw = re.split(r"(?<=[.!?。！？])\s+|\n{2,}", protected)
-    return [s.replace("<DOT>", ".").replace("<DEC>", ".").strip() for s in raw if len(s.strip()) >= 14]
+def _stated_kinds(text: str) -> list[str]:
+    return [k for k, pat in _INTERACTION_CUES if pat.search(text)]
 
 
 def _available_local_pdbs(cache_dir: Path | None = None) -> tuple[set[str], set[str]]:
@@ -1287,6 +1306,282 @@ def _available_local_pdbs(cache_dir: Path | None = None) -> tuple[set[str], set[
             if len(p.stem) == 4:
                 cached.add(p.stem.upper())
     return bundled, cached
+
+
+MAX_CLAIMS = 36
+MAX_SHOWN_CHARS = 360  # display only; sentences are always read in full
+
+
+@dataclass(frozen=True)
+class _Mention:
+    start: int
+    end: int
+    raw: str
+    key: str
+    resname_3: str
+    seq: int
+    chain_hint: str | None = None
+    icode: str = ""
+    mut_to: str | None = None
+
+
+@dataclass
+class _RawClaim:
+    entities: list[Entity]
+    full_text: str
+    asides: tuple[tuple[int, int], ...]
+    extraction: Extraction
+    stated: bool  # names an interaction or a length, whatever the class
+    card: dict[str, Any]
+
+
+# ==============================================================================
+# 2b. COMPARING A CLAIM WITH THE MODEL
+# ==============================================================================
+
+_DIST_TOL: dict[str, float] = {
+    "HBond": 0.55,
+    "SaltBridge": 0.55,
+    "WaterBridge": 0.55,
+    "Metal": 0.55,
+    "Halogen": 0.55,
+    "CovalentBridge": 0.45,
+    "PiStacking": 0.85,
+    "CationPi": 0.85,
+    "CHPi": 0.85,
+    "SPi": 0.85,
+    "AmidePi": 0.85,
+    "Hydrophobic": 0.85,
+}
+_GENERIC_LIGAND_RE = re.compile(r"\b(?:ligand|inhibitor|drug|compound|substrate|cofactor|quinazoline|warhead)\b", re.IGNORECASE)
+# A named molecule only stands for the loaded ligand when it is that ligand
+_NAMED_LIGANDS: dict[str, set[str]] = {
+    "erlotinib": {"AQ4"}, "gefitinib": {"IRE"}, "osimertinib": {"YY3"}, "lapatinib": {"FMM"}, "afatinib": {"0WM", "0WN"}, "imatinib": {"STI"},
+    "atp": {"ATP"}, "adp": {"ADP"}, "amp": {"AMP"}, "gtp": {"GTP"}, "gdp": {"GDP"}, "heme": {"HEM", "HEC", "HEA"},
+}
+_NAMED_LIGAND_RE = re.compile(rf"\b(?:{'|'.join(_NAMED_LIGANDS)})\b", re.IGNORECASE)
+_LANDMARK_RE = re.compile(r"\b(?:near|adjacent\s+to|next\s+to|close\s+to|proximal\s+to)\s+(?:the\s+)?$", re.IGNORECASE)
+_MUTUAL_RE = re.compile(r"\b(?:each\s+other|one\s+another)\b", re.IGNORECASE)
+# The engine measures heavy atom to heavy atom (ring centres for stacking), so these claims are about another distance
+_OTHER_ATOMS_RE = re.compile(
+    r"\bC\s?[αβ]|\bCa\b|\bC-?(?:alpha|beta)\b|\bcent(?:er|re|roid)s?\b|\bcent(?:er|re)-to-|\bH\s*[·•⋯…]+\s*[A-Z]|\b[NO]-?H\s*[·•⋯….]+\s*[A-Zπ]|\bproton\b|\bhydrogen\s+atom",
+    re.IGNORECASE,
+)
+# "Asp1 (Oδ1)-His93 (Nε2)": the contact found may join other atoms of the same two residues
+_NAMED_ATOM_RE = re.compile(r"\b[NOCS]\s?[γδεζη]\s?\d?\b|\b(?:O[DEGH]\d?|N[DEHZ]\d?|SG|SD)\b")
+_SHORTEST_HEAVY_ATOM_HBOND = 2.4
+
+# Most decisive first: one part of a sentence that could not be checked keeps the whole sentence from being confirmed
+_VERDICT_PRIORITY = ("out_of_scope", "distance_mismatch", "not_checked", "unverified", "partial", "confirmed_wide_tolerance", "confirmed", "context_only")
+
+_NO_LINK_REASON = "the contact list holds no contact between the named residues (contacts inside one partner are not computed)"
+
+_ResKey = tuple[str, int, str]
+
+
+def _contact_entry(c: Any) -> dict[str, Any]:
+    legs: list[float] = []
+    if c.kind == "WaterBridge" and isinstance(c.via_water, dict):
+        legs = [round(float(d), 2) for d in (c.via_water.get("d1"), c.via_water.get("d2")) if d is not None]
+    if not legs:
+        legs.append(round(float(c.distance), 2))
+    return {
+        "id": c.id,
+        "kind": c.kind,
+        "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq, c.partner_icode)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode)}",
+        "distance": round(float(c.distance), 2),
+        "leg_distances": legs,
+    }
+
+
+@dataclass
+class _Verdict:
+    verdict: str
+    badge: str
+    reason: str
+    check: dict[str, Any] | None = None
+    contacts: list[Any] = field(default_factory=list)
+
+
+def _not_checked(reason: str, contacts: list[Any] | None = None) -> _Verdict:
+    return _Verdict("not_checked", "– Not checked", reason, contacts=contacts or [])
+
+
+def _all_matched(allowed: list[set[int]]) -> bool:
+    """Whether every claimed distance can be given a measured one of its own."""
+
+    def _place(i: int, used: frozenset[int]) -> bool:
+        return i == len(allowed) or any(_place(i + 1, used | {j}) for j in allowed[i] - used)
+
+    return len(allowed) <= 6 and _place(0, frozenset())
+
+
+class _ClaimJudge:
+    """Compares claim sentences with the contacts of the loaded model. Whatever is ambiguous is not checked."""
+
+    def __init__(self, grounded: dict[str, dict[str, Any]], cpx: CanonicalComplex | None, report: InteractionReport | None) -> None:
+        self.grounded = grounded
+        self.contacts: list[Any] = list(report.contacts) if report is not None else []
+        self.ligand = (report.partner_resname or "").upper() if report is not None and cpx is not None and cpx.partner_kind == "ligand" else ""
+
+    @staticmethod
+    def _ends(c: Any) -> tuple[_ResKey, _ResKey]:
+        return (
+            (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip()),
+            (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip()),
+        )
+
+    def _links(self, a: _ResKey, b: _ResKey | None) -> list[Any]:
+        """Contacts between residues a and b, or between a and the ligand when b is None."""
+        out = []
+        for c in self.contacts:
+            ends = self._ends(c)
+            if b is None:
+                names = (c.receptor_resname.upper(), c.partner_resname.upper())
+                if (ends[0] == a and names[1] == self.ligand) or (ends[1] == a and names[0] == self.ligand):
+                    out.append(c)
+            elif set(ends) == {a, b}:
+                out.append(c)
+        return out
+
+    def judge(self, text: str, entities: list[Entity], asides: tuple[tuple[int, int], ...], ex: Extraction) -> _Verdict:
+        blockers: list[Quantity] = [*ex.unread, *ex.ranges]
+        if blockers:
+            return _not_checked("; ".join(f"'{q.raw}': {q.reason}" for q in blockers[:3]))
+        for e in entities:
+            if any(a <= e.start < b for a, b in asides) and self.grounded.get(e.key, {}).get("structure_resname") != self.grounded.get(e.key, {}).get("resname_3"):
+                return _not_checked(f"cannot tell whether the loaded structure carries {e.key}")
+        inherited = _stated_kinds(text)
+        results = [v for a, b in split_assertions(text, ex) if (v := self._judge_part(text, a, b, entities, asides, ex, inherited)) is not None]
+        if not results:
+            return _Verdict("context_only", "○ Mapped in 3D", "no contact between named residues is stated")
+        return min(results, key=lambda v: _VERDICT_PRIORITY.index(v.verdict))
+
+    def _judge_part(
+        self, text: str, start: int, end: int, entities: list[Entity], asides: tuple[tuple[int, int], ...], ex: Extraction, inherited: list[str]
+    ) -> _Verdict | None:
+        part = text[start:end]
+        measured = [m for m in ex.measurements if start <= m.start < end]
+        here = [e for e in entities if start <= e.start < end and not any(a <= e.start < b for a, b in asides)]
+        # "… at 2.78 Å near Lys721": a landmark named after the distance is not one of its two ends
+        if measured:
+            here = [e for e in here if not (e.start > measured[-1].end and _LANDMARK_RE.search(text[: e.start]))]
+        residues = [e for e in here if not e.is_mutation]
+        if not residues:
+            return _not_checked("the distance is not tied to a named residue pair") if measured else None
+        if any(m.value_a > MAX_VERIFIABLE_DISTANCE for m in measured):
+            far = max(m.value_a for m in measured)
+            return _Verdict(
+                "out_of_scope",
+                f"– Out of scope (paper {far:.2f} Å)",
+                f"claimed distance is beyond the contact detection range ({MAX_VERIFIABLE_DISTANCE:g} Å); this tool does not check it",
+            )
+        kinds = set(_stated_kinds(part) or inherited)
+        if "PiStacking" in kinds:
+            kinds |= {"CHPi", "CationPi"}
+        if len(here) != len(residues):
+            return _not_checked("the statement involves a mutant, the loaded structure may differ")
+        recs = {e.key: self.grounded.get(e.key) for e in residues}
+        absent = [k for k, r in recs.items() if r is None or r.get("chain") is None or r["status"] in ("mismatch_resname", "not_in_structure")]
+        if absent:
+            return _Verdict("unverified", "? Not in active structure", f"{', '.join(absent)} not found in the loaded structure")
+        keys: list[_ResKey] = list(dict.fromkeys((r["chain"], r["auth_seq_id"], r["icode"]) for r in recs.values() if r is not None))
+
+        foreign = [m[0] for m in _NAMED_LIGAND_RE.finditer(part) if self.ligand not in _NAMED_LIGANDS[m[0].lower()]]
+        if foreign:
+            return _not_checked(f"{foreign[0]} is not the ligand of the loaded structure")
+        between_residues = _MUTUAL_RE.search(part) is not None or any(
+            re.search(r"\bbetween\s+(?:the\s+)?$", text[: a.start]) and re.fullmatch(r"\s+and\s+(?:the\s+)?", text[a.end : b.start]) for a, b in zip(residues, residues[1:], strict=False)
+        )
+        names_ligand = bool(self.ligand) and not between_residues and bool(
+            _GENERIC_LIGAND_RE.search(part) or _NAMED_LIGAND_RE.search(part) or re.search(rf"\b{re.escape(self.ligand)}\b", part)
+        )
+        if len(keys) == 1 and not names_ligand:
+            own = [c for c in self.contacts if keys[0] in self._ends(c)]
+            if own:
+                return _Verdict("partial", f"◐ {own[0].kind} {own[0].distance:.2f} Å", "the sentence does not name both partners of the contact", contacts=own)
+            return _not_checked("the sentence does not name both partners of the contact")
+        if measured:
+            if len(keys) + names_ligand != 2:
+                return _not_checked("several residue pairs are named, the distance cannot be assigned to one of them")
+            # "with Val135 at 3.4 Å and Lys85": the second residue starts something new
+            if not names_ligand and residues[-1].start >= measured[-1].end and re.match(r"\s*\)?\s*(?:,|and\b|or\b)", text[measured[-1].end :]):
+                return _not_checked("the distance stands between two residues that it does not connect")
+            return self._judge_distance(part, keys[0], None if names_ligand else keys[1], measured, kinds)
+        return self._judge_contact(keys, names_ligand, kinds)
+
+    def _judge_contact(self, keys: list[_ResKey], names_ligand: bool, kinds: set[str]) -> _Verdict | None:
+        """A contact is stated without a distance: every named residue must take part in one of the stated kind."""
+        if not kinds:
+            return _Verdict("context_only", "○ Mapped in 3D", "no kind of interaction is stated")
+        per_residue = [[c for other in ([None] if names_ligand else [k for k in keys if k != key]) for c in self._links(key, other)] for key in keys]
+        flat = list({c.id: c for cs in per_residue for c in cs}.values())
+        if not flat:
+            return _Verdict("unverified", "? No direct contact detected", _NO_LINK_REASON)
+        same_kind = [c for c in flat if c.kind in kinds]
+        stated = {k for k in kinds if k not in ("CHPi", "CationPi")}
+        covered = {("PiStacking" if c.kind in ("CHPi", "CationPi") else c.kind) for c in same_kind}
+        if same_kind and stated <= covered and all(any(c.kind in kinds for c in cs) for cs in per_residue):
+            return _Verdict("confirmed", f"✓ {same_kind[0].kind} {same_kind[0].distance:.2f} Å", "contact found; the sentence quotes no distance", contacts=same_kind)
+        return _Verdict("partial", f"◐ {flat[0].kind} {flat[0].distance:.2f} Å", "only part of the stated contacts was found", contacts=flat)
+
+    def _judge_distance(self, part: str, a: _ResKey, b: _ResKey | None, measured: list[Measurement], kinds: set[str]) -> _Verdict:
+        links = self._links(a, b)
+        if not links:
+            return _Verdict("unverified", "? No direct contact detected", _NO_LINK_REASON)
+        if _OTHER_ATOMS_RE.search(part) and not kinds & {"PiStacking"}:
+            return _not_checked("the paper refers to atoms other than the ones the contact is measured between", links)
+        pool = [c for c in links if not kinds or c.kind in kinds]
+        if not pool:
+            return _Verdict("partial", f"◐ {links[0].kind} {links[0].distance:.2f} Å", "the residues are in contact, but not of the stated kind", contacts=links)
+
+        legs = [(leg, _DIST_TOL.get(c.kind, 0.45), c, e) for c in pool for e in (_contact_entry(c),) for leg in e["leg_distances"]]
+        allowed: list[set[int]] = []
+        for m in measured:
+            err = m.uncertainty_a or 0.0
+            allowed.append({j for j, (leg, tol, _, _) in enumerate(legs) if abs(leg - m.value_a) <= tol + err + 1e-9})
+        # Report the worst claimed distance against its nearest measured one
+        nearest = [min(legs, key=lambda x, v=m.value_a: abs(x[0] - v)) for m in measured]  # type: ignore[misc]
+        worst = max(range(len(measured)), key=lambda i: abs(nearest[i][0] - measured[i].value_a) - (measured[i].uncertainty_a or 0.0))
+        m, (leg, tol, contact, entry) = measured[worst], nearest[worst]
+        check = {
+            "claimed_a": round(m.value_a, 2),
+            "claimed_uncertainty_a": m.uncertainty_a,
+            "measured_a": round(leg, 2),
+            "delta_a": round(leg - m.value_a, 2),
+            "tolerance_a": tol,
+            "effective_tolerance_a": round(tol + (m.uncertainty_a or 0.0), 3),
+            "within_tolerance": bool(allowed[worst]),
+            "water_legs": entry["leg_distances"] if contact.kind == "WaterBridge" and len(entry["leg_distances"]) == 2 else None,
+        }
+        if _all_matched(allowed):
+            if any((x.uncertainty_a or 0.0) > n[1] for x, n in zip(measured, nearest, strict=True)):
+                return _Verdict(
+                    "confirmed_wide_tolerance", f"≈ {contact.kind} {leg:.2f} Å (paper ± {max(x.uncertainty_a or 0.0 for x in measured):g} Å)",
+                    "the claimed error is larger than the tolerance itself, so agreement proves little", check, pool,
+                )
+            return _Verdict("confirmed", f"✓ {contact.kind} {leg:.2f} Å", "contact found at the claimed distance", check, pool)
+        if any(allowed):
+            return _not_checked("the model supports only some of the claimed distances", pool)
+        # From here on we would tell the reader that the paper disagrees with the model: only on an unambiguous statement
+        if not kinds:
+            return _not_checked("the paper does not say which atoms or which interaction the distance refers to", pool)
+        if kinds <= {"HBond", "WaterBridge"} and m.value_a < _SHORTEST_HEAVY_ATOM_HBOND:
+            return _not_checked("probably measured from the hydrogen atom, the model is measured between heavy atoms", pool)
+        if _NAMED_ATOM_RE.search(part):
+            return _not_checked("the paper names the atoms, the contact found may join other atoms of the same residues", pool)
+        if self._copy_agrees(a, b, m):
+            return _not_checked("another copy of the residue pair in the structure agrees with the paper", pool)
+        return _Verdict("distance_mismatch", f"≠ Dist {leg:.2f} Å (paper {m.value_a:.2f} Å)", "the model shows this contact at another distance", check, pool)
+
+    def _copy_agrees(self, a: _ResKey, b: _ResKey | None, m: Measurement) -> bool:
+        seqs = {a[1:], b[1:]} if b is not None else {a[1:]}
+        for c in self.contacts:
+            if seqs <= {e[1:] for e in self._ends(c)}:
+                tol = _DIST_TOL.get(c.kind, 0.45) + (m.uncertainty_a or 0.0)
+                if any(abs(leg - m.value_a) <= tol for leg in _contact_entry(c)["leg_distances"]):
+                    return True
+        return False
 
 
 def ground_paper_on_complex(
@@ -1378,7 +1673,7 @@ def ground_paper_on_complex(
 
     # 2. Extract residue & mutation mentions + candidate claim sentences
     res_mentions: dict[str, dict[str, Any]] = {}
-    raw_claims: list[dict[str, Any]] = []
+    raw_claims: list[_RawClaim] = []
 
     def _register_res(
         key: str,
@@ -1410,9 +1705,14 @@ def ground_paper_on_complex(
         if page_num not in rec["pages"]:
             rec["pages"].append(page_num)
 
-    for p_num, p_txt in enumerate(pages, start=1):
-        # First scan full page text so short Figure labels & Table cells (e.g. 'Met769', 'A:Thr766', 'H:Tyr100A') are NEVER skipped!
-        for m in _RES3_RE.finditer(p_txt):
+    def _find_mentions(text: str) -> list[_Mention]:
+        found: list[_Mention] = []
+
+        def _add(m: re.Match[str], **kw: Any) -> None:
+            if not _NUMBER_GOES_ON_RE.match(text, m.end()) and not any(m.start() < f.end and f.start < m.end() for f in found):
+                found.append(_Mention(start=m.start(), end=m.end(), raw=m.group(0), **kw))
+
+        for m in _RES3_RE.finditer(text):
             ch_h, aa3_raw, seq_s, trail = m.groups()
             aa3 = aa3_raw.upper()
             seq = int(seq_s)
@@ -1425,89 +1725,60 @@ def ground_paper_on_complex(
                 else:
                     ic = trail.upper()
             key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
-            _register_res(key, m.group(0), aa3, seq, ch_h, ic, False, None, p_num)
-
-        for m in _MUT1_RE.finditer(p_txt):
+            _add(m, key=key, resname_3=aa3, seq=seq, chain_hint=ch_h, icode=ic)
+        for m in _MUT1_RE.finditer(text):
             aa1_wt, seq_s, aa1_mut = m.groups()
-            after = p_txt[m.end() : m.end() + 2]
-            if after and after[0].isdigit():
-                continue
-            seq = int(seq_s)
-            aa3 = AA_1_TO_3[aa1_wt]
-            key = f"{aa1_wt}{seq}{aa1_mut}"
-            _register_res(key, m.group(0), aa3, seq, None, "", True, aa1_mut, p_num)
-
+            _add(m, key=f"{aa1_wt}{int(seq_s)}{aa1_mut}", resname_3=AA_1_TO_3[aa1_wt], seq=int(seq_s), mut_to=aa1_mut)
         if nonstd_re is not None:
-            for m in nonstd_re.finditer(p_txt):
+            for m in nonstd_re.finditer(text):
                 cc_code, seq_s = m.groups()
-                if not seq_s:
-                    continue
-                seq = int(seq_s)
-                key = f"{cc_code}{seq}"
-                _register_res(key, m.group(0), cc_code, seq, None, "", False, None, p_num)
+                if seq_s:
+                    _add(m, key=f"{cc_code}{int(seq_s)}", resname_3=cc_code, seq=int(seq_s))
+        return sorted(found, key=lambda f: f.start)
 
-        # Then extract rich multi-word claim sentences with inline clickable spans (truncate BEFORE spans so indices always match!)
-        for raw_sent in _split_sentences(p_txt):
-            sent = raw_sent[:360]
-            spans: list[dict[str, Any]] = []
-            seen_span_pos: set[tuple[int, int]] = set()
+    # Scan full page text first so short figure labels & table cells (e.g. 'Met769', 'A:Thr766', 'H:Tyr100A') are never skipped
+    for p_num, p_txt in enumerate(pages, start=1):
+        for f in _find_mentions(p_txt):
+            _register_res(f.key, f.raw, f.resname_3, f.seq, f.chain_hint, f.icode, f.mut_to is not None, f.mut_to, p_num)
 
-            for m in _RES3_RE.finditer(sent):
-                ch_h, aa3_raw, seq_s, trail = m.groups()
-                aa3 = aa3_raw.upper()
-                seq = int(seq_s)
-                ic = ""
-                if trail:
-                    if cpx is not None and (aa3, seq, trail.upper()) in auth_index:
-                        ic = trail.upper()
-                    elif not ch_h and cpx is not None and any(c.auth_asym_id == trail.upper() for c in cpx.chains):
-                        ch_h = trail.upper()
-                    else:
-                        ic = trail.upper()
-                key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
-                spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                seen_span_pos.add((m.start(), m.end()))
-
-            for m in _MUT1_RE.finditer(sent):
-                if any(not (m.end() <= a or m.start() >= b) for a, b in seen_span_pos):
-                    continue
-                aa1_wt, seq_s, aa1_mut = m.groups()
-                after = sent[m.end() : m.end() + 2]
-                if after and after[0].isdigit():
-                    continue
-                seq = int(seq_s)
-                key = f"{aa1_wt}{seq}{aa1_mut}"
-                spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                seen_span_pos.add((m.start(), m.end()))
-
-            if nonstd_re is not None:
-                for m in nonstd_re.finditer(sent):
-                    if any(not (m.end() <= a or m.start() >= b) for a, b in seen_span_pos):
-                        continue
-                    cc_code, seq_s = m.groups()
-                    if not seq_s:
-                        continue
-                    seq = int(seq_s)
-                    key = f"{cc_code}{seq}"
-                    spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                    seen_span_pos.add((m.start(), m.end()))
-
-            if not spans:
-                continue
-            cues = [k for k, pat in _INTERACTION_CUES if pat.search(sent)]
-            dists = [float(d) for d in _DIST_RE.findall(sent)]
-            if cues or dists or len(spans) >= 2:
-                spans.sort(key=lambda s: s["start"])
-                raw_claims.append(
-                    {
-                        "page": p_num,
-                        "sentence": sent,
-                        "claimed_kinds": cues,
-                        "claimed_distances": dists,
-                        "inline_spans": spans,
-                        "residue_keys": list(dict.fromkeys(s["residue_key"] for s in spans)),
-                    }
-                )
+    excluded_sentences: list[dict[str, Any]] = []
+    for st in segment_pages(pages):
+        mentions = _find_mentions(st.text)
+        if not mentions:
+            continue
+        entities = [Entity(f.start, f.end, f.key, f.mut_to is not None) for f in mentions]
+        cls = classify_sentence(st, entities)
+        shown = st.text[:MAX_SHOWN_CHARS]
+        if cls.kind == "definition":
+            excluded_sentences.append({"page": st.page, "section": st.section, "sentence": shown, "class_evidence": list(cls.evidence)})
+            continue
+        cues = _stated_kinds(st.text) or [k for k, pat in _CONTEXT_CUES if pat.search(st.text)]
+        if not (cues or has_length_sign(st.text) or mentions_contact(st.text) or len(mentions) >= 2):
+            continue
+        ex = extract_quantities(st.text, entities, active_stem, cls.asides) if cls.kind == "claim" else Extraction()
+        raw_claims.append(
+            _RawClaim(
+                entities=entities,
+                full_text=st.text,
+                asides=cls.asides,
+                extraction=ex,
+                stated=bool(_stated_kinds(st.text) or has_length_sign(st.text)),
+                card={
+                    "page": st.page,
+                    "section": st.section,
+                    "sentence": shown,
+                    "sentence_class": cls.kind,
+                    "class_evidence": list(cls.evidence),
+                    "claimed_kinds": cues,
+                    "claimed_distances": [m.value_a for m in ex.measurements],
+                    "claimed_uncertainties": [m.uncertainty_a for m in ex.measurements],
+                    "unread_quantities": [f"{q.raw}: {q.reason}" for q in [*ex.unread, *ex.ranges]],
+                    "extraction_warnings": ex.warnings,
+                    "inline_spans": [{"start": f.start, "end": f.end, "raw": f.raw, "residue_key": f.key} for f in mentions if f.end <= len(shown)],
+                    "residue_keys": list(dict.fromkeys(f.key for f in mentions)),
+                },
+            )
+        )
 
     # 3. Consensus Precursor/Signal-Peptide Offset Detection (e.g. EGFR T790M/L858R -> 1M17 Thr766/Leu834 Δ=-24!)
     # Vote strictly by unique (chain, delta) -> set of distinct paper residue keys so duplicated homodimer chains
@@ -1665,141 +1936,30 @@ def ground_paper_on_complex(
                 "note": None,
             }
 
-    # 5. Fact-check every extracted claim sentence against live contacts with strict pairwise & distance gating
-    _DIST_TOL: dict[str, float] = {
-        "HBond": 0.55,
-        "SaltBridge": 0.55,
-        "WaterBridge": 0.55,
-        "Metal": 0.55,
-        "Halogen": 0.55,
-        "CovalentBridge": 0.45,
-        "PiStacking": 0.85,
-        "CationPi": 0.85,
-        "CHPi": 0.85,
-        "SPi": 0.85,
-        "AmidePi": 0.85,
-        "Hydrophobic": 0.85,
-    }
-    _MUTUAL_PAIR_RE = re.compile(r"\b(?:to|with)\s+each\s+other\b|\bbetween\s+[A-Za-z0-9:]+\s+and\s+[A-Za-z0-9:]+\b", re.IGNORECASE)
-    lig_words = {"ligand", "inhibitor", "drug", "compound", "substrate", "cofactor", "quinazoline", "erlotinib", "gefitinib", "osimertinib", "atp", "adp", "amp", "gtp", "gdp", "heme", "warhead", "n1", "n3"}
-    if report is not None and report.partner_resname:
-        lig_words.add(report.partner_resname.lower())
-    is_ligand_complex = bool(cpx is not None and cpx.partner_kind == "ligand")
-
-    def _contact_entry(c: Any) -> dict[str, Any]:
-        legs: list[float] = []
-        if c.kind == "WaterBridge" and isinstance(c.via_water, dict):
-            d1 = c.via_water.get("d1")
-            d2 = c.via_water.get("d2")
-            if d1 is not None:
-                legs.append(round(float(d1), 2))
-            if d2 is not None:
-                legs.append(round(float(d2), 2))
-        if not legs:
-            legs.append(round(float(c.distance), 2))
-        return {
-            "id": c.id,
-            "kind": c.kind,
-            "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq, c.partner_icode)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode)}",
-            "distance": round(float(c.distance), 2),
-            "leg_distances": legs,
-        }
-
+    # 5. Compare every claim sentence with the live contacts
+    judge = _ClaimJudge(grounded_by_key, cpx, report)
     verified_claims: list[dict[str, Any]] = []
-    for idx, cl in enumerate(raw_claims[:36], start=1):
-        r_objs = [grounded_by_key[k] for k in cl["residue_keys"] if k in grounded_by_key]
-        matched_r_keys = {
-            (r["chain"], r["auth_seq_id"], r["icode"]) for r in r_objs if r.get("chain") and r.get("auth_seq_id") is not None
-        }
-        sent_low = cl["sentence"].lower()
-        mentions_ligand = is_ligand_complex and any(re.search(rf"\b{re.escape(w)}\b", sent_low) for w in lig_words)
-        explicit_mutual = bool(_MUTUAL_PAIR_RE.search(cl["sentence"]))
-
-        pair_hits_raw: list[Any] = []
-        single_hits_raw: list[Any] = []
-        if report is not None and matched_r_keys:
-            for c in report.contacts:
-                rk = (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip())
-                pk = (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip())
-                if rk in matched_r_keys and pk in matched_r_keys:
-                    pair_hits_raw.append(c)
-                elif rk in matched_r_keys or pk in matched_r_keys:
-                    single_hits_raw.append(c)
-
-        # Strict pairwise gating: when a claim names >= 2 grounded residues, NEVER let unrelated single-residue
-        # contacts certify a claimed interaction between those two residues unless it's explicitly a ligand-complex
-        # sentence referencing the ligand/drug (and NOT a mutual "to each other" residue-residue claim)!
-        multi_residue_pair_required = len(matched_r_keys) >= 2 and (not mentions_ligand or explicit_mutual)
-        eligible_raw = pair_hits_raw if multi_residue_pair_required else (pair_hits_raw + single_hits_raw)
-        matched_contacts = [_contact_entry(c) for c in eligible_raw[:6]]
-        fallback_single = [_contact_entry(c) for c in single_hits_raw[:4]] if (multi_residue_pair_required and not pair_hits_raw) else []
-
-        claim_cues = set(cl["claimed_kinds"])
-        exact_kind_hits = [
-            mc
-            for mc in matched_contacts
-            if not claim_cues
-            or mc["kind"] in claim_cues
-            or ("PiStacking" in claim_cues and mc["kind"] in ("PiStacking", "CHPi", "CationPi"))
-        ]
-        exact_kind_hit = exact_kind_hits[0] if exact_kind_hits else None
-
-        # Evaluate claimed distance(s) against nearest arm (supports both WaterBridge legs d1 & d2!)
-        dist_check = None
-        distance_ok = True
-        if cl["claimed_distances"] and matched_contacts:
-            pool_for_dist = exact_kind_hits if exact_kind_hits else matched_contacts
-            best_dist_match: tuple[float, float, float, dict[str, Any]] | None = None
-            for claimed_d in cl["claimed_distances"]:
-                for mc in pool_for_dist:
-                    for leg_d in mc["leg_distances"]:
-                        err = abs(leg_d - claimed_d)
-                        if best_dist_match is None or err < best_dist_match[0]:
-                            best_dist_match = (err, claimed_d, leg_d, mc)
-            if best_dist_match is not None:
-                err_a, claimed_d, meas_d, best_mc = best_dist_match
-                tol = _DIST_TOL.get(best_mc["kind"], 0.65)
-                distance_ok = err_a <= tol
-                dist_check = {
-                    "claimed_a": round(claimed_d, 2),
-                    "measured_a": round(meas_d, 2),
-                    "delta_a": round(meas_d - claimed_d, 2),
-                    "tolerance_a": tol,
-                    "within_tolerance": distance_ok,
-                    "water_legs": best_mc["leg_distances"] if best_mc["kind"] == "WaterBridge" and len(best_mc["leg_distances"]) == 2 else None,
-                }
-
-        if exact_kind_hit is not None and not distance_ok and dist_check is not None:
-            verdict = "distance_mismatch"
-            verdict_badge = f"≠ Dist {dist_check['measured_a']:.2f} Å (paper {dist_check['claimed_a']:.2f} Å)"
-        elif exact_kind_hit is not None:
-            verdict = "confirmed"
-            disp_d = dist_check["measured_a"] if dist_check is not None else exact_kind_hit["distance"]
-            verdict_badge = f"✓ {exact_kind_hit['kind']} {disp_d:.2f} Å"
-        elif matched_contacts:
-            verdict = "partial"
-            verdict_badge = f"◐ {matched_contacts[0]['kind']} {matched_contacts[0]['distance']:.2f} Å"
-        elif multi_residue_pair_required and (claim_cues or cl["claimed_distances"]):
-            verdict = "unverified"
-            verdict_badge = "✕ No direct pairwise contact"
-        elif any(r["status"] == "in_interface" for r in r_objs) and not multi_residue_pair_required:
-            verdict = "partial"
-            verdict_badge = "◐ Interface residue"
-        elif matched_r_keys:
-            verdict = "context_only"
-            verdict_badge = "○ Mapped in 3D"
+    for idx, rc in enumerate(raw_claims[:MAX_CLAIMS], start=1):
+        kind = rc.card["sentence_class"]
+        if kind == "claim":
+            v = judge.judge(rc.full_text, rc.entities, rc.asides, rc.extraction)
+        elif kind == "negation":
+            v = _Verdict("not_checked", "– Negated statement", f"the sentence contains a negation ({rc.card['class_evidence'][0]})")
+        elif rc.stated:
+            v = _not_checked(f"not read as a measured claim ({rc.card['class_evidence'][0]})")
+        elif any(grounded_by_key[k].get("chain") for k in rc.card["residue_keys"] if k in grounded_by_key):
+            v = _Verdict("context_only", "○ Mapped in 3D", "no contact or distance is stated")
         else:
-            verdict = "unverified"
-            verdict_badge = "? Not in active structure"
-
+            v = _Verdict("unverified", "? Not in active structure", "none of the named residues was found in the loaded structure")
         verified_claims.append(
             {
                 "id": f"claim_{idx}",
-                **cl,
-                "verdict": verdict,
-                "verdict_badge": verdict_badge,
-                "distance_check": dist_check,
-                "matched_contacts": matched_contacts if matched_contacts else fallback_single,
+                **rc.card,
+                "verdict": v.verdict,
+                "verdict_badge": v.badge,
+                "verdict_reason": v.reason,
+                "distance_check": v.check,
+                "matched_contacts": [_contact_entry(c) for c in v.contacts[:6]],
             }
         )
 
@@ -1808,7 +1968,9 @@ def ground_paper_on_complex(
         grounded_by_key.values(),
         key=lambda r: (status_rank.get(r["status"], 9), -r["mention_count"], r["seq_num"]),
     )
-    verdict_rank = {"confirmed": 0, "distance_mismatch": 1, "partial": 2, "context_only": 3, "unverified": 4}
+    verdict_rank = {
+        "confirmed": 0, "distance_mismatch": 1, "confirmed_wide_tolerance": 2, "partial": 3, "out_of_scope": 4, "not_checked": 5, "context_only": 6, "unverified": 7,
+    }
     verified_claims.sort(key=lambda c: (verdict_rank.get(c["verdict"], 9), c["page"]))
 
     words = sum(len(p.split()) for p in pages)
@@ -1823,6 +1985,11 @@ def ground_paper_on_complex(
         "claims_confirmed": sum(1 for c in verified_claims if c["verdict"] == "confirmed"),
         "claims_mismatch": sum(1 for c in verified_claims if c["verdict"] == "distance_mismatch"),
         "claims_partial": sum(1 for c in verified_claims if c["verdict"] == "partial"),
+        "claims_confirmed_wide_tolerance": sum(1 for c in verified_claims if c["verdict"] == "confirmed_wide_tolerance"),
+        "claims_out_of_scope": sum(1 for c in verified_claims if c["verdict"] == "out_of_scope"),
+        "claims_not_checked": sum(1 for c in verified_claims if c["verdict"] == "not_checked"),
+        "claims_beyond_limit": max(0, len(raw_claims) - MAX_CLAIMS),
+        "definition_sentences_excluded": len(excluded_sentences),
     }
 
     return {
@@ -1843,6 +2010,7 @@ def ground_paper_on_complex(
         "summary": summary,
         "residues": sorted_residues[:60],
         "claims": verified_claims[:28],
+        "excluded_sentences": excluded_sentences[:20],
     }
 
 

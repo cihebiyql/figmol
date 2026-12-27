@@ -462,8 +462,8 @@ def test_paper_companion_scientific_truthfulness_and_lexer_hardening(tmp_path: P
     assert false_pair["claims"][0]["verdict"] == "unverified"
     assert false_pair["summary"]["claims_confirmed"] == 0
 
-    # 2. Codex P0 #2: Grossly wrong distance (9.99 A vs 2.70 A) MUST downgrade to distance_mismatch!
-    bad_dist = eng.analyze_paper_text("Met769 forms a hydrogen bond with erlotinib at 9.99 Å.", title="BadDist")
+    # 2. Codex P0 #2: Grossly wrong distance (5.99 A vs 2.70 A) MUST downgrade to distance_mismatch!
+    bad_dist = eng.analyze_paper_text("Met769 forms a hydrogen bond with erlotinib at 5.99 Å.", title="BadDist")
     assert bad_dist["claims"][0]["verdict"] == "distance_mismatch"
     assert bad_dist["claims"][0]["distance_check"]["within_tolerance"] is False
     assert bad_dist["summary"]["claims_confirmed"] == 0 and bad_dist["summary"]["claims_mismatch"] == 1

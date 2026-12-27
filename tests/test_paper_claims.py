@@ -1,0 +1,408 @@
+"""Claimed distances in paper text: sentence splitting, classification, number reading and the verdict.
+
+The central group is "wrong value": a distance that is really wrong must never come out as confirmed, for every kind of
+sentence, unit spelling and extraction path. The model used is 1M17, where Met769 is hydrogen bonded to erlotinib at 2.70 Å.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from figmol.engine import StudioEngine
+from figmol.science.paper_claims import (
+    MAX_VERIFIABLE_DISTANCE,
+    Entity,
+    classify_sentence,
+    extract_quantities,
+    segment_pages,
+)
+from figmol.science.paper_companion import ground_paper_on_complex
+
+BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
+HB = "Met769 forms a hydrogen bond with erlotinib"
+
+
+@pytest.fixture(scope="module")
+def egfr(tmp_path_factory: pytest.TempPathFactory) -> StudioEngine:
+    eng = StudioEngine(cache_dir=tmp_path_factory.mktemp("egfr"))
+    eng.open_structure(str(BENCH / "1M17.cif"))
+    return eng
+
+
+@pytest.fixture(scope="module")
+def ace2(tmp_path_factory: pytest.TempPathFactory) -> StudioEngine:
+    eng = StudioEngine(cache_dir=tmp_path_factory.mktemp("ace2"))
+    eng.open_structure(str(BENCH / "6M0J.cif"))
+    return eng
+
+
+def _claim(eng: StudioEngine, text: str) -> dict[str, Any]:
+    claims = eng.analyze_paper_text(text)["claims"]
+    assert len(claims) == 1, claims
+    return claims[0]
+
+
+def _entities(text: str) -> list[Entity]:
+    residues = [Entity(m.start(), m.end(), m[0]) for m in re.finditer(r"\b(?:Met|Thr|Lys|Asp)[ -]?\d{1,4}\b(?!\.\d)", text)]
+    return residues + [Entity(m.start(), m.end(), m[0], True) for m in re.finditer(r"\b[A-Z]\d{2,4}[A-Z]\b", text)]
+
+
+def _classify(text: str) -> Any:
+    (sentence,) = segment_pages([text])
+    return classify_sentence(sentence, _entities(sentence.text))
+
+
+def _extract(text: str) -> Any:
+    return extract_quantities(text, _entities(text))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Wrong values
+# ---------------------------------------------------------------------------------------------------------------------
+
+# (spelling, whether the unit is accepted). "{}" is the number, given in Å or, for nm, divided by ten.
+UNITS = [
+    ("{} Å", True), ("{}Å", True), ("{}\u00a0Å", True), ("{}\u202fÅ", True), ("{} \u212b", True), ("{} A\u030a", True), ("{}-Å", True), ("{}\nÅ", True),
+    ("{} ˚A", True), ("{} °A", True), ("{} ˚ A", True), ("{}°A", True), ("{} A˚", True), ("{} Â°A", True), ("{} Ã…", True), ("{} â„«", True),
+    ("{} angstrom", True), ("{} angstroms", True), ("{} Angstroms", True), ("{} ångström", True), ("{} A", True), ("{}A", True), ("{} nm", True), ("{}nm", True),
+    # not accepted: the number must be left alone, not taken for Å
+    ("{} pm", False), ("{} å", False), ("{} \ufffd", False), ("{} \ufffdA", False), ("{} °", False), ("{} ˚", False), ("{} (cid:23)", False), ("{} a.u.", False), ("{} Ao", False),
+    ("{} units", False), ("{} AA", False), ("{} ang", False), ("{} nM", False), ("{} Åaway", False), ("{} \uf0c5", False), ("{}", False),
+]
+
+
+@pytest.mark.parametrize(("unit", "accepted"), UNITS)
+def test_wrong_value_in_every_unit_spelling(egfr: StudioEngine, unit: str, accepted: bool):
+    in_nm = re.search(r"nm\b", unit) is not None
+    wrong = _claim(egfr, f"{HB} at {unit.format('0.59' if in_nm else '5.9')}.")
+    assert wrong["verdict"] == ("distance_mismatch" if accepted else "not_checked"), wrong["verdict_reason"]
+    assert wrong["claimed_distances"] == ([5.9] if accepted else [])
+    # The same spelling with the right number: accepted spellings are really read, the others stay unread
+    right = _claim(egfr, f"{HB} at {unit.format('0.27' if in_nm else '2.7')}.")
+    assert right["verdict"] == ("confirmed" if accepted else "not_checked"), right["verdict_reason"]
+
+
+WRONG_VALUE_BY_PATH = [
+    # plain decimals, integers, many digits
+    f"{HB} at 5.9 Å.", f"{HB} at 6 Å.", f"{HB} at 5.901 Å.", f"{HB} (5.9 Å).", f"{HB}, 5.9 Å.", f"{HB}: 5.9 Å.", f"{HB}, d = 5.9 Å.", f"{HB} at 12.7 Å.", f"{HB} at 102.7 Å.", f"{HB} at 25 Å.",
+    f"{HB} at a distance of 5.9 Å.", "The distance between Met769 and erlotinib is 5.9 Å.", "Met769 forms a 5.9 Å hydrogen bond with erlotinib.",
+    # hyphen that is not a range
+    "Erlotinib forms a hydrogen bond with Met 769 - 5.9 Å.", "Erlotinib forms a hydrogen bond with Met769-5.9 Å.", "Erlotinib forms a hydrogen bond with Met-769 – 5.9 Å.",
+    # residue number swallowing the integer part
+    "Erlotinib forms a hydrogen bond with Met 5.9 Å from Met769.",
+    # lists
+    f"{HB} at 2.7 and 5.9 Å.", f"{HB} at 5.9 and 2.7 Å.", f"{HB} at 2.7 Å and 5.9 Å.", f"{HB} at 2.7, 2.8 and 5.9 Å.", f"{HB} at 2.7 or 5.9 Å.", f"{HB} at 2.7/5.9 Å.",
+    f"{HB} at 2.7 Å and 2.8 Å.",  # one measured distance cannot certify two claimed ones
+    "Met769 at 5.9 (chain A) and 2.7 Å (chain B) forms a hydrogen bond with erlotinib.",
+    # intervals
+    f"{HB} at 5.1-5.9 Å.", f"{HB} at 5.1–5.9 Å.", f"{HB} at 5.1 to 5.9 Å.", f"{HB}, between 5.1 and 5.9 Å.", f"{HB} at 2.7 to 5.9 Å.", f"{HB}, 9 - 2.7 Å.", f"{HB}, 5-2.7 Å.", f"{HB}, 5.1 Å to 5.9 Å.",
+    # error terms
+    f"{HB} at 5.9 ± 0.2 Å.", f"{HB} at 5.9 (± 0.2) Å.", f"{HB} at 5.9 Å ± 0.2 Å.", f"{HB} at 5.9 +/- 0.2 Å.", f"{HB} at 5.9(2) Å.",
+    # areas, resolutions, other formats
+    f"{HB} at 5.9 Å2.", f"{HB} at 5.9 Å².", f"{HB} at 5.9 A2.", f"{HB} at 5.9 Å 2.", f"{HB} at 5.9 square Å.", f"{HB} at 5.9 Å and 2.6 Å resolution.", f"{HB} at 5.9 Å (50-2.6 Å resolution).",
+    f"In the 2.6 Å crystal structure, {HB} at 5.9 Å.", f"{HB} at 5.9 Å, burying a surface area of 404 Å².", "Met769 is buried and its hydrogen bond to erlotinib is 5.9 Å.",
+    "Met769 is buried and its hydrogen bond to erlotinib is 25.4 Å.", f"{HB} at 5,9 Å.", f"{HB} at 5·9 Å.", f"{HB} at 5,901 Å.", f"{HB} at .59 nm.", f"{HB} at 5. 9 Å.", f"{HB} at 5 .9 Å.", f"{HB} at 5.\n9 Å.",
+    f"{HB} at a distance of 5.9.", f"{HB} at six Å.", f"{HB} at5.9 Å.", f"{HB} at a distance of 5 .",
+    # thresholds and movements
+    f"{HB} at more than 5.9 Å.", f"{HB} at < 5.9 Å.", f"{HB} at ≤5.9 Å.", f"{HB} at 5.9 Å or less.", f"{HB} at 5.9 Å and below.", "The Met769 hydrogen bond to erlotinib shifts 5.9 Å.",
+    "The Met769 hydrogen bond to erlotinib refined to 5.9 Å.", f"{HB}, radius 5.9 Å.",
+    # the wrong value sits where an incomplete reading would lose it
+    f"{HB} at\n5.9 Å.", f"{HB} at\n\n5.9 Å.", f"{HB} (cf. 5.9 Å).", f"{HB} (ca. 5.9 Å).", f"{HB} (approx. 5.9 Å).", f"{HB} (Fig. 2, 5.9 Å).", f"{HB} (Fig. 2; 5.9 Å).", f"{HB} (see Fig. 2. 5.9 Å).",
+    f"{HB}, {'as described at length ' * 16}at 5.9 Å.", f"{HB}; the distance is 5.9 Å.", f"{HB}, while the distance is 5.9 Å.",
+]
+
+
+@pytest.mark.parametrize("text", WRONG_VALUE_BY_PATH)
+def test_wrong_value_on_every_extraction_path(egfr: StudioEngine, text: str):
+    res = egfr.analyze_paper_text(text)
+    assert res["claims"], "must stay visible"
+    assert res["summary"]["claims_confirmed"] == res["summary"]["claims_confirmed_wide_tolerance"] == 0
+    assert res["claims"][0]["verdict"] in ("distance_mismatch", "not_checked", "out_of_scope"), res["claims"][0]
+
+
+@pytest.mark.parametrize("noise", [" ", "\n", "\n\n", "-\n", "\u00a0", ".", ". ", ",", ";", "; ", "(", ")", "-", "1", "x", "\ufffd", None], ids=repr)
+def test_wrong_value_survives_extraction_damage(egfr: StudioEngine, noise: str | None):
+    """Damage the sentence at every position (None deletes a character): the wrong 5.9 Å must never turn into a confirmation."""
+    text = f"{HB} at 5.9 Å."
+    for i in range(len(text)):
+        damaged = text[:i] + (noise if noise is not None else "") + text[i + (noise is None) :]
+        res = egfr.analyze_paper_text(damaged)
+        assert res["summary"]["claims_confirmed"] == 0, repr(damaged)
+
+
+@pytest.mark.parametrize("paper_id", ["1M17", "6M0J", "5O45", "1CWA", "7C8V"])
+def test_falsified_distances_in_the_curated_papers(tmp_path: Path, paper_id: str):
+    eng = StudioEngine(cache_dir=tmp_path)
+    paper = eng.open_curated_paper(paper_id, open_structure=True)
+    quoted = [c for c in paper["claims"] if c["claimed_distances"] and c["verdict"] == "confirmed"]
+    assert quoted
+    for claim in quoted:
+        for m in re.finditer(r"\d\.\d\d(?= Å)", claim["sentence"]):
+            wrong = claim["sentence"][: m.start()] + f"{float(m[0]) + 2:.2f}" + claim["sentence"][m.end() :]
+            assert eng.analyze_paper_text(wrong)["summary"]["claims_confirmed"] == 0, wrong
+
+
+@pytest.mark.parametrize(
+    ("page_1", "page_2"),
+    [(f"{HB} at", "5.9 Å."), (f"{HB} at", "Page 2 of 9\n\n5.9 Å."), ("There is no evidence that", "Met769 forms a hydrogen bond with erlotinib (2.7 Å)."), (f"{HB}", "At 5.9 Å.")],
+)
+def test_sentence_cut_by_a_page_break_is_not_confirmed(egfr: StudioEngine, page_1: str, page_2: str):
+    res = ground_paper_on_complex(
+        pages=[page_1, page_2], title="Cut", source_kind="pdf", extraction_status="ok", cpx=egfr.active_complex, report=egfr._compute_interactions(egfr.spec, egfr.active_complex)
+    )
+    assert res["claims"] and res["summary"]["claims_confirmed"] == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "verdict"),
+    [
+        # The other pair has the quoted distance, the named one does not
+        ("Lys417 forms a salt bridge with Asp30 (5.9 Å), and Asn487 forms a hydrogen bond with Tyr83 (2.7 Å).", "distance_mismatch"),
+        ("Asn487 forms a hydrogen bond with Tyr83 (2.8 Å), and Lys417 forms a salt bridge with Asp30 (5.9 Å).", "distance_mismatch"),
+        ("Lys417 and Asn487 contact Asp30 and Tyr83 at 2.8 Å.", "not_checked"),
+        ("Lys417 forms a salt bridge with Tyr41 (2.9 Å).", "unverified"),
+        ("Lys417 forms a salt bridge at 2.9 Å.", "partial"),
+        ("The Cα distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),
+        ("The distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),  # neither atoms nor interaction given: no accusation
+        ("The Ca distance between Lys417 and Asp30 is 5.9 Å.", "not_checked"),  # Cα without its Greek letter
+        ("The hydrogen bond between Lys417 (Nζ) and Asp30 (Oδ1) is 5.9 Å.", "partial"),
+        ("The salt bridge between Lys417 (Nζ) and Asp30 (Oδ1) is 5.9 Å.", "not_checked"),
+        ("The ligand forms a salt bridge with Lys417 at 2.9 Å and Asp30.", "not_checked"),
+        ("Lys417 lies 2.9 Å from Asp30 in a salt bridge.", "confirmed"),
+        ("In the T500A mutant Lys417 forms a salt bridge with Asp30 (2.9 Å).", "not_checked"),
+        ("In 7DF4 Lys417 forms a salt bridge with Asp30 (2.9 Å).", "not_checked"),
+        ("Lys417 and Asp30 are apart, while Asn487 is near Tyr83.", "context_only"),  # contact words, but no kind of contact
+        # Right values
+        ("Lys417 forms a salt bridge with Asp30 (2.9 Å).", "confirmed"),
+        ("In 6M0J Lys417 forms a salt bridge with Asp30 (2.9 Å).", "confirmed"),
+        ("Lys417 forms a salt bridge with Asp30 at 2.90 Å (disrupted by K417N).", "confirmed"),
+    ],
+)
+def test_distance_belongs_to_its_residue_pair(ace2: StudioEngine, text: str, verdict: str):
+    claim = _claim(ace2, text)
+    assert claim["verdict"] == verdict, claim["verdict_reason"]
+
+
+def test_named_ligand_must_be_the_loaded_one(egfr: StudioEngine):
+    assert _claim(egfr, "Met769 forms a hydrogen bond with gefitinib at 2.7 Å.")["verdict"] == "not_checked"
+    assert _claim(egfr, "Met769 forms a hydrogen bond with the inhibitor at 2.7 Å.")["verdict"] == "confirmed"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Step 1: sentences and sections
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Met769 binds (Fig. 2A). Thr766 does too.", ["Met769 binds (Fig. 2A).", "Thr766 does too."]),
+        *[(f"Seen by Smith {abbr} The bond is short.", [f"Seen by Smith {abbr} The bond is short."]) for abbr in ("et al.", "ca.", "approx.", "vs.", "e.g.", "i.e.", "Dr.", "No.", "Fig.")],
+        ("A bond of 2.7 Å. Thr766 follows.", ["A bond of 2.7 Å.", "Thr766 follows."]),
+        ("A bond of 2.7 A. Thr766 follows.", ["A bond of 2.7 A.", "Thr766 follows."]),
+        ("The bond to\nMet769 is\n2.7\nÅ long. Next one.", ["The bond to Met769 is 2.7 Å long.", "Next one."]),
+        ("A hydro-\ngen bond.", ["A hydrogen bond."]),
+        ("First thing\n\nSecond thing.", ["First thing", "Second thing."]),
+        ("The distance is\n\n2.7 Å long.", ["The distance is 2.7 Å long."]),
+        ("第一句。第二句。", ["第一句。", "第二句。"]),
+    ],
+)
+def test_sentence_boundaries(text: str, expected: list[str]):
+    sentences = segment_pages([text])
+    assert [s.text for s in sentences] == expected
+    for s in sentences:
+        assert " ".join(text[s.start : s.end].split())[:5] == s.text[:5]  # offsets point into the raw page
+
+
+def test_incomplete_sentences_are_marked():
+    assert [s.complete for s in segment_pages(["Title without stop\n\nA full sentence. No stop here"])] == [False, True, True]
+    assert [s.complete for s in segment_pages(["It binds with", "Met769 at 2.7 Å. Then this."])] == [False, False, True]
+    assert [s.complete for s in segment_pages(["Results\nIt binds.\nDiscussion\nof Met769 at 2.7 Å. Then this."])] == [True, False, True]
+
+
+def test_sections():
+    pages = [
+        "Some front matter.\nAbstract\nShort text.\nResults\nWe see it.\n\nFigure 1. Overview of the site.\n\nBack in results.\n2. Materials and Methods\nWe did things.",
+        "Still methods.\nDiscussion\nThese methods\nare fine.\nFigure 2. No blank line here. Whose sentence is this?\nR E F E R E N C E S\nSmith 2020.\nSupplementary Information\nMore.",
+    ]
+    assert [(s.section, s.text) for s in segment_pages(pages)] == [
+        ("unknown", "Some front matter."), ("abstract", "Short text."), ("results", "We see it."), ("figure_caption", "Figure 1. Overview of the site."),
+        ("results", "Back in results."), ("methods", "We did things."), ("methods", "Still methods."), ("discussion", "These methods are fine."),
+        ("figure_caption", "Figure 2. No blank line here."), ("unknown", "Whose sentence is this?"), ("references", "Smith 2020."), ("supplementary", "More."),
+    ]
+
+
+@pytest.mark.parametrize("heading", ["Methods", "METHODS", "2. Materials and methods", "MATERIALS & METHODS", "Experimental Section", "STAR★Methods", "Online Methods", "Crystallization"])
+def test_methods_section_makes_no_claims(egfr: StudioEngine, heading: str):
+    res = egfr.analyze_paper_text(f"{heading}\n{HB} at 5.9 Å.\nResults\n{HB} at 2.7 Å.")
+    assert [c["verdict"] for c in res["claims"]] == ["confirmed"]
+    assert res["excluded_sentences"][0]["class_evidence"] == ["section: methods"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Step 2: classes
+# ---------------------------------------------------------------------------------------------------------------------
+
+DEFINITIONS = [
+    ("Contacts of Met769 were defined as hydrogen bonds at {} Å.", "defined as"),
+    ("Met769 and Thr766 were considered hydrogen bonded at {} Å.", "considered"),
+    ("Using a cutoff, Met769 is hydrogen bonded to erlotinib at {} Å.", "cutoff"),
+    ("A cut-\noff of {} Å was taken for the Met769 hydrogen bond.", "cutoff"),
+    ("The criterion for the Met769 hydrogen bond to erlotinib was {} Å.", "criterion"),
+    ("Met769 is hydrogen bonded to erlotinib with a threshold of {} Å.", "threshold"),
+    ("Met769 is hydrogen bonded to erlotinib with a thres hold of {} Å.", "glued words"),
+    ("Residues within {} Å of erlotinib, such as Met769, form hydrogen bonds.", "within X of"),
+    ("Residues within a radius of {} Å of erlotinib, such as Met769, form hydrogen bonds.", "within X of"),
+    ("A hydrogen bond of Met769 to erlotinib was assigned when it was {} Å.", "assigned when"),
+    ("For the Met769 hydrogen bond to erlotinib we used {} Å.", "we used"),
+    ("Met769 forms a hydrogen bond with erlotinib if the distance is {} Å.", "if the distance"),
+]
+
+
+@pytest.mark.parametrize("value", ["5.9", "2.7"])
+@pytest.mark.parametrize(("template", "rule"), DEFINITIONS)
+def test_definitions_are_dropped_whole(egfr: StudioEngine, template: str, rule: str, value: str):
+    res = egfr.analyze_paper_text(template.format(value))
+    assert res["claims"] == [] and res["summary"]["claims_confirmed"] == 0
+    assert res["summary"]["definition_sentences_excluded"] == 1
+    assert any(e.startswith(rule) for e in res["excluded_sentences"][0]["class_evidence"])
+    assert "Met769" in {r["key"] for r in res["residues"]}  # the residue itself is not lost
+
+
+NEGATIONS = [
+    "Met769 does not form a hydrogen bond with erlotinib{}.", "Met769 doesn’t form a hydrogen bond with erlotinib{}.", "Met769 doesnotform a hydrogen bond with erlotinib{}.",
+    "No contact was observed between Met769 and erlotinib{}.", "Met769 is not within hydrogen bonding distance of erlotinib{}.", "Met769 failed to form a hydrogen bond with erlotinib{}.",
+    "The hydrogen bond between Met769 and erlotinib{} is absent.", "Met769 lacks a hydrogen bond with erlotinib{}.", "Met769 cannot form a hydrogen bond with erlotinib{}.",
+    "Neither Met769 nor Thr766 forms a hydrogen bond with erlotinib{}.", "The hydrogen bond of Met769 with erlotinib{} is lost.", "Met769 is too far from erlotinib{} for a hydrogen bond.",
+    "Met769 no longer forms a hydrogen bond with erlotinib{}.", "In the absence of a hydrogen bond, Met769 contacts erlotinib{}.", "Met769 contacts erlotinib{} without a hydrogen bond.",
+    "Met769 is unable to form a hydrogen bond with erlotinib{}.", "Met769 contacts the hinge rather than forming a hydrogen bond with erlotinib{}.",
+]
+
+
+@pytest.mark.parametrize("distance", ["", " (2.7 Å)", " (5.9 Å)"])
+@pytest.mark.parametrize("template", NEGATIONS)
+def test_negated_contacts_are_never_confirmed(egfr: StudioEngine, template: str, distance: str):
+    claim = _claim(egfr, template.format(distance))
+    assert claim["sentence_class"] == "negation", claim["class_evidence"]
+    assert claim["verdict"] == "not_checked" and claim["claimed_distances"] == []
+
+
+OTHERS = [
+    "Met769 could form a hydrogen bond with erlotinib at {} Å.", "Met769 is predicted to form a hydrogen bond with erlotinib at {} Å.", "In simulations Met769 forms a hydrogen bond with erlotinib at {} Å.",
+    "In the apo form Met769 forms a hydrogen bond at {} Å.", "Met769 was previously reported to form a hydrogen bond with erlotinib at {} Å.", "Compared to Thr766, Met769 forms a hydrogen bond with erlotinib at {} Å.",
+    "Does Met769 form a hydrogen bond with erlotinib at {} Å?", "Met769 与 erlotinib 形成 hydrogen bond，距离 {} Å。",
+]
+
+
+@pytest.mark.parametrize("value", ["5.9", "2.7"])
+@pytest.mark.parametrize("template", OTHERS)
+def test_other_sentences_are_not_checked(egfr: StudioEngine, template: str, value: str):
+    claim = _claim(egfr, template.format(value))
+    assert (claim["sentence_class"], claim["verdict"]) == ("other", "not_checked")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Met769 forms a hydrogen bond with erlotinib at 2.7 Å.",
+        "Met769 is within hydrogen-bonding distance (2.7 Å) of erlotinib.",  # "within" without a number
+        "The hydrogen bond between Met769 and erlotinib is 2.7 Å (No. 5 in Table 2).",  # "No." is not a negation
+        "Notably, Met769 forms a hydrogen bond with erlotinib at 2.7 Å.",
+        "Nonetheless Met769 forms a hydrogen bond with erlotinib at 2.7 Å.",
+        "At a resolution of 2.6 Å, Met769 forms a hydrogen bond with erlotinib at 2.7 Å.",
+    ],
+)
+def test_claims_are_recognised(egfr: StudioEngine, text: str):
+    cls = _classify(text)
+    assert cls.kind == "claim" and cls.evidence
+    assert _claim(egfr, text)["verdict"] in ("confirmed", "not_checked")
+
+
+def test_naming_residues_is_not_a_claim(egfr: StudioEngine):
+    assert _classify("Met769 and Thr766 are conserved.").kind == "other"
+    assert _claim(egfr, "Met769 and Thr766 are conserved.")["verdict"] == "context_only"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Step 3: numbers
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("at 2.7 Å", [2.7]), ("at 10.5 Å", [10.5]), ("at 105.2 Å", [105.2]), ("at 12 Å", [12.0]), ("at 3 Å", [3.0]), ("at 1,250 Å", [1250.0]), ("at 1,250.5 Å", [1250.5]),
+        ("at 2.7 and 4.9 Å", [2.7, 4.9]), ("at 2.7, 3 and 4.9 Å", [2.7, 3.0, 4.9]), ("at 2.7 Å and 4.9 Å", [2.7, 4.9]), ("at 0.27 nm", [2.7]), ("at about 2.7 Å", [2.7]), ("at ~2.7 Å", [2.7]), ("(ca. 2.7 Å)", [2.7]),
+        ("- 2.7 Å", [2.7]), ("at 2.7 Å from N1", [2.7]), ("(2.7 Å; Fig. 2A)", [2.7]), ("(Fig. 4A, 2.7 Å)", [2.7]), ("at 2.7 Å [12, 13]", [2.7]), ("at 2.7 Å (Figs. 2 and 3)", [2.7]),
+    ],
+)
+def test_measured_distances(written: str, expected: list[float]):
+    ex = _extract(f"The ligand contacts Met 769 {written}.")
+    assert [m.value_a for m in ex.measurements] == expected
+    assert ex.unread == [] and ex.ranges == []
+
+
+@pytest.mark.parametrize("written", ["3.1 to 3.5 Å", "between 3.1 and 3.5 Å", "3.1-3.5 Å", "3.1–3.5 Å", "3.1 Å to 3.5 Å", "3.1~3.5 Å", "0.31-0.35 nm"])
+def test_intervals_are_read_but_not_measured(written: str):
+    ex = _extract(f"Met769 contacts the ligand, {written}.")
+    assert ex.measurements == [] and len(ex.ranges) == 1
+
+
+@pytest.mark.parametrize(
+    ("written", "reason"),
+    [
+        ("404 Å²", "area"), ("404.5 Å2", "area"), ("404 Å^2", "area"), ("404 A2", "area"), ("404 A^2", "area"), ("404 Å 2", "area"), ("404 square Å", "area"), ("404 Å squared", "area"), ("burying 404 Å", "area"),
+        ("SASA of 404 Å", "area"), ("interface area of 404 Å", "area"), ("50-2.6 Å resolution", "resolution"), ("2.6 Å resolution", "resolution"), ("resolution (2.6 Å)", "resolution"), ("2.6 and 2.9 Å resolution", "resolution"),
+        ("RMSD of 1.2 Å", "RMSD"), ("r.m.s.d. = 1.2 Å", "RMSD"), ("pH 7.5", "pH"), ("300 K", "other unit"), ("Fig. 4 A", "figure"), ("3 hydrogen bonds", "count"),
+    ],
+)
+def test_other_quantities_are_recognised(egfr: StudioEngine, written: str, reason: str):
+    ex = _extract(f"Met769 contacts the ligand, {written}.")
+    assert ex.measurements == [] and ex.unread == [] and ex.ranges == []
+    assert ex.other[0].reason.startswith(reason)
+    # ... and do not stand in the way of the real distance
+    assert _claim(egfr, f"{HB} at 2.7 Å ({written}).")["verdict"] == "confirmed"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Verdict: error terms and scope
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "error", "verdict"),
+    [
+        ("2.7 ± 0.2 Å", 0.2, "confirmed"), ("2.7 Å ± 0.2 Å", 0.2, "confirmed"), ("2.7 (± 0.2) Å", 0.2, "confirmed"), ("2.7 Å (± 0.2 Å)", 0.2, "confirmed"), ("0.27 ± 0.02 nm", 0.2, "confirmed"),
+        ("3.4 Å", None, "distance_mismatch"), ("3.4 ± 0.1 Å", 0.1, "distance_mismatch"), ("3.4 ± 0.2 Å", 0.2, "confirmed"),  # 0.70 against 0.55, 0.65, 0.75
+        ("3.5 ± 0.55 Å", 0.55, "confirmed"), ("3.5 ± 0.56 Å", 0.56, "confirmed_wide_tolerance"), ("2.7 ± 2.0 Å", 2.0, "confirmed_wide_tolerance"), ("5.9 ± 2.0 Å", 2.0, "distance_mismatch"),
+        ("5.9 ± 5.0 Å", 5.0, "confirmed_wide_tolerance"),  # wrong centre, saved by a huge error: visible, but not counted as confirmed
+    ],
+)
+def test_claimed_error_widens_the_tolerance(egfr: StudioEngine, written: str, error: float | None, verdict: str):
+    res = egfr.analyze_paper_text(f"{HB} at {written}.")
+    claim = res["claims"][0]
+    assert (claim["verdict"], claim["claimed_uncertainties"]) == (verdict, [error])
+    assert claim["distance_check"]["effective_tolerance_a"] == pytest.approx(0.55 + (error or 0.0))
+    assert res["summary"]["claims_confirmed"] == (verdict == "confirmed")
+    assert res["summary"]["claims_confirmed_wide_tolerance"] == (verdict == "confirmed_wide_tolerance")
+
+
+def test_scope_gate(egfr: StudioEngine):
+    from figmol.spec.models import LayerStyleSpec
+
+    assert LayerStyleSpec.model_json_schema()["properties"]["interface_cutoff_angstrom"]["maximum"] == MAX_VERIFIABLE_DISTANCE
+    for written, verdict, warned in [("6.6", "distance_mismatch", False), ("8.0", "distance_mismatch", False), ("8.1", "out_of_scope", False), ("200", "out_of_scope", False), ("948", "out_of_scope", True)]:
+        res = egfr.analyze_paper_text(f"{HB} at {written} Å.")
+        claim = res["claims"][0]
+        assert (claim["verdict"], bool(claim["extraction_warnings"])) == (verdict, warned), written
+        if verdict == "out_of_scope":
+            assert claim["distance_check"] is None and "beyond the contact detection range" in claim["verdict_reason"]
+            assert res["summary"]["claims_mismatch"] == 0 and res["summary"]["claims_out_of_scope"] == 1
+
+
+def test_probable_hydrogen_atom_distance_is_no_accusation(egfr: StudioEngine):
+    assert _claim(egfr, f"{HB} at 1.8 Å.")["verdict"] == "not_checked"

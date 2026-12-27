@@ -42,6 +42,26 @@ interface Props {
   onClose: () => void;
 }
 
+function claimNoteZh(cl: PaperClaimCard): string {
+  if (cl.sentence_class === 'negation') return '否定句，不核对';
+  switch (cl.verdict) {
+    case 'out_of_scope':
+      return '声称距离超出接触判定范围，本工具不核对';
+    case 'confirmed_wide_tolerance':
+      return '论文给出的误差大于判定容差本身，不计入已证实';
+    case 'distance_mismatch':
+      return '模型中该接触的距离与论文不同';
+    case 'partial':
+      return '只找到部分依据，不计入已证实';
+    case 'not_checked':
+      return '未核对';
+    case 'unverified':
+      return '接触列表中没有对应接触，无法证实';
+    default:
+      return '仅定位残基';
+  }
+}
+
 export function PaperCompanionPane({
   lang,
   paper,
@@ -544,7 +564,7 @@ export function PaperCompanionPane({
                   ? 'border-l-[var(--fm-ok-ink)]'
                   : cl.verdict === 'distance_mismatch'
                     ? 'border-l-[var(--fm-danger-ink)]'
-                    : cl.verdict === 'partial'
+                    : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance'
                       ? 'border-l-[var(--fm-accent)]'
                       : 'border-l-[var(--fm-border-strong)]';
               const firstRes = cl.residue_keys
@@ -563,7 +583,7 @@ export function PaperCompanionPane({
                           ? 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]'
                           : cl.verdict === 'distance_mismatch'
                             ? 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]'
-                            : cl.verdict === 'partial'
+                            : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance'
                               ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
                               : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                       }`}
@@ -598,6 +618,16 @@ export function PaperCompanionPane({
                     </div>
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--fm-ink-primary)]">{renderInlineSentence(cl)}</p>
+                  {cl.verdict !== 'confirmed' && cl.verdict_reason && (
+                    <p className="text-[10.5px] text-[var(--fm-ink-muted)]">
+                      {lang === 'zh' ? `${claimNoteZh(cl)}（${cl.verdict_reason}）` : cl.verdict_reason}
+                    </p>
+                  )}
+                  {cl.extraction_warnings?.map((w) => (
+                    <p key={w} className="text-[10.5px] text-[var(--fm-ink-muted)]">
+                      {lang === 'zh' ? `抽取告警，数值可能读错：${w}` : `Extraction warning: ${w}`}
+                    </p>
+                  ))}
                   {firstRes && (
                     <div className="flex items-center gap-2 pt-0.5">
                       <button
