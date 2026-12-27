@@ -27,21 +27,30 @@ from pathlib import Path
 
 import pytest
 
+import figmol.science.batch_triage
 from figmol.science.batch_triage import (
     AFFINITY_THRESHOLD_DEFAULT_NM,
     AMBIGUOUS_BAND_FACTOR,
     AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+    ASSAY_FIELD_ALIASES,
     CHENG_PRUSOFF_DERIVATION,
     COMPETITIVE_MODE,
     FUNCTIONAL_METRICS,
     NOT_ASSESSED_STATUSES,
     OVERLAY_CORRECTABLE_FIELDS,
+    OVERLAY_CORRECTABLE_IDENTITIES,
     OVERLAY_NON_CORRECTABLE_FIELDS,
+    OVERLAY_PROTECTED_IDENTITIES,
+    OVERLAY_STRICTEST_WINS_IDENTITIES,
+    OVERLAY_UNIONED_IDENTITIES,
     WET_POTENCY_THRESHOLD_NM,
     Ec50Criterion,
     WetPotencyPolicy,
     _band_call,
+    _classify_qc_value,
+    _squash_key,
     _wet_potency_readout,
+    canonical_assay_field,
     cheng_prusoff_ki_nm,
     classify_inhibition_mode,
     export_triage_csv,
@@ -1274,14 +1283,61 @@ def test_overlay_may_correct_data_but_never_relax_a_safety_verdict(tmp_path: Pat
     assert "overlay_alarm" in rows["alarm"]["assay_feedback"]["qc_alarms"]
 
 
-def test_correctable_and_non_correctable_field_sets_are_disjoint():
-    """The safety fields are excluded from overlay precedence by construction, not by accident."""
-    assert not set(OVERLAY_CORRECTABLE_FIELDS) & set(OVERLAY_NON_CORRECTABLE_FIELDS)
-    for safety in ("fdr_pass", "k_off_identifiable", "assay_status", "overall_qc", "qc_alarms"):
+def test_field_sets_are_disjoint_by_identity_with_no_field_left_out():
+    """Disjoint BY CANONICAL IDENTITY, and no known spelling falls outside both sets.
+
+    The previous version compared literal spellings, which is exactly how the alias hole survived:
+    `status` sat in the correctable list while its synonym `assay_status` sat in the protected one,
+    so the two sets looked disjoint as strings while naming the same field on opposite sides.
+    """
+    # 1. Disjoint at the level that actually decides behaviour.
+    assert not (OVERLAY_CORRECTABLE_IDENTITIES & OVERLAY_PROTECTED_IDENTITIES)
+    assert OVERLAY_STRICTEST_WINS_IDENTITIES.isdisjoint(OVERLAY_UNIONED_IDENTITIES)
+
+    # 2. Total: every declared identity is classified, nothing is implicitly correctable.
+    assert frozenset(ASSAY_FIELD_ALIASES) == OVERLAY_CORRECTABLE_IDENTITIES | OVERLAY_PROTECTED_IDENTITIES
+
+    # 3. Every SPELLING of every field -- the hole was an alias, so spellings must be checked too.
+    for canonical, spellings in ASSAY_FIELD_ALIASES.items():
+        for spelling in spellings:
+            assert canonical_assay_field(spelling) == canonical, f"{spelling} must resolve to {canonical}"
+            in_correctable = spelling in OVERLAY_CORRECTABLE_FIELDS
+            in_protected = spelling in OVERLAY_NON_CORRECTABLE_FIELDS
+            assert in_correctable != in_protected, f"{spelling} is in both sets or in neither"
+
+    # 4. All spellings of one field land on the SAME side. This is the assertion the old test
+    #    could not make, and the one `status` / `assay_status` violated.
+    for canonical, spellings in ASSAY_FIELD_ALIASES.items():
+        sides = {spelling in OVERLAY_CORRECTABLE_FIELDS for spelling in spellings}
+        assert len(sides) == 1, f"aliases of {canonical} straddle the two sets: {spellings}"
+
+    # 5. Casing / separator variants resolve too, so a new spelling cannot sneak past the lists.
+    assert canonical_assay_field("STATUS") == "assay_status"
+    assert canonical_assay_field("Assay-Status") == "assay_status"
+    assert canonical_assay_field("inhibitionType") == "inhibition_mode"
+    assert canonical_assay_field("KD_NM") == "kd_nm"
+
+    # 6. Spot-check the classification itself.
+    for safety in ("fdr_pass", "k_off_identifiable", "assay_status", "overall_qc", "qc_alarms",
+                   "qc_status", "qc_pass", "inhibition_mode", "status", "inhibition_type"):
         assert safety in OVERLAY_NON_CORRECTABLE_FIELDS
         assert safety not in OVERLAY_CORRECTABLE_FIELDS
-    for data in ("inhibition_mode", "km_uM", "kd_nm", "plate", "tm_c", "ci_low_nm"):
+    for data in ("km_uM", "kd_nm", "plate", "tm_c", "ci_low_nm", "Kd_nM"):
         assert data in OVERLAY_CORRECTABLE_FIELDS
+
+
+def test_alias_table_matches_the_reader():
+    """Every field the ingest reads must be declared, so nothing is protected only by accident."""
+    src = Path(figmol.science.batch_triage.__file__).read_text(encoding="utf-8")
+    declared = {sp for sps in ASSAY_FIELD_ALIASES.values() for sp in sps}
+    for spelling in declared:
+        assert f'"{spelling}"' in src, f"{spelling} is declared but never read"
+    # Any field the reader consumes must be declared; an undeclared one defaults to "correctable",
+    # which is exactly how a protected field could quietly become overridable.
+    for read_key in ("assay_status", "status", "overall_qc", "fdr_pass", "k_off_identifiable",
+                     "inhibition_mode", "inhibition_type", "qc_alarms", "qc_status", "qc_pass"):
+        assert f'"{read_key}"' in src, f"{read_key} is not read anywhere"
+        assert canonical_assay_field(read_key) in ASSAY_FIELD_ALIASES, f"{read_key} is undeclared"
 
 
 # ---------------------------------------------------------------------------
@@ -1465,3 +1521,277 @@ def test_cli_writes_the_policy_sidecar_next_to_the_csv(tmp_path: Path):
     side = json.loads(sidecar.read_text(encoding="utf-8"))
     assert side["wet_potency_policy"]["affinity_threshold_nm"] == 100.0
     assert side["wet_potency_policy"]["ambiguous_band_factor"] == 10.0
+
+
+# ---------------------------------------------------------------------------
+# 22. Laundering, swept across EVERY spelling of every protected field (round-5 P1)
+# ---------------------------------------------------------------------------
+
+
+def test_no_spelling_of_a_protected_field_can_launder_a_fail(tmp_path: Path):
+    """Walk every known spelling, not just the canonical one -- the hole WAS an alias.
+
+    The round-4 anti-laundering test only exercised `assay_status`. The field that could actually
+    be laundered was its synonym `status`, which sat in the correctable list.
+    """
+    for spelling in ASSAY_FIELD_ALIASES["assay_status"]:
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, spelling: "INVALID"}],
+                    {"p": {spelling: "PASS"}},
+                    name=f"launder_{_squash_key(spelling)}",
+                )
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_pass"] is False, f"overlay laundered a FAIL via {spelling!r}"
+        assert row["wet_potency_call"] is None
+        assert row["dry_wet_concordance"] == "assay_qc_fail"
+
+    # Cross-spelling too: base fails under one alias, overlay passes under the other.
+    for base_sp, ov_sp in (("status", "assay_status"), ("assay_status", "status")):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, base_sp: "REJECT"}],
+                    {"p": {ov_sp: "PASS"}},
+                    name=f"cross_{_squash_key(base_sp)}_{_squash_key(ov_sp)}",
+                )
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_pass"] is False, f"{base_sp} -> {ov_sp} laundered a FAIL"
+        assert row["wet_potency_call"] is None
+
+
+def test_overlay_cannot_reopen_the_inhibition_mode_gate(tmp_path: Path):
+    """An overlay may TIGHTEN the mode gate but never loosen it -- the gate rests on this field."""
+    for spelling in ASSAY_FIELD_ALIASES["inhibition_mode"]:
+        loosened = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "ki_nm": 0.85, spelling: "non_competitive", "assay_status": "PASS"}],
+                    {"p": {spelling: "competitive"}},
+                    name=f"loosen_{_squash_key(spelling)}",
+                )
+            )
+        )["p"]
+        assert loosened["wet_assessment_status"] == "inhibition_mode_not_comparable", spelling
+        assert loosened["wet_potency_call"] is None
+
+    # The round-4 direction still works: an overlay that tightens the gate wins.
+    tightened = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [{"candidate_id": "p", "ki_nm": 0.85, "inhibition_mode": "competitive", "assay_status": "PASS"}],
+                {"p": {"inhibition_mode": "non_competitive"}},
+                name="tighten",
+            )
+        )
+    )["p"]
+    assert tightened["wet_assessment_status"] == "inhibition_mode_not_comparable"
+
+
+# ---------------------------------------------------------------------------
+# 23. Strictness is bidirectional (round-5 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_a_fail_newly_reported_by_the_overlay_wins(tmp_path: Path):
+    """"Stricter QC wins" must hold when the OVERLAY is the strict layer, not only the base."""
+    for field in ("assay_status", "status", "overall_qc"):
+        for base_value in ("PASS", "WARN"):
+            row = _rows_by_name(
+                triage_folder(
+                    _build_batch_with_overlays(
+                        tmp_path,
+                        [{"candidate_id": "p", "kd_nm": 0.85, field: base_value}],
+                        {"p": {field: "FAIL"}},
+                        name=f"bidir_{_squash_key(field)}_{base_value}",
+                    )
+                )
+            )["p"]
+            assert row["assay_feedback"]["qc_pass"] is False, f"overlay FAIL dropped: {field}={base_value}"
+            assert row["wet_potency_call"] is None
+            assert row["dry_wet_concordance"] == "assay_qc_fail"
+
+    # And the already-working direction is unchanged.
+    base_strict = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "FAIL"}],
+                {"p": {"assay_status": "PASS"}},
+                name="bidir_base",
+            )
+        )
+    )["p"]
+    assert base_strict["assay_feedback"]["qc_pass"] is False
+
+
+def test_overlay_reported_fdr_failure_also_wins(tmp_path: Path):
+    """The boolean gates were already bidirectional; this pins that they stay so."""
+    row = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [{"candidate_id": "p", "kd_nm": 0.85, "fdr_pass": True, "assay_status": "PASS"}],
+                {"p": {"fdr_pass": False}},
+                name="fdr_bidir",
+            )
+        )
+    )["p"]
+    assert row["assay_feedback"]["fdr_pass"] is False
+    assert row["wet_potency_call"] is None
+
+
+# ---------------------------------------------------------------------------
+# 24. Boolean QC shapes are a real failure route (round-5 P3)
+# ---------------------------------------------------------------------------
+
+
+def test_boolean_and_numeric_qc_values_are_failure_routes(tmp_path: Path):
+    """`overall_qc: false` is a QC verdict; `str(value or "")` used to erase it entirely."""
+    for i, falsy in enumerate((False, "false", "False", 0, "0", "no")):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "overall_qc": falsy}], name=f"bq_{i}"
+                )
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_status"] == "FAIL", f"overall_qc={falsy!r} was not a failure"
+        assert row["wet_potency_call"] is None
+        assert row["dry_wet_concordance"] == "assay_qc_fail"
+
+    for i, truthy in enumerate((True, "true", 1)):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "overall_qc": truthy}], name=f"bqt_{i}"
+                )
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_status"] == "PASS"
+        assert row["wet_potency_call"] == "strong"
+
+
+def test_classify_qc_value_handles_every_shape():
+    """One classifier for strings, booleans and 0/1, so no shape is a blind spot."""
+    assert _classify_qc_value(False) == "FAIL"
+    assert _classify_qc_value(True) == "PASS"
+    assert _classify_qc_value(0) == "FAIL"
+    assert _classify_qc_value(1) == "PASS"
+    assert _classify_qc_value("false") == "FAIL"
+    assert _classify_qc_value("FAIL") == "FAIL"
+    assert _classify_qc_value("WARN") == "WARN"
+    assert _classify_qc_value("PASS") == "PASS"
+    assert _classify_qc_value(None) is None
+    assert _classify_qc_value(7) is None
+    assert _classify_qc_value("purple") is None
+
+
+# ---------------------------------------------------------------------------
+# 25. qc_status / qc_pass are read as inputs (round-5 P4)
+# ---------------------------------------------------------------------------
+
+
+def test_lab_reported_qc_status_and_qc_pass_are_honoured(tmp_path: Path):
+    """Not reading them would mean ignoring a verdict the lab stated outright."""
+    for rec, label in (
+        ({"qc_status": "FAIL"}, "qc_status"),
+        ({"qc_pass": False}, "qc_pass"),
+        ({"qc_pass": 0}, "qc_pass-numeric"),
+    ):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, **rec}], name=f"in_{label}")
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_pass"] is False, f"{label} was ignored"
+        assert row["wet_potency_call"] is None
+
+    # They are protected from overlay laundering like every other QC field.
+    laundered = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [{"candidate_id": "p", "kd_nm": 0.85, "qc_status": "FAIL"}],
+                {"p": {"qc_status": "PASS"}},
+                name="qcstatus_launder",
+            )
+        )
+    )["p"]
+    assert laundered["assay_feedback"]["qc_pass"] is False
+
+
+# ---------------------------------------------------------------------------
+# 26. An empty inhibition mode is a defect, not silence (round-5 P5)
+# ---------------------------------------------------------------------------
+
+
+def test_reported_but_empty_inhibition_mode_is_not_treated_as_unreported(tmp_path: Path):
+    """`inhibition_mode: ""` says the upstream record is broken; silence says nothing at all."""
+    for i, empty in enumerate(("", "   ", None, 0)):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "ki_nm": 0.85, "inhibition_mode": empty, "assay_status": "PASS"}],
+                    name=f"empty_{i}",
+                )
+            )
+        )["p"]
+        assert row["wet_assessment_status"] == "inhibition_mode_not_comparable", f"{empty!r} slipped through"
+        assert row["wet_potency_call"] is None
+        assert row["wet_assumed_competitive"] is False, f"{empty!r} must not take the assumed path"
+
+    # A genuinely absent field keeps the benign assumed-competitive treatment.
+    absent = _rows_by_name(
+        triage_folder(_build_batch(tmp_path, [{"candidate_id": "p", "ki_nm": 0.85, "assay_status": "PASS"}], name="im_absent"))
+    )["p"]
+    assert absent["wet_assumed_competitive"] is True
+    assert absent["wet_potency_call"] == "strong"
+
+
+# ---------------------------------------------------------------------------
+# 27. Silent suppressions and opaque errors (round-5 P6)
+# ---------------------------------------------------------------------------
+
+
+def test_k_off_suppression_raises_an_alarm(tmp_path: Path):
+    """Dropping a reported Kd left no trace of why the row had no affinity."""
+    row = _rows_by_name(
+        triage_folder(
+            _build_batch(
+                tmp_path,
+                [{"candidate_id": "p", "kd_nm": 0.85, "k_off_identifiable": False, "assay_status": "PASS"}],
+                name="koff",
+            )
+        )
+    )["p"]
+    assert row["assay_feedback"]["kd_nm"] is None
+    assert "k_off_unidentifiable_kd_suppressed" in row["assay_feedback"]["qc_alarms"]
+
+
+def test_rest_reports_the_reason_a_nan_override_was_rejected(tmp_path: Path):
+    """A bare 400 with no reason leaves the caller unable to fix the request."""
+    from fastapi.testclient import TestClient
+
+    from figmol.server.app import create_app
+
+    folder = _build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS"}], name="rest_nan")
+    app = create_app()
+    client = TestClient(app)
+    hdr = {"X-FigMOL-Token": app.state.session_token}
+    resp = client.post(
+        "/api/batch/triage",
+        content=json.dumps({"folder": str(folder), "affinity_threshold_nm": float("nan")}),
+        headers={**hdr, "Content-Type": "application/json"},
+    )
+    assert resp.status_code in (400, 422)
+    detail = json.dumps(resp.json())
+    assert "nan" in detail.lower() or "finite" in detail.lower(), detail

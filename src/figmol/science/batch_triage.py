@@ -197,6 +197,30 @@ _QC_PASS_ALIASES = frozenset({
 _QC_SEVERITY = {"FAIL": 3, "WARN": 2, "PASS": 1}
 
 
+def _classify_qc_value(raw: Any) -> str | None:
+    """Classify a QC verdict in ANY of the shapes labs actually send it.
+
+    Booleans and 0/1 are a real spelling of a QC verdict (`overall_qc: false`), and used to be
+    dropped entirely: `str(value or "")` turns `False` and `0` into the empty string, so a boolean
+    FAIL was simply not a failure route. Strings and booleans now share one decision path.
+    """
+    if isinstance(raw, bool):
+        return "PASS" if raw else "FAIL"
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        if raw in (0, 1):
+            return "PASS" if raw == 1 else "FAIL"
+        return None
+    if isinstance(raw, str):
+        tok = raw.strip().lower()
+        if tok in ("false", "no", "0"):
+            return "FAIL"
+        if tok in ("true", "yes", "1"):
+            return "PASS"
+    return _classify_qc_token(raw)
+
+
 def _classify_qc_token(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -767,13 +791,19 @@ def _wet_potency_readout(
     # competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex and
     # therefore the same quantity as Kd. Applies to reported Ki and to Ki derived from an IC50,
     # since Cheng-Prusoff assumes competition too.
+    mode_reported_empty = bool(assay.get("inhibition_mode_reported_empty"))
     inhibition_mode, mode_recognized = classify_inhibition_mode(
         assay.get("inhibition_mode") if "inhibition_mode" in assay else assay.get("inhibition_type")
     )
     assumed_competitive = False
     mode_blocks_affinity = False
     if metric == "Ki":
-        if inhibition_mode is None:
+        if mode_reported_empty:
+            # The field was present and blank. That is a defect in the record, not an absence, so
+            # it must not take the benign `assumed_competitive` path.
+            mode_blocks_affinity = True
+            inhibition_mode = None
+        elif inhibition_mode is None:
             # Unreported: proceed as competitive, but flag it so it can be peeled out of any
             # statistic separately rather than silently inflating the denominator.
             assumed_competitive = True
@@ -795,7 +825,13 @@ def _wet_potency_readout(
     ambiguous_reason: str | None = None
     if mode_blocks_affinity:
         status = "inhibition_mode_not_comparable"
-        if mode_recognized:
+        if mode_reported_empty:
+            detail = (
+                "inhibition_mode was reported but left empty, so competition cannot be verified."
+                " An empty value is a defect in the record, not an absence, and is not treated as"
+                f" unreported. Report one of: {COMPETITIVE_MODE}, {', '.join(NON_COMPARABLE_INHIBITION_MODES)}"
+            )
+        elif mode_recognized:
             detail = (
                 f"Reported inhibition mode is {inhibition_mode}; the quoted Ki may be the constant of the"
                 " ES complex (Ki' / alpha*Ki) rather than a dissociation constant for the free target,"
@@ -1166,32 +1202,155 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
     return merged
 
 
-# `_merge_assay_layers` layers non-null BASE fields on top of the overlay, so for every plain scalar
-# the base `assay_link.json` wins over the `*_wetlab_overlay.json` correction. That is backwards:
-# an overlay exists precisely to correct the base layer. These are the fields that inversion reaches
-# -- everything the triage reader consumes that `_merge_assay_layers` does not special-case.
-OVERLAY_CORRECTABLE_FIELDS: tuple[str, ...] = (
-    "kd_nm", "Kd_nM", "kd_nm_upper_bound",
-    "ic50_nm", "IC50_nM", "ec50_nm", "EC50_nM", "ki_nm", "Ki_nM",
-    "xc50_nm", "xc50_metric",
-    "tm_c", "monomer_pct",
-    "substrate_conc_uM", "substrate_conc_um", "km_uM", "km_um",
-    "tracer_conc_nM", "tracer_conc_nm", "tracer_kd_nM", "tracer_kd_nm",
-    "inhibition_mode", "inhibition_type",
-    "ci_low_nm", "ci_low_nM", "value_ci_low_nm",
-    "ci_high_nm", "ci_high_nM", "value_ci_high_nm",
-    "plate", "well", "spr_model", "spr_recommended_model",
-    "status",
+# ---------------------------------------------------------------------------
+# Field identity: protection hangs on WHAT a field is, not on how it is spelled
+# ---------------------------------------------------------------------------
+# Hanging the overlay allow/deny lists on literal spellings left an alias-shaped hole: `status` sat
+# in the correctable list while its synonym `assay_status` sat in the protected one, so an overlay
+# could launder a base `status="INVALID"` into a PASS without tripping the anti-laundering test,
+# which only exercised the `assay_status` spelling. Every list decision now resolves the spelling to
+# a canonical identity first, and aliases are declared in one table so synonyms cannot land on
+# opposite sides.
+
+
+def _squash_key(name: Any) -> str:
+    """Collapse a field name to its comparison form: lowercase, alphanumerics only.
+
+    Folds case, hyphens, underscores, camelCase humps and stray whitespace together, so
+    `Kd_nM`, `kd-nm` and `KDNM` are one key.
+    """
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+# Canonical identity -> every spelling the triage reader actually accepts for it. This table is the
+# single source of truth for alias relationships; it mirrors the lookups in `triage_folder` and
+# `_wet_potency_readout`, and `test_alias_table_matches_the_reader` pins it to them.
+ASSAY_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    # --- QC verdicts and gates (strictest wins, from either layer) ---
+    "assay_status": ("assay_status", "status"),
+    "overall_qc": ("overall_qc",),
+    "qc_status": ("qc_status",),
+    "qc_pass": ("qc_pass",),
+    "fdr_pass": ("fdr_pass",),
+    "k_off_identifiable": ("k_off_identifiable",),
+    "inhibition_mode": ("inhibition_mode", "inhibition_type"),
+    # --- Accumulated, never replaced ---
+    "qc_alarms": ("qc_alarms",),
+    "assay_note": ("assay_note", "note"),
+    # --- Measurements and context (overlay corrects base) ---
+    "kd_nm": ("kd_nm", "Kd_nM"),
+    "kd_nm_upper_bound": ("kd_nm_upper_bound",),
+    "ic50_nm": ("ic50_nm", "IC50_nM"),
+    "ec50_nm": ("ec50_nm", "EC50_nM"),
+    "ki_nm": ("ki_nm", "Ki_nM"),
+    "xc50_nm": ("xc50_nm",),
+    "xc50_metric": ("xc50_metric",),
+    "tm_c": ("tm_c",),
+    "monomer_pct": ("monomer_pct",),
+    "substrate_conc_uM": ("substrate_conc_uM", "substrate_conc_um"),
+    "km_uM": ("km_uM", "km_um"),
+    "tracer_conc_nM": ("tracer_conc_nM", "tracer_conc_nm"),
+    "tracer_kd_nM": ("tracer_kd_nM", "tracer_kd_nm"),
+    "ci_low_nm": ("ci_low_nm", "ci_low_nM", "value_ci_low_nm"),
+    "ci_high_nm": ("ci_high_nm", "ci_high_nM", "value_ci_high_nm"),
+    "plate": ("plate",),
+    "well": ("well",),
+    "spr_model": ("spr_model", "spr_recommended_model"),
+}
+
+_IDENTITY_BY_SQUASHED: dict[str, str] = {
+    _squash_key(spelling): canonical
+    for canonical, spellings in ASSAY_FIELD_ALIASES.items()
+    for spelling in spellings
+}
+
+
+def canonical_assay_field(name: Any) -> str:
+    """Resolve any spelling (or alias) of an assay field to its canonical identity."""
+    squashed = _squash_key(name)
+    return _IDENTITY_BY_SQUASHED.get(squashed, squashed)
+
+
+# Strictest value from EITHER layer wins. A correction layer must be able to tighten a verdict, and
+# must never be able to loosen one, so these are resolved by comparing severity rather than by
+# picking a layer.
+OVERLAY_STRICTEST_WINS_IDENTITIES: frozenset[str] = frozenset({
+    "assay_status", "overall_qc", "qc_status", "qc_pass",
+    "fdr_pass", "k_off_identifiable",
+    # The inhibition-mode gate is only as strong as this field: letting an overlay flip
+    # `non_competitive` back to `competitive` would re-open the affinity channel it exists to close.
+    "inhibition_mode",
+})
+
+# Accumulated across layers; neither layer may erase the other.
+OVERLAY_UNIONED_IDENTITIES: frozenset[str] = frozenset({"qc_alarms", "assay_note"})
+
+# Neither freely overridable nor silently droppable.
+OVERLAY_PROTECTED_IDENTITIES: frozenset[str] = OVERLAY_STRICTEST_WINS_IDENTITIES | OVERLAY_UNIONED_IDENTITIES
+
+# Plain data: the overlay exists to correct these, so the overlay wins outright.
+OVERLAY_CORRECTABLE_IDENTITIES: frozenset[str] = (
+    frozenset(ASSAY_FIELD_ALIASES) - OVERLAY_PROTECTED_IDENTITIES
 )
 
-# Deliberately NOT corrected, because these are strictness rules rather than data:
-#   `fdr_pass`, `k_off_identifiable`  -- False in EITHER layer must keep winning;
-#   `assay_status`, `overall_qc`      -- the stricter QC verdict must keep winning;
-#   `qc_alarms`, `assay_note`         -- unioned / concatenated, so neither layer may erase the other.
-# An overlay may correct a measurement; it may never relax a safety verdict.
-OVERLAY_NON_CORRECTABLE_FIELDS: tuple[str, ...] = (
-    "fdr_pass", "k_off_identifiable", "assay_status", "overall_qc", "qc_alarms", "assay_note", "note",
-)
+
+def _spellings_of(identities: frozenset[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted({sp for ident in identities for sp in ASSAY_FIELD_ALIASES.get(ident, (ident,))})
+    )
+
+
+# Spelling-level views, kept so every known alias is enumerable by callers and by the tests.
+OVERLAY_CORRECTABLE_FIELDS: tuple[str, ...] = _spellings_of(OVERLAY_CORRECTABLE_IDENTITIES)
+OVERLAY_NON_CORRECTABLE_FIELDS: tuple[str, ...] = _spellings_of(OVERLAY_PROTECTED_IDENTITIES)
+
+
+def _qc_severity_of(raw: Any) -> int:
+    """Severity of any QC-shaped value: string token, boolean, or 0/1. 0 means "says nothing"."""
+    cls = _classify_qc_value(raw)
+    return _QC_SEVERITY.get(cls, 0) if cls else 0
+
+
+def _inhibition_strictness(raw: Any, present: bool) -> int:
+    """Rank an inhibition-mode value so the stricter of two layers can be chosen.
+
+    2 = blocks the affinity channel (non-comparable mode, unrecognized token, or reported-but-empty),
+    1 = competitive, 0 = not reported at all.
+    """
+    if not present:
+        return 0
+    if raw is None or not str(raw).strip():
+        return 2  # reported empty: a data problem, stricter than silence
+    mode, recognized = classify_inhibition_mode(raw)
+    if not recognized or mode in NON_COMPARABLE_INHIBITION_MODES:
+        return 2
+    return 1
+
+
+def _layer_lookup(layer: dict[str, Any], identity: str) -> tuple[bool, Any]:
+    """Find `identity` in a layer under any of its spellings. Returns `(present, value)`."""
+    for spelling in ASSAY_FIELD_ALIASES.get(identity, (identity,)):
+        if spelling in layer:
+            return True, layer[spelling]
+    squashed_targets = {_squash_key(sp) for sp in ASSAY_FIELD_ALIASES.get(identity, (identity,))}
+    for key in sorted(layer):
+        if _squash_key(key) in squashed_targets:
+            return True, layer[key]
+    return False, None
+
+
+def _write_identity(merged: dict[str, Any], identity: str, value: Any) -> None:
+    """Write `value` under the canonical spelling and drop every sibling alias.
+
+    Without the drop, a stale base value left under a different spelling could still be picked up
+    by a reader that happens to try that alias first.
+    """
+    spellings = ASSAY_FIELD_ALIASES.get(identity, (identity,))
+    for spelling in spellings[1:]:
+        merged.pop(spelling, None)
+    for key in [k for k in merged if _squash_key(k) in {_squash_key(sp) for sp in spellings} and k != spellings[0]]:
+        merged.pop(key, None)
+    merged[spellings[0]] = value
 
 
 def _apply_overlay_corrections(
@@ -1199,22 +1358,66 @@ def _apply_overlay_corrections(
     overlay: dict[str, Any] | None,
     base_rec: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Restore overlay-wins precedence for correctable data fields, post-merge.
+    """Resolve layer precedence by field IDENTITY, after `_merge_assay_layers` has run.
 
-    This runs after `_merge_assay_layers` instead of inside it, so the layer merge's strictness
-    guarantees (False-wins booleans, stricter-QC-wins, unioned alarms and notes) are left exactly
-    as they are. Applied uniformly over `OVERLAY_CORRECTABLE_FIELDS`, so no single field -- such as
-    `inhibition_mode` -- is special-cased.
+    Three rules, chosen per canonical identity rather than per spelling:
+
+    * `OVERLAY_CORRECTABLE_IDENTITIES` -- the overlay wins. `_merge_assay_layers` layers non-null
+      base fields on top of the overlay, which inverts the intended precedence for plain data.
+    * `OVERLAY_STRICTEST_WINS_IDENTITIES` -- the stricter of the two layers wins, in BOTH
+      directions. Previously a FAIL newly reported by the overlay was silently dropped whenever the
+      base said PASS or WARN, so "stricter QC wins" only held when the base happened to be the
+      strict one.
+    * `OVERLAY_UNIONED_IDENTITIES` -- left exactly as `_merge_assay_layers` produced them.
     """
     if merged is None or not isinstance(overlay, dict) or not isinstance(base_rec, dict):
         return merged
-    for key in OVERLAY_CORRECTABLE_FIELDS:
-        val = overlay.get(key)
-        if val is None or val == "" or val == []:
+
+    for identity in sorted(OVERLAY_CORRECTABLE_IDENTITIES):
+        present, val = _layer_lookup(overlay, identity)
+        if not present or val is None or val == "" or val == []:
             continue
-        if merged.get(key) != val:
-            merged[key] = val
+        _write_identity(merged, identity, val)
+
+    for identity in sorted(OVERLAY_STRICTEST_WINS_IDENTITIES):
+        ov_present, ov_val = _layer_lookup(overlay, identity)
+        ba_present, ba_val = _layer_lookup(base_rec, identity)
+        if not ov_present and not ba_present:
+            continue
+        if identity == "inhibition_mode":
+            ov_rank = _inhibition_strictness(ov_val, ov_present)
+            ba_rank = _inhibition_strictness(ba_val, ba_present)
+        elif identity in ("fdr_pass", "k_off_identifiable"):
+            # False is the strict value for these gates.
+            ov_rank = 2 if (ov_present and _safe_bool(ov_val, None) is False) else (1 if ov_present else 0)
+            ba_rank = 2 if (ba_present and _safe_bool(ba_val, None) is False) else (1 if ba_present else 0)
+        else:
+            ov_rank = _qc_severity_of(ov_val) if ov_present else 0
+            ba_rank = _qc_severity_of(ba_val) if ba_present else 0
+        # Ties keep the base value, so an equally strict overlay changes nothing.
+        if ov_rank > ba_rank:
+            _write_identity(merged, identity, ov_val)
+        elif ba_present:
+            _write_identity(merged, identity, ba_val)
     return merged
+
+
+def _inhibition_mode_raw(meta: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return `(mode_text, reported_empty)` for the inhibition mode.
+
+    `reported_empty` is True when the key IS present but carries nothing usable (`""`, whitespace,
+    `None`). That is a defect in the upstream record, distinct from never reporting the field, and
+    the two must not collapse into the same downstream treatment.
+    """
+    present, raw = _layer_lookup(meta, "inhibition_mode")
+    if not present:
+        return None, False
+    if raw is None:
+        return None, True
+    text = str(raw).strip()[:32]
+    if not text:
+        return None, True
+    return text, False
 
 
 def _load_bundle_and_assay_sidecars(
@@ -1826,11 +2029,22 @@ def triage_folder(
             if fdr_ok is False and "fdr_failed" not in alarms:
                 alarms.append("fdr_failed")
 
+            # Every QC-shaped input field feeds ONE verdict through ONE classifier, so no shape and
+            # no spelling is a blind spot. `qc_status` / `qc_pass` are read as inputs too: they are
+            # part of the schema FigMOL itself emits, so a round-tripped or lab-authored record can
+            # carry them, and not reading them would mean ignoring the lab's own verdict.
             raw_status_s = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
             raw_ov_qc_s = str(a_meta.get("overall_qc") or "").strip()[:48] or None
-            qc_cls_1 = _classify_qc_token(raw_status_s)
-            qc_cls_2 = _classify_qc_token(raw_ov_qc_s)
-            qc_candidates = [c for c in (qc_cls_1, qc_cls_2) if c is not None]
+            qc_candidates = []
+            for _qc_identity in ("assay_status", "overall_qc", "qc_status", "qc_pass"):
+                _present, _raw = _layer_lookup(a_meta, _qc_identity)
+                if not _present:
+                    continue
+                _cls = _classify_qc_value(_raw)
+                if _cls is not None:
+                    qc_candidates.append(_cls)
+                elif _raw is not None and str(_raw).strip():
+                    alarms.append(f"unrecognized_{_qc_identity}:{str(_raw).strip()[:24]}")
             qc_status = max(qc_candidates, key=lambda c: _QC_SEVERITY[c]) if qc_candidates else None
             if fdr_ok is False:
                 qc_status = "FAIL"
@@ -1841,6 +2055,9 @@ def triage_folder(
 
             raw_kd = _assay_number(a_meta, "kd_nm", "Kd_nM")
             kd_nm = raw_kd if (k_off_ok is not False and raw_kd is not None and raw_kd > 0) else None
+            if k_off_ok is False and raw_kd is not None and raw_kd > 0:
+                # Dropping a reported Kd silently leaves no trace of why the row has no affinity.
+                alarms.append("k_off_unidentifiable_kd_suppressed")
             kd_ub = _assay_number(a_meta, "kd_nm_upper_bound")
             if kd_ub is not None and kd_ub <= 0:
                 kd_ub = None
@@ -1919,9 +2136,11 @@ def triage_folder(
                 "unparseable_context_fields": dict(sorted(cp_bad.items())) or None,
                 # Admission gate for Ki, kept per record so it is auditable (see
                 # `classify_inhibition_mode`). Unreported stays None and becomes `assumed_competitive`.
-                "inhibition_mode": (
-                    str(a_meta.get("inhibition_mode") or a_meta.get("inhibition_type") or "").strip()[:32] or None
-                ),
+                # "Not reported" and "reported as an empty value" are different facts. A key that
+                # is present but blank / None / falsy says the pipeline that wrote it had a problem,
+                # and must not be laundered into the benign `assumed_competitive` path.
+                "inhibition_mode": _inhibition_mode_raw(a_meta)[0],
+                "inhibition_mode_reported_empty": _inhibition_mode_raw(a_meta)[1],
                 # Reported confidence interval, one half of the ambiguous-band union.
                 "ci_low_nm": _assay_number(a_meta, "ci_low_nm", "ci_low_nM", "value_ci_low_nm"),
                 "ci_high_nm": _assay_number(a_meta, "ci_high_nm", "ci_high_nM", "value_ci_high_nm"),

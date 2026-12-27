@@ -382,6 +382,25 @@ Gating on `fdr_pass` alone previously let an `assay_status=FAIL` row keep
 disclosing that it had been gated. Any future QC route that lands in `qc_pass` is covered by the
 same predicate, with no new per-field patch.
 
+## Field identity: protection hangs on what a field is, not how it is spelled
+
+Every allow/deny decision resolves a spelling to a **canonical identity** first. `_squash_key`
+lowercases a name and keeps only alphanumerics, folding case, hyphens, underscores, camelCase and
+stray whitespace into one key; `ASSAY_FIELD_ALIASES` then maps every accepted spelling to its
+canonical identity, so synonyms cannot land on opposite sides of the two lists.
+
+This existed because they did. `status` sat in the correctable list while its synonym
+`assay_status` sat in the protected one, so an overlay could launder a base `status="INVALID"`
+into a PASS — and the anti-laundering test did not catch it, because it only exercised the
+`assay_status` spelling.
+
+Two rules follow, and both are tested:
+
+- the two sets are disjoint **by canonical identity**, and their union is the whole alias table, so
+  no field is implicitly correctable by omission;
+- the anti-laundering sweep walks **every known spelling of every protected field**, including the
+  cross-spelling case where the base fails under one alias and the overlay passes under the other.
+
 ## Layer precedence: the overlay corrects the base
 
 `*_wetlab_overlay.json` exists to correct `assay_link.json`, so for **data** fields the overlay
@@ -399,8 +418,34 @@ verdict:
 | Field | Rule that keeps winning |
 | --- | --- |
 | `fdr_pass`, `k_off_identifiable` | `False` in **either** layer wins. |
-| `assay_status`, `overall_qc` | The stricter QC verdict wins. |
+| `assay_status`, `overall_qc`, `qc_status`, `qc_pass` | The stricter QC verdict wins, **in both directions**. |
+| `inhibition_mode` | The stricter mode wins. An overlay may close the gate, never re-open it. |
 | `qc_alarms`, `assay_note` | Unioned / concatenated — neither layer can erase the other. |
+
+Strictness is **bidirectional**. Previously a FAIL newly reported by the overlay was silently
+dropped whenever the base said PASS or WARN, so "stricter QC wins" only held when the base happened
+to be the strict layer — the opposite of what a correction layer is for.
+
+`inhibition_mode` is in this group rather than among the correctable data fields because the
+inhibition-mode gate rests entirely on it: an overlay flipping `non_competitive` back to
+`competitive` would re-open the affinity channel the gate exists to close. Tightening still works,
+which is the direction a correction layer legitimately needs.
+
+### QC verdicts are read in every shape, from every field
+
+One classifier (`_classify_qc_value`) handles strings, booleans and `0`/`1`, and it is applied to
+`assay_status`, `overall_qc`, `qc_status` and `qc_pass` alike. `overall_qc: false` used to vanish
+entirely, because `str(value or "")` turns `False` and `0` into the empty string — a boolean FAIL
+was simply not a failure route. `qc_status` and `qc_pass` are read as inputs because they are part
+of the schema FigMOL itself emits, so a round-tripped or lab-authored record can carry them;
+ignoring them would mean discarding a verdict the lab stated outright. An unrecognizable value in
+any of these raises an `unrecognized_<field>:<value>` alarm rather than being dropped.
+
+### Reported-but-empty is not unreported
+
+`inhibition_mode: ""` (or whitespace, or `None`, or a falsy `0`) means the upstream record is
+broken. It is refused from the affinity channel rather than taking the benign
+`assumed_competitive` path that genuine silence takes.
 
 ## Unparseable is not missing
 

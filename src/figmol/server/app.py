@@ -572,8 +572,14 @@ def create_app(engine: StudioEngine | None = None, session_token: str | None = N
                 ec50_criterion=req.ec50_criterion,
                 ambiguous_band_factor=req.ambiguous_band_factor,
             )
+        except (ValueError, TypeError) as exc:
+            # Policy overrides are rejected with a specific reason; `str(exc)` alone can be empty
+            # for some exception types, which would leave the caller with a bare 400.
+            detail = str(exc).strip() or f"{type(exc).__name__} while applying the triage policy"
+            raise HTTPException(status_code=400, detail=f"Invalid triage policy override: {detail}") from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail = str(exc).strip() or type(exc).__name__
+            raise HTTPException(status_code=400, detail=detail) from exc
 
     @app.post("/api/triage/ledger")
     async def triage_ledger_update(
