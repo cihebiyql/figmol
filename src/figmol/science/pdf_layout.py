@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import statistics
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
 # ==============================================================================
@@ -372,28 +373,103 @@ def _attach_scripts_to_baselines(spans: list[TextSpan], body_fs: float) -> list[
     scripts_sorted = _merge_adjacent_scripts(scripts)
     unattached: list[TextSpan] = []
 
+    # Build coarse Y-buckets with x0-sorted indices and prefix-max x1 so candidate lookup and
+    # intervening-span checks run in O((S + B) log B) instead of O(S * B^2).
+    bin_h = max(12.0, 1.5 * body_fs)
+    y_bins_raw: dict[int, list[int]] = {}
+    tall_bases: list[int] = []
+    orig_x1s = [b.x1 for b in base_copies]
+    for idx_b, b in enumerate(base_copies):
+        if b.font_size > bin_h:
+            tall_bases.append(idx_b)
+        else:
+            yb = int(b.y // bin_h)
+            y_bins_raw.setdefault(yb, []).append(idx_b)
+
+    # bin_idx -> (sorted_base_indices, sorted_x0s, prefix_max_x1, bin_max_fs)
+    y_bins: dict[int, tuple[list[int], list[float], list[float], float]] = {}
+    for yb, idxs in y_bins_raw.items():
+        idxs.sort(key=lambda k: base_copies[k].x0)
+        x0s = [base_copies[k].x0 for k in idxs]
+        pref_x1: list[float] = []
+        run_max = -1e18
+        max_fs = 0.0
+        for k in idxs:
+            bk = base_copies[k]
+            if bk.x1 > run_max:
+                run_max = bk.x1
+            pref_x1.append(run_max)
+            if bk.font_size > max_fs:
+                max_fs = bk.font_size
+        y_bins[yb] = (idxs, x0s, pref_x1, max_fs)
+
+    max_x1_growth = 0.0
+
+    def _has_intervening_baseline(b_idx: int, b_y: float, b_x0: float, sc_x0: float, line_tol: float) -> bool:
+        """Return True iff another baseline span on the same visual line starts strictly between
+        `b_x0` and `sc_x0 - 0.2` (never counting punctuation/clauses strictly to the RIGHT of `sc_x0`)."""
+        right_lim = sc_x0 - 0.2
+        if right_lim <= b_x0:
+            return False
+        byb = int(b_y // bin_h)
+        for nb in (byb - 1, byb, byb + 1):
+            binfo = y_bins.get(nb)
+            if binfo is None:
+                continue
+            b_idxs, b_x0s, _, _ = binfo
+            lo = bisect_right(b_x0s, b_x0)
+            hi = bisect_left(b_x0s, right_lim)
+            for pos in range(lo, hi):
+                j = b_idxs[pos]
+                if j != b_idx:
+                    other = base_copies[j]
+                    if abs(other.y - b_y) <= line_tol and b_x0 < other.x0 < right_lim:
+                        return True
+        for j in tall_bases:
+            if j != b_idx:
+                other = base_copies[j]
+                if abs(other.y - b_y) <= line_tol and b_x0 < other.x0 < right_lim:
+                    return True
+        return False
+
     for sc in scripts_sorted:
         best_idx = -1
         best_dist = 1e9
         best_after = True
-        for i, b in enumerate(base_copies):
+
+        syb = int(sc.y // bin_h)
+        cand_after: list[int] = list(tall_bases)
+        cand_before: list[int] = list(tall_bases)
+        for nb in (syb - 1, syb, syb + 1):
+            binfo = y_bins.get(nb)
+            if binfo is None:
+                continue
+            b_idxs, b_x0s, pref_x1, max_fs = binfo
+            max_gap_bin = max(8.0, 1.35 * max_fs)
+            lo_a = bisect_left(pref_x1, sc.x0 - max_gap_bin - max_x1_growth)
+            hi_a = bisect_right(b_x0s, sc.x0)
+            if lo_a < hi_a:
+                cand_after.extend(b_idxs[lo_a:hi_a])
+            max_lead_bin = max(5.0, 0.75 * max_fs)
+            lo_l = bisect_left(b_x0s, sc.x1 - 2.0)
+            hi_l = bisect_right(b_x0s, sc.x1 + max_lead_bin)
+            if lo_l < hi_l:
+                cand_before.extend(b_idxs[lo_l:hi_l])
+
+        for i in cand_after:
+            b = base_copies[i]
             dy = sc.y - b.y
             # Superscript sits up to +0.85*fs above baseline; subscript down to -0.50*fs below
             if not (-0.50 * b.font_size <= dy <= 0.85 * b.font_size):
                 continue
-            # Prefer attaching immediately after `b` (same horizontal neighborhood, never across a column gutter!)
+            # Prefer attaching immediately after `b` (never attach to the END of a span starting to the right of `sc`!)
+            min_after_x = b.x0 + 0.5 * min(b.font_size, max(1.0, b.x1 - b.x0))
             max_gap = max(8.0, 1.35 * b.font_size)
-            if b.x0 - 2.0 <= sc.x0 <= b.x1 + max_gap:
-                # Never steal a script across an intervening baseline span on the same line
-                # (e.g. `at 2.7` followed by separate `Å` span and superscript `2` must attach `2` to `Å`, not `2.7`!)
+            if min_after_x <= sc.x0 <= b.x1 + max_gap:
+                # Never steal a script across an intervening baseline span strictly between `b` and `sc`
+                # (e.g. `at 2.7` + `Å` + `2` + `, in ...`: `Å` blocks `2.7`, while trailing `,` never blocks `Å`!)
                 line_tol = max(2.5, 0.45 * b.font_size)
-                blocked_by_intervening = any(
-                    j != i
-                    and abs(other.y - b.y) <= line_tol
-                    and b.x0 < other.x0 <= sc.x0 + 1.5
-                    for j, other in enumerate(base_copies)
-                )
-                if blocked_by_intervening:
+                if _has_intervening_baseline(i, b.y, b.x0, sc.x0, line_tol):
                     continue
                 # Penalize overshoot (`b.x1 > sc.x0`) instead of rewarding it with 0.0!
                 if sc.x0 >= b.x1:
@@ -408,8 +484,17 @@ def _attach_scripts_to_baselines(spans: list[TextSpan], body_fs: float) -> list[
                     best_dist = score
                     best_idx = i
                     best_after = True
-            elif sc.x1 <= b.x0 + 2.0 and b.x0 - sc.x1 <= max(5.0, 0.75 * b.font_size):
-                # Rare leading superscript right before a word
+
+        for i in cand_before:
+            b = base_copies[i]
+            dy = sc.y - b.y
+            if not (-0.50 * b.font_size <= dy <= 0.85 * b.font_size):
+                continue
+            if sc.x1 <= b.x0 + 2.0 and b.x0 - sc.x1 <= max(5.0, 0.75 * b.font_size):
+                # Rare leading superscript right before a word (never before closing/clause punctuation!)
+                bt_l = b.text.lstrip()
+                if bt_l and bt_l[0] in ".,;:)]?!":
+                    continue
                 horiz_d = max(0.0, b.x0 - sc.x1) + 4.0
                 score = horiz_d + 0.5 * abs(dy)
                 if score < best_dist:
@@ -435,6 +520,9 @@ def _attach_scripts_to_baselines(spans: list[TextSpan], body_fs: float) -> list[
                     # Preserve tight inline script (Mpro, Å2, Zn2+, p21Cip1)
                     b.text = b.text.rstrip() + st
                 b.x1 = max(b.x1, sc.x1)
+                growth = b.x1 - orig_x1s[best_idx]
+                if growth > max_x1_growth:
+                    max_x1_growth = growth
             else:
                 if is_raised_sup and _SUPERSCRIPT_CIT_RE.match(st):
                     b.text = f"[{st}] " + b.text.lstrip()
@@ -508,15 +596,18 @@ def _group_spans_into_rows(spans: list[TextSpan], body_fs: float) -> list[list[T
     ordered = sorted(non_empty, key=lambda s: (-s.y, s.x0))
     rows: list[list[TextSpan]] = []
     row_ys: list[float] = []
+    row_y_sums: list[float] = []
     for sp in ordered:
         tol = max(2.2, 0.42 * min(body_fs, sp.font_size))
         if rows and abs(row_ys[-1] - sp.y) <= tol:
             rows[-1].append(sp)
-            # Update running baseline average weighted lightly
-            row_ys[-1] = sum(s.y for s in rows[-1]) / len(rows[-1])
+            # O(1) running baseline average (avoids O(N^2) re-summation on dense horizontal streams)
+            row_y_sums[-1] += sp.y
+            row_ys[-1] = row_y_sums[-1] / len(rows[-1])
         else:
             rows.append([sp])
             row_ys.append(sp.y)
+            row_y_sums.append(sp.y)
     for r in rows:
         r.sort(key=lambda s: (s.x0, s.seq_idx))
         # Only clamp genuine physical overlaps (never carve artificial whitespace gaps between non-overlapping spans!)
@@ -1104,6 +1195,7 @@ def _layout_single_page(
         for r in rows
         if any(sp.x1 <= gutter_x + 1.5 for sp in r) and not any(sp.x0 < gutter_x - 1.5 and sp.x1 > gutter_x + 1.5 for sp in r)
     )
+    has_clean_left_ref = len(l_ends_all) >= 2
     left_col_x1 = l_ends_all[min(len(l_ends_all) - 1, int(0.80 * len(l_ends_all)))] if l_ends_all else gutter_x
     gutter_corridor_w = max(0.0, right_col_x0 - left_col_x1)
 
@@ -1123,6 +1215,17 @@ def _layout_single_page(
             l_x1 = max(sp.x1 for sp in left)
             row_gap = r_x0 - l_x1
             if r_x0 < right_col_x0 - 16.0 and row_gap < max(1.6 * body_fs, 0.45 * gutter_corridor_w):
+                inline_switch_in_corridor = True
+            elif (
+                has_clean_left_ref
+                and gutter_corridor_w >= 14.0
+                and row_gap < min_gap
+                and l_x1 > left_col_x1 + max(10.0, 0.55 * gutter_corridor_w)
+            ):
+                # Left span physically crossed >55% of the proven gutter corridor with near-zero gap
+                # (e.g. unmetricized full-width Abstract switching inline italic right near right_col_x0).
+                inline_switch_in_corridor = True
+            elif has_clean_left_ref and l_x1 > right_col_x0 + 4.0:
                 inline_switch_in_corridor = True
         if crossing or not clean_gap or inline_switch_in_corridor:
             row_tags.append(("full", r, [], []))

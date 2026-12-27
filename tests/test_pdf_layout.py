@@ -463,3 +463,115 @@ def test_large_bt_stream_linear_time_no_quadratic_slicing():
     elapsed = time.perf_counter() - t0
     assert ext.status == "ok" and "Token4999" in ext.pages[0]
     assert elapsed < 2.0, f"Large BT stream took {elapsed:.2f}s (possible O(N^2) regression)"
+
+
+def test_r3_p0_superscript_2_before_tight_comma_clause_stays_area(egfr: StudioEngine):
+    """R3 P0 regression: a tightly kerned comma/period clause immediately to the right of superscript `2`
+    (`2.7 Å², in the hinge pocket.`) must NOT block `Å` from attaching `2` or turn area `2.7 Å²`
+    into a false `2.7 Å` confirmed distance with trailing `[2]`."""
+    s_v1 = (
+        b"BT /F1 10 Tf 1 0 0 1 54 700 Tm (Met769 forms a hydrogen bond with erlotinib at 2.7) Tj ET\n"
+        b"BT /F2 10 Tf 1 0 0 1 286 700 Tm (\\305) Tj ET\n"
+        b"BT /F1 6.0 Tf 1 0 0 1 292.0 703.5 Tm (2) Tj ET\n"
+        b"BT /F1 10 Tf 1 0 0 1 293.2 700 Tm (, in the hinge pocket of the crystal.) Tj ET\n"
+    )
+    pdf = _build_pdf([s_v1])
+    ext = extract_pdf_text(pdf, fallback_title="AreaCommaSuperscript")
+    assert ext.status == "ok"
+    assert "Å2," in ext.pages[0] and "[2]" not in ext.pages[0], ext.pages[0]
+
+    res = egfr.analyze_paper_pdf(pdf, filename="area_comma_superscript.pdf")
+    assert res["summary"]["claims_confirmed_with_distance"] == 0, res["claims"]
+    assert res["summary"]["claims_confirmed_kind_only"] == 0, res["claims"]
+    assert res["claims"] and res["claims"][0]["verdict"] == "not_checked", res["claims"]
+
+    # Variant B: tightly kerned period immediately after superscript `2` (`2.7 Å².`)
+    s_v2 = (
+        b"BT /F1 10 Tf 1 0 0 1 54 700 Tm (Met769 forms a hydrogen bond with erlotinib at 2.7) Tj ET\n"
+        b"BT /F2 10 Tf 1 0 0 1 286 700 Tm (\\305) Tj ET\n"
+        b"BT /F1 6.0 Tf 1 0 0 1 292.0 703.5 Tm (2) Tj ET\n"
+        b"BT /F1 10 Tf 1 0 0 1 293.0 700 Tm (. Further analysis confirmed the fold.) Tj ET\n"
+    )
+    pdf_v2 = _build_pdf([s_v2])
+    ext_v2 = extract_pdf_text(pdf_v2, fallback_title="AreaPeriodSuperscript")
+    assert ext_v2.status == "ok" and "Å2." in ext_v2.pages[0] and "[2]" not in ext_v2.pages[0], ext_v2.pages[0]
+    res_v2 = egfr.analyze_paper_pdf(pdf_v2, filename="area_period_superscript.pdf")
+    assert res_v2["summary"]["claims_confirmed_with_distance"] == 0, res_v2["claims"]
+    assert res_v2["summary"]["claims_confirmed_kind_only"] == 0, res_v2["claims"]
+
+
+def test_r3_p1_zero_gap_abstract_inline_italic_near_right_col_margin(egfr: StudioEngine):
+    """R3 P1 regression: a full-width Abstract line whose unmetricized inline italic switch sits at x=318
+    (just left of right_col_x0=320 with ~0 pt physical gap and well past left_col_x1≈265) must stay
+    full-width and must NOT be torn into fake left/right columns."""
+    ops = [
+        "BT /F1 10 Tf 1 0 0 1 54 750 Tm (Abstract) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 734 Tm (Here we report the high-resolution crystal structure of human EGFR ) Tj "
+        "/F2 9.5 Tf 1 0 0 1 318 734 Tm (in vitro) Tj "
+        "/F1 9.5 Tf 1 0 0 1 352 734 Tm ( bound to erlotinib.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 720 Tm (Biochemical assays demonstrate potent kinase inhibition across all ) Tj "
+        "/F2 9.5 Tf 1 0 0 1 318 720 Tm (de novo) Tj "
+        "/F1 9.5 Tf 1 0 0 1 355 720 Tm ( mutant variants.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 706 Tm (Structural analysis shows that hinge residue Met769 directly forms ) Tj "
+        "/F2 9.5 Tf 1 0 0 1 318 706 Tm (strong) Tj "
+        "/F1 9.5 Tf 1 0 0 1 348 706 Tm ( hydrogen bonds with erlotinib at 2.70 angstrom.) Tj ET",
+        # 2-column Results below (left x=54..~265, right x=320..~520)
+        "BT /F1 9.5 Tf 1 0 0 1 54 660 Tm (Results) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 646 Tm (The quinazoline core sits in the cleft) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 632 Tm (surrounded by hydrophobic side chains.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 618 Tm (Backbone atoms align tightly across all) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 54 604 Tm (crystallographic chains in the lattice.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 320 660 Tm (Additionally, Thr766 forms a water bridge) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 320 646 Tm (with erlotinib at 2.78 angstrom.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 320 632 Tm (Water density is unambiguous in maps.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 320 618 Tm (No alternate conformers were modeled.) Tj ET",
+        "BT /F1 9.5 Tf 1 0 0 1 320 604 Tm (This explains gatekeeper sensitivity.) Tj ET",
+    ]
+    pdf = _build_pdf(["\n".join(ops).encode("ascii")])
+    ext = extract_pdf_text(pdf, fallback_title="ZeroGapAbstractItalic")
+    assert ext.status == "ok"
+    txt = ext.pages[0]
+
+    assert txt.index("human EGFR in vitro bound to erlotinib.") < txt.index("Results"), txt
+    assert txt.index("Met769 directly forms strong hydrogen bonds with erlotinib at 2.70 angstrom.") < txt.index("Results"), txt
+
+    res = egfr.analyze_paper_pdf(pdf, filename="zero_gap_abstract_italic.pdf")
+    assert res["summary"]["claims_confirmed_with_distance"] == 2, res["claims"]
+
+
+def test_r3_p1_horizontal_large_bt_stream_and_dense_scripts_linear_time():
+    """R3 P1 perf regression:
+    1) Horizontal single-BT stream (25k / 50k spans on one Y row -> 341 KB / 683 KB) must run in linear time
+       (no O(N^2) row Y re-summing).
+    2) Dense superscripts + baselines on one page must run in near-linear time (no O(S*B^2) nested scan)."""
+    import time
+
+    def _run_horiz(n: int) -> float:
+        stream = b"BT /F1 10 Tf " + (b"1 0 Td (a) Tj " * n) + b"ET"
+        pdf = _build_pdf([stream])
+        t0 = time.perf_counter()
+        ext = extract_pdf_text(pdf, fallback_title=f"Horiz{n}")
+        elapsed = time.perf_counter() - t0
+        assert ext.status == "ok"
+        return elapsed
+
+    t25 = _run_horiz(25_000)
+    t50 = _run_horiz(50_000)
+    assert t50 < 6.0, f"50k horizontal single-BT stream took {t50:.2f}s (25k took {t25:.2f}s; O(N^2) hotspot)"
+    assert t50 / max(t25, 0.05) < 3.0, f"Non-linear scaling: t25={t25:.2f}s, t50={t50:.2f}s"
+
+    # Dense scripts + baselines stress test (800 baselines + 400 superscripts on 40 lines)
+    ops: list[str] = []
+    for row_idx in range(40):
+        y = 750 - row_idx * 14
+        for col_idx in range(20):
+            x = 50 + col_idx * 24
+            ops.append(f"BT /F1 10 Tf 1 0 0 1 {x} {y} Tm (w{col_idx}) Tj ET")
+            if col_idx % 2 == 0:
+                ops.append(f"BT /F1 6 Tf 1 0 0 1 {x + 14} {y + 3.5} Tm ({col_idx}) Tj ET")
+    pdf_scripts = _build_pdf(["\n".join(ops).encode("ascii")])
+    t0 = time.perf_counter()
+    ext_s = extract_pdf_text(pdf_scripts, fallback_title="DenseScripts")
+    elapsed_s = time.perf_counter() - t0
+    assert ext_s.status == "ok"
+    assert elapsed_s < 1.0, f"Dense scripts (800 baselines x 400 scripts) took {elapsed_s:.2f}s (O(S*B^2) hotspot)"
