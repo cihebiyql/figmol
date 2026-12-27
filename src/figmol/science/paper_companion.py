@@ -8,6 +8,7 @@ Uploaded PDFs are processed strictly in memory and never persisted to disk.
 from __future__ import annotations
 
 import base64
+import math
 import re
 import unicodedata
 import zlib
@@ -27,6 +28,13 @@ from figmol.science.paper_claims import (
     mentions_contact,
     segment_pages,
     split_assertions,
+)
+from figmol.science.pdf_layout import (
+    FontMetrics,
+    PageLayoutInput,
+    TextSpan,
+    estimate_text_width_em,
+    reconstruct_document_pages,
 )
 from figmol.science.structure import CanonicalComplex
 from figmol.spec.models import InteractionRuleSpec
@@ -316,99 +324,24 @@ def _unescape_pdf_string(s: bytes) -> bytes:
 
 
 def _reorder_multicolumn_spans(spans: list[tuple[float, float, float, str]]) -> str:
-    """Reconstruct natural reading order for both single-column and 2-column academic journal PDFs.
-
-    Each span is `(x, y, font_size, text)` in PDF user space (y increases upward).
-    Detects a genuine central column gutter when substantial text sits cleanly on both left and right halves
-    and reads: Top Full-Width Banner -> Left Column (top-to-bottom) -> Right Column (top-to-bottom) -> Bottom Footer.
-    """
-    non_empty = [(x, y, fs, s.strip()) for x, y, fs, s in spans if s.strip()]
-    if not non_empty:
-        return ""
-
-    def _assemble_lines(items: list[tuple[float, float, float, str]]) -> str:
-        if not items:
-            return ""
-        # Group into visual lines by Y-proximity (tolerance ~0.45 * median font size), sorted top-to-bottom then left-to-right
-        ordered = sorted(items, key=lambda t: (-t[1], t[0]))
-        lines: list[list[tuple[float, float, float, str]]] = []
-        for sp in ordered:
-            tol = max(2.5, 0.45 * sp[2])
-            if lines and abs(lines[-1][0][1] - sp[1]) <= tol:
-                lines[-1].append(sp)
-            else:
-                lines.append([sp])
-        out_lines: list[str] = []
-        prev_y: float | None = None
-        for ln in lines:
-            ln.sort(key=lambda t: t[0])
-            line_y = ln[0][1]
-            line_fs = max(6.0, ln[0][2])
-            if prev_y is not None and (prev_y - line_y) > 1.85 * line_fs:
-                out_lines.append("")
-            out_lines.append(" ".join(t[3] for t in ln))
-            prev_y = line_y
-        return "\n".join(out_lines)
-
-    # Check whether spans carry genuine 2D positioning (at least 6 spans spanning >200 pt horizontally)
-    xs = [t[0] for t in non_empty]
-    min_x, max_x = min(xs), max(xs)
-    x_span = max_x - min_x
-    if len(non_empty) < 6 or x_span < 180.0:
-        return _assemble_lines(non_empty)
-
-    # Reject tabular/multi-column-figure layouts with >= 3 distinct stable X-start columns (keep tables row-major!)
-    x_clusters: list[list[float]] = []
-    for xv in sorted(xs):
-        placed_c = False
-        for cl in x_clusters:
-            if abs(cl[0] - xv) <= 22.0:
-                cl.append(xv)
-                placed_c = True
-                break
-        if not placed_c:
-            x_clusters.append([xv])
-    major_x_clusters = [cl for cl in x_clusters if len(cl) >= 2]
-    if len(major_x_clusters) >= 3:
-        return _assemble_lines(non_empty)
-
-    # Detect genuine 2-column prose: two dominant column-start clusters on left (<45%) and right (>48%) of page width
-    mid_x = min_x + 0.48 * x_span
-    left_starts = [t for t in non_empty if t[0] < min_x + 0.42 * x_span]
-    right_starts = [t for t in non_empty if t[0] >= mid_x]
-    if len(left_starts) < 3 or len(right_starts) < 3:
-        return _assemble_lines(non_empty)
-
-    # Require average words/span >= 3 in BOTH halves so short figure callouts / numeric table cells never trigger column split
-    right_words = sum(len(t[3].split()) for t in right_starts)
-    left_words = sum(len(t[3].split()) for t in left_starts)
-    if right_words < 9 or left_words < 9 or (right_words / len(right_starts)) < 2.2 or (left_words / len(left_starts)) < 2.2:
-        return _assemble_lines(non_empty)
-
-    # Estimate right-column left margin (20th percentile of right_starts X)
-    r_xs = sorted(t[0] for t in right_starts)
-    right_col_x = r_xs[max(0, len(r_xs) // 5)]
-    gutter_x = 0.5 * ((min_x + 0.42 * x_span) + right_col_x)
-    ly_min, ly_max = min(t[1] for t in left_starts), max(t[1] for t in left_starts)
-    ry_min, ry_max = min(t[1] for t in right_starts), max(t[1] for t in right_starts)
-    y_overlap = min(ly_max, ry_max) - max(ly_min, ry_min)
-    if y_overlap < 24.0:
-        return _assemble_lines(non_empty)
-
-    # Use outermost column Y bounds (never kick uneven left/right continuation lines into bottom footer!)
-    # Only promote spans clearly above the right column AND larger font (title/header) as top banner.
-    top_banner = [t for t in non_empty if t[1] > ry_max + 18.0 and (t[2] >= 11.5 or t[1] > max(ly_max, ry_max) - 4.0)]
-    top_set = {id(t) for t in top_banner}
-    body = [t for t in non_empty if id(t) not in top_set]
-    left_col = [t for t in body if t[0] < gutter_x]
-    right_col = [t for t in body if t[0] >= gutter_x]
-
-    parts = [
-        _assemble_lines(top_banner),
-        _assemble_lines(left_col),
-        _assemble_lines(right_col),
+    """Reconstruct natural reading order for single-column, 2-column, and mixed-layout PDFs."""
+    text_spans = [
+        TextSpan(
+            x0=x,
+            x1=x + estimate_text_width_em(s) * max(4.0, fs),
+            y=y,
+            font_size=max(4.0, fs),
+            text=s,
+            rotated=False,
+            positioned=True,
+            seq_idx=idx,
+        )
+        for idx, (x, y, fs, s) in enumerate(spans)
+        if s.strip()
     ]
-    return "\n\n".join(p for p in parts if p.strip())
+    if not text_spans:
+        return ""
+    return reconstruct_document_pages([PageLayoutInput(page_no=1, spans=text_spans)])[0]
 
 
 def _ctm_mul(
@@ -579,57 +512,187 @@ def _extract_balanced_pdf_dict(body: bytes, key: bytes) -> bytes | None:
     return body[start:]
 
 
-def _extract_text_from_content_stream(
+_FontEntry = tuple[dict[bytes, str], dict[int, str], FontMetrics]
+_DEFAULT_METRICS = FontMetrics()
+_IDENTITY_MATRIX: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _extract_pdf_array(body: bytes, key: bytes, objects: dict[int, bytes]) -> bytes | None:
+    """Resolve either an inline `key [...]` or indirect `key N 0 R` PDF array."""
+    m_ref = re.search(re.escape(key) + rb"\s+(\d+)\s+\d+\s+R\b", body)
+    src = body
+    start = -1
+    if m_ref:
+        oid = int(m_ref.group(1))
+        if oid not in objects:
+            return None
+        src = objects[oid]
+        start = src.find(b"[")
+    else:
+        m_arr = re.search(re.escape(key) + rb"\s*\[", body)
+        if m_arr:
+            start = m_arr.end() - 1
+    if start < 0:
+        return None
+    depth = 0
+    i = start
+    n = len(src)
+    while i < n:
+        b = src[i]
+        if b == 0x5B:  # [
+            depth += 1
+        elif b == 0x5D:  # ]
+            depth -= 1
+            if depth == 0:
+                return src[start + 1 : i]
+        i += 1
+    return None
+
+
+def _parse_font_metrics(body: bytes, objects: dict[int, bytes], cmap: dict[bytes, str]) -> FontMetrics:
+    """Parse PDF /Widths (simple font) or CIDFont /W & /DW (Type0 font) for exact span width computation."""
+    scale = 0.001
+    fm_m = re.search(rb"/FontMatrix\s*\[\s*([+-]?(?:\d+\.?\d*|\.\d+))", body)
+    if fm_m:
+        try:
+            s_val = abs(float(fm_m.group(1)))
+            if 1e-5 <= s_val <= 1.0:
+                scale = s_val
+        except ValueError:
+            pass
+
+    is_type0 = b"/Subtype /Type0" in body or b"/Subtype/Type0" in body or b"/DescendantFonts" in body
+    if is_type0:
+        two_byte = (
+            b"/Identity-H" in body
+            or b"/Identity-V" in body
+            or any(len(k) == 2 for k in cmap)
+        )
+        desc_body = body
+        df_arr = _extract_pdf_array(body, b"/DescendantFonts", objects)
+        if df_arr:
+            m_cid = re.search(rb"(\d+)\s+\d+\s+R", df_arr)
+            if m_cid and int(m_cid.group(1)) in objects:
+                desc_body = objects[int(m_cid.group(1))]
+        dw = 1000.0
+        dw_m = re.search(rb"/DW\s+([+-]?(?:\d+\.?\d*|\.\d+))", desc_body)
+        if dw_m:
+            try:
+                dw = abs(float(dw_m.group(1)))
+            except ValueError:
+                pass
+        w_map: dict[int, float] = {}
+        w_arr = _extract_pdf_array(desc_body, b"/W", objects)
+        if w_arr:
+            toks = re.findall(rb"\[|\]|[+-]?(?:\d+\.?\d*|\.\d+)", w_arr)
+            ti = 0
+            nt = len(toks)
+            while ti < nt and len(w_map) < 16384:
+                if toks[ti] in (b"[", b"]"):
+                    ti += 1
+                    continue
+                try:
+                    c_start = int(float(toks[ti]))
+                except ValueError:
+                    ti += 1
+                    continue
+                ti += 1
+                if ti >= nt:
+                    break
+                if toks[ti] == b"[":
+                    ti += 1
+                    off = 0
+                    while ti < nt and toks[ti] != b"]":
+                        try:
+                            w_map[c_start + off] = float(toks[ti])
+                        except ValueError:
+                            pass
+                        off += 1
+                        ti += 1
+                    if ti < nt and toks[ti] == b"]":
+                        ti += 1
+                elif ti + 1 < nt and toks[ti] not in (b"[", b"]") and toks[ti + 1] not in (b"[", b"]"):
+                    try:
+                        c_end = int(float(toks[ti]))
+                        w_val = float(toks[ti + 1])
+                        for cid in range(c_start, min(c_end + 1, c_start + 2048)):
+                            w_map[cid] = w_val
+                    except ValueError:
+                        pass
+                    ti += 2
+                else:
+                    ti += 1
+        return FontMetrics(widths=w_map, default_width=dw if (w_map or dw_m) else 0.0, two_byte=two_byte, scale=scale)
+
+    # Simple font (/Type1, /TrueType, /Type3)
+    w_simple: dict[int, float] = {}
+    fc_m = re.search(rb"/FirstChar\s+(\d+)", body)
+    first_char = int(fc_m.group(1)) if fc_m else 0
+    w_arr = _extract_pdf_array(body, b"/Widths", objects)
+    if w_arr:
+        for off, num_b in enumerate(re.findall(rb"[+-]?(?:\d+\.?\d*|\.\d+)", w_arr)[:512]):
+            try:
+                w_simple[first_char + off] = float(num_b)
+            except ValueError:
+                pass
+    missing_w = 0.0
+    mw_m = re.search(rb"/MissingWidth\s+([+-]?(?:\d+\.?\d*|\.\d+))", body)
+    if not mw_m:
+        fd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+\d+\s+R", body)
+        if fd_m and int(fd_m.group(1)) in objects:
+            mw_m = re.search(rb"/MissingWidth\s+([+-]?(?:\d+\.?\d*|\.\d+))", objects[int(fd_m.group(1))])
+    if mw_m:
+        try:
+            missing_w = abs(float(mw_m.group(1)))
+        except ValueError:
+            pass
+    return FontMetrics(widths=w_simple, default_width=missing_w, two_byte=False, scale=scale)
+
+
+def _parse_page_box(body: bytes, key: bytes) -> tuple[float, float, float, float] | None:
+    m = re.search(
+        re.escape(key)
+        + rb"\s*\[\s*([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*\]",
+        body,
+    )
+    if not m:
+        return None
+    x0, y0, x1, y1 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _extract_spans_from_content_stream(
     stream: bytes,
-    font_cmaps: dict[str, tuple[dict[bytes, str], dict[int, str]]],
+    font_cmaps: dict[str, _FontEntry],
     fallback_cmap: dict[bytes, str],
     *,
     xobject_map: dict[str, int] | None = None,
-    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] | None = None,
+    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, _FontEntry], dict[str, int]]] | None = None,
     budget: list[int] | None = None,
-) -> str:
-    """Coordinate-aware PDF content stream extractor with full 6-param CTM, nested Form XObject (`Do`) expansion & 2-column reordering."""
-    spans: list[tuple[float, float, float, str]] = []
-    positioned_count = 0
-    unpositioned_count = 0
+) -> list[TextSpan]:
+    """Coordinate-aware PDF content stream extractor with full 6-param CTM, Tm/Tlm, font widths & nested Form XObject (`Do`) expansion."""
+    spans: list[TextSpan] = []
     seq_y = 10000.0
+    seq_counter = 0
     expansions = [0]
     eff_budget = budget if budget is not None else [MAX_TOTAL_DECOMPRESSED]
 
-    def _flush_buf(
-        buf: list[str],
-        bx: float,
-        by: float,
-        has_pos: bool,
-        ctm: tuple[float, float, float, float, float, float],
-        fs: float,
-    ) -> None:
-        nonlocal seq_y, positioned_count, unpositioned_count
-        if buf:
-            txt = "".join(buf)
-            if txt.strip():
-                a_c, b_c, c_c, d_c, e_c, f_c = ctm
-                if has_pos:
-                    ux = a_c * bx + c_c * by + e_c
-                    uy = b_c * bx + d_c * by + f_c
-                    positioned_count += 1
-                else:
-                    ux, uy = 0.0, seq_y
-                    seq_y -= max(10.0, fs * 1.2)
-                    unpositioned_count += 1
-                spans.append((ux, uy, fs, txt))
-            buf.clear()
-
     def _walk_stream(
         cur_stream: bytes,
-        cur_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]],
+        cur_fonts: dict[str, _FontEntry],
         cur_xobjs: dict[str, int],
         init_ctm: tuple[float, float, float, float, float, float],
         active_forms: frozenset[int],
         depth: int,
     ) -> None:
+        nonlocal seq_y, seq_counter
         cur_font = ""
         cur_size = 10.0
+        leading = 0.0
+        char_space = 0.0
+        word_space = 0.0
+        h_scale = 1.0
+        rise = 0.0
         ctm_stack: list[tuple[float, float, float, float, float, float]] = [init_ctm]
 
         def _apply_gfx(raw_gfx: bytes) -> None:
@@ -680,12 +743,199 @@ def _extract_text_from_content_stream(
                         depth + 1,
                     )
 
+        def _exec_bt_tokens(
+            tokens: list[tuple[str, Any]],
+            cur_ctm: tuple[float, float, float, float, float, float],
+        ) -> None:
+            nonlocal seq_y, seq_counter, cur_font, cur_size, leading, char_space, word_space, h_scale, rise
+            # Per ISO 32000-1 §9.4.1, Tm and Tlm reset to identity at each BT
+            ctm_translated = cur_ctm != _IDENTITY_MATRIX
+            tm = _IDENTITY_MATRIX
+            tlm = _IDENTITY_MATRIX
+            blk_has_pos = ctm_translated
+            cur_buf: list[str] = []
+            cur_adv_ts = 0.0
+            span_start_tm = _IDENTITY_MATRIX
+            span_has_pos = ctm_translated
+            span_fs_ts = cur_size
+            span_rise_ts = rise
+            span_exact_w = True
+
+            def _emit_span() -> None:
+                nonlocal seq_y, seq_counter, cur_adv_ts, span_exact_w
+                if not cur_buf:
+                    return
+                txt = "".join(cur_buf)
+                cur_buf.clear()
+                adv = cur_adv_ts
+                cur_adv_ts = 0.0
+                ex_w = span_exact_w
+                span_exact_w = True
+                if not txt.strip():
+                    return
+                trm = _ctm_mul(cur_ctm, span_start_tm)
+                fs_y = span_fs_ts * math.hypot(trm[2], trm[3])
+                fs_x = span_fs_ts * math.hypot(trm[0], trm[1])
+                eff_fs = max(1.0, fs_y if fs_y > 0.1 else fs_x)
+                rotated = (trm[0] < -1e-6) or (abs(trm[1]) > 0.35 * max(1e-6, abs(trm[0])))
+                if span_has_pos:
+                    ux0 = trm[4] + trm[2] * span_rise_ts
+                    uy0 = trm[5] + trm[3] * span_rise_ts
+                    ux1 = trm[0] * adv + trm[4] + trm[2] * span_rise_ts
+                    x0, x1 = (ux0, ux1) if ux0 <= ux1 else (ux1, ux0)
+                    if x1 <= x0:
+                        x1 = x0 + estimate_text_width_em(txt) * eff_fs
+                        ex_w = False
+                    uy = uy0
+                else:
+                    x0 = 0.0
+                    x1 = estimate_text_width_em(txt) * eff_fs
+                    ex_w = False
+                    uy = seq_y
+                    seq_y -= max(10.0, eff_fs * 1.2)
+                seq_counter += 1
+                spans.append(
+                    TextSpan(
+                        x0=x0,
+                        x1=x1,
+                        y=uy,
+                        font_size=eff_fs,
+                        text=txt,
+                        rotated=rotated,
+                        positioned=span_has_pos,
+                        seq_idx=seq_counter,
+                        exact_width=ex_w,
+                    )
+                )
+
+            def _append_str(
+                raw_b: bytes,
+                cmap: dict[bytes, str],
+                diffs: dict[int, str],
+                metrics: FontMetrics,
+                *,
+                tc_cancels_in_tj: bool = False,
+            ) -> None:
+                nonlocal tm, cur_adv_ts, span_start_tm, span_has_pos, span_fs_ts, span_rise_ts, span_exact_w
+                s_dec = _decode_pdf_literal(raw_b, cmap, diffs)
+                if not s_dec:
+                    return
+                adv_em = metrics.advance_em(raw_b, s_dec)
+                n_chars = len(s_dec)
+                n_spaces = raw_b.count(0x20) if not metrics.two_byte else s_dec.count(" ")
+                adv_ts = (adv_em * cur_size + n_chars * char_space + n_spaces * word_space) * h_scale
+                if adv_ts < 0.0:
+                    adv_ts = 0.0
+                # Some PDF generators (Nature/InDesign) encode word spaces via large positive Tc (>=0.15 em)
+                # inside short 2-char boundary strings `(ca)`, `(do)`, `(ft)` in a TJ array that cancels Tc
+                # with large positive adjustments inside words.
+                if tc_cancels_in_tj and cur_size > 1e-4 and (char_space / cur_size) >= 0.15 and len(s_dec) == 2 and " " not in s_dec:
+                    s_out = s_dec[0] + " " + s_dec[1]
+                else:
+                    s_out = s_dec
+                if not cur_buf:
+                    span_start_tm = tm
+                    span_has_pos = blk_has_pos
+                    span_fs_ts = cur_size
+                    span_rise_ts = rise
+                    span_exact_w = metrics.has_metrics
+                    cur_adv_ts = 0.0
+                else:
+                    span_exact_w = span_exact_w and metrics.has_metrics
+                cur_buf.append(s_out)
+                cur_adv_ts += adv_ts
+                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, adv_ts, 0.0))
+
+            stack: list[tuple[str, Any]] = []
+            for kind, val in tokens:
+                if kind != "op":
+                    stack.append((kind, val))
+                    continue
+                cmap, diffs, metrics = cur_fonts.get(cur_font, (fallback_cmap, {}, _DEFAULT_METRICS))
+                if val == "Tf" and len(stack) >= 2:
+                    _emit_span()
+                    if stack[-2][0] == "name":
+                        cur_font = str(stack[-2][1])
+                    if stack[-1][0] == "num":
+                        f_sz = abs(float(stack[-1][1]))
+                        cur_size = f_sz if f_sz > 1e-4 else 1.0
+                elif val == "Tc" and stack and stack[-1][0] == "num":
+                    char_space = float(stack[-1][1])
+                elif val == "Tw" and stack and stack[-1][0] == "num":
+                    word_space = float(stack[-1][1])
+                elif val == "Tz" and stack and stack[-1][0] == "num":
+                    tz = float(stack[-1][1])
+                    h_scale = (tz / 100.0) if abs(tz) > 1e-4 else 1.0
+                elif val == "Ts" and stack and stack[-1][0] == "num":
+                    _emit_span()
+                    rise = float(stack[-1][1])
+                elif val == "TL" and stack and stack[-1][0] == "num":
+                    leading = abs(float(stack[-1][1]))
+                elif val == "Tm" and len(stack) >= 6:
+                    _emit_span()
+                    if all(stack[-k][0] == "num" for k in range(1, 7)):
+                        tm = (
+                            float(stack[-6][1]),
+                            float(stack[-5][1]),
+                            float(stack[-4][1]),
+                            float(stack[-3][1]),
+                            float(stack[-2][1]),
+                            float(stack[-1][1]),
+                        )
+                        tlm = tm
+                        blk_has_pos = True
+                elif val in ("Td", "TD") and len(stack) >= 2:
+                    dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
+                    dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
+                    if val == "TD":
+                        leading = abs(dy)
+                    _emit_span()
+                    tlm = _ctm_mul(tlm, (1.0, 0.0, 0.0, 1.0, dx, dy))
+                    tm = tlm
+                    blk_has_pos = True
+                elif val in ("T*", "'", '"'):
+                    _emit_span()
+                    if val == '"' and len(stack) >= 3:
+                        if stack[-3][0] == "num":
+                            word_space = float(stack[-3][1])
+                        if stack[-2][0] == "num":
+                            char_space = float(stack[-2][1])
+                    eff_lead = leading if leading > 1e-4 else 1.2 * cur_size
+                    tlm = _ctm_mul(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -eff_lead))
+                    tm = tlm
+                    if val in ("'", '"') and stack and stack[-1][0] == "str":
+                        _append_str(stack[-1][1], cmap, diffs, metrics)
+                elif val == "Tj" and stack and stack[-1][0] == "str":
+                    _append_str(stack[-1][1], cmap, diffs, metrics)
+                elif val == "TJ" and stack and stack[-1][0] == "arr":
+                    tc_em = (char_space / cur_size) if cur_size > 1e-4 else 0.0
+                    arr_items_cur = stack[-1][1]
+                    has_tc_cancel = tc_em >= 0.15 and any(ak == "num" and float(av) >= 140.0 for ak, av in arr_items_cur)
+                    for ak, av in arr_items_cur:
+                        if ak == "str":
+                            _append_str(av, cmap, diffs, metrics, tc_cancels_in_tj=has_tc_cancel)
+                        elif ak == "num":
+                            adj = float(av)
+                            delta_ts = (-adj / 1000.0) * cur_size * h_scale
+                            net_gap_em = tc_em - (adj / 1000.0)
+                            if net_gap_em >= 1.30:
+                                # Huge horizontal jump (>1.3 em): split into separate spans so cross-column TJ jumps never merge!
+                                _emit_span()
+                                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, delta_ts, 0.0))
+                            else:
+                                if net_gap_em >= 0.125 and cur_buf and not cur_buf[-1].endswith(" "):
+                                    cur_buf.append(" ")
+                                if cur_buf:
+                                    cur_adv_ts += delta_ts
+                                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, delta_ts, 0.0))
+                stack.clear()
+            _emit_span()
+
         bt_blocks, trailing_gfx = _split_stream_bt_blocks(cur_stream)
         for gfx_before, bt_blk in bt_blocks:
             if gfx_before:
                 _apply_gfx(gfx_before)
             cur_ctm = ctm_stack[-1]
-            ctm_translated = cur_ctm != (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
             i = 0
             n = len(bt_blk)
             tokens: list[tuple[str, Any]] = []
@@ -786,84 +1036,38 @@ def _extract_text_from_content_stream(
                             i += m_op.end()
                         else:
                             i += 1
-
-            # Text state within this BT..ET block
-            tx, ty = 0.0, 0.0
-            leading = 12.0
-            blk_has_pos = ctm_translated
-            cur_buf: list[str] = []
-            buf_x, buf_y = 0.0, (0.0 if ctm_translated else seq_y)
-
-            stack: list[tuple[str, Any]] = []
-            for kind, val in tokens:
-                if kind != "op":
-                    stack.append((kind, val))
-                    continue
-                cmap, diffs = cur_fonts.get(cur_font, (fallback_cmap, {}))
-                if val == "Tf" and len(stack) >= 2:
-                    if stack[-2][0] == "name":
-                        cur_font = str(stack[-2][1])
-                    if stack[-1][0] == "num":
-                        cur_size = max(4.0, abs(float(stack[-1][1])))
-                elif val == "TL" and stack and stack[-1][0] == "num":
-                    leading = abs(float(stack[-1][1])) or 12.0
-                elif val == "Tm" and len(stack) >= 6:
-                    _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                    tx = float(stack[-2][1]) if stack[-2][0] == "num" else tx
-                    ty = float(stack[-1][1]) if stack[-1][0] == "num" else ty
-                    blk_has_pos = True
-                    buf_x, buf_y = tx, ty
-                elif val in ("Td", "TD") and len(stack) >= 2:
-                    dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
-                    dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
-                    if val == "TD":
-                        leading = abs(dy) or leading
-                    if abs(dy) > 0.35 * cur_size or abs(dx) > 4.0 * cur_size:
-                        _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                        tx += dx
-                        ty += dy
-                        blk_has_pos = True
-                        buf_x, buf_y = tx, ty
-                    else:
-                        if abs(dx) > 0.25 * cur_size and cur_buf:
-                            cur_buf.append(" ")
-                        tx += dx
-                        ty += dy
-                elif val in ("T*", "'", '"'):
-                    _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                    ty -= leading
-                    buf_x, buf_y = tx, ty
-                    if val in ("'", '"') and stack and stack[-1][0] == "str":
-                        cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-                elif val == "Tj" and stack and stack[-1][0] == "str":
-                    if not cur_buf:
-                        buf_x, buf_y = tx, ty
-                    cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-                elif val == "TJ" and stack and stack[-1][0] == "arr":
-                    if not cur_buf:
-                        buf_x, buf_y = tx, ty
-                    for ak, av in stack[-1][1]:
-                        if ak == "str":
-                            cur_buf.append(_decode_pdf_literal(av, cmap, diffs))
-                        elif ak == "num" and float(av) < -120.0:
-                            cur_buf.append(" ")
-                stack.clear()
-            _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+            _exec_bt_tokens(tokens, cur_ctm)
 
         # Always process trailing graphics ops after the final BT..ET (handles pages whose text lives strictly inside `/Fm Do`!)
         if trailing_gfx:
             _apply_gfx(trailing_gfx)
 
-    _walk_stream(stream, font_cmaps, xobject_map or {}, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), frozenset(), 0)
+    _walk_stream(stream, font_cmaps, xobject_map or {}, _IDENTITY_MATRIX, frozenset(), 0)
+    return spans
 
-    # Only invoke 2D coordinate reordering when ALL spans have explicit coordinates (never mix unpositioned x=0 spans!)
-    raw_txt = _reorder_multicolumn_spans(spans) if (positioned_count > 0 and unpositioned_count == 0) else "\n".join(s[3] for s in spans)
-    # Normalize ligatures, soft-hyphen line breaks, Angstrom sign, and whitespace
-    raw_txt = raw_txt.replace("\ufb01", "fi").replace("\ufb02", "fl").replace("\ufb00", "ff").replace("\u212b", "Å")
-    raw_txt = re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z0-9])", r"\1\2", raw_txt)
-    raw_txt = re.sub(r"[ \t]+", " ", raw_txt)
-    raw_txt = re.sub(r"\n{3,}", "\n\n", raw_txt)
-    return raw_txt.strip()
+
+def _extract_text_from_content_stream(
+    stream: bytes,
+    font_cmaps: dict[str, _FontEntry],
+    fallback_cmap: dict[bytes, str],
+    *,
+    xobject_map: dict[str, int] | None = None,
+    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, _FontEntry], dict[str, int]]] | None = None,
+    budget: list[int] | None = None,
+    page_box: tuple[float, float, float, float] | None = None,
+) -> str:
+    """Single-page wrapper over coordinate-aware span extraction & layout reconstruction."""
+    spans = _extract_spans_from_content_stream(
+        stream,
+        font_cmaps,
+        fallback_cmap,
+        xobject_map=xobject_map,
+        form_registry=form_registry,
+        budget=budget,
+    )
+    if not spans:
+        return ""
+    return reconstruct_document_pages([PageLayoutInput(page_no=1, spans=spans, page_box=page_box)])[0]
 
 
 _OBJ_START_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+\d+\s+obj(?=[\s<\[\(/])")
@@ -1016,8 +1220,8 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
         if len(cand_t) >= 4 and sum(c.isalnum() for c in cand_t) / len(cand_t) > 0.5:
             title = cand_t
 
-    # Build font CMap + Differences table for every /Font object
-    font_obj_map: dict[int, tuple[dict[bytes, str], dict[int, str]]] = {}
+    # Build font CMap + Differences + glyph width metrics for every /Font object
+    font_obj_map: dict[int, _FontEntry] = {}
     merged_cmap: dict[bytes, str] = {}
     for oid, body in objects.items():
         if b"/Type /Font" not in body and b"/Type/Font" not in body and b"/ToUnicode" not in body:
@@ -1035,11 +1239,12 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
         enc_m = re.search(rb"/Encoding\s+(\d+)\s+\d+\s+R", body)
         if enc_m and int(enc_m.group(1)) in objects:
             diffs.update(_parse_differences_encoding(objects[int(enc_m.group(1))]))
-        font_obj_map[oid] = (cmap, diffs)
+        metrics = _parse_font_metrics(body, objects, cmap)
+        font_obj_map[oid] = (cmap, diffs, metrics)
 
-    def _collect_font_names(root_body: bytes) -> dict[str, tuple[dict[bytes, str], dict[int, str]]]:
+    def _collect_font_names(root_body: bytes) -> dict[str, _FontEntry]:
         """Iteratively resolve indirect `/Resources` -> `/Font` dictionaries with strict depth & ref budgets (immune to RecursionError)."""
-        res: dict[str, tuple[dict[bytes, str], dict[int, str]]] = {}
+        res: dict[str, _FontEntry] = {}
         seen: set[int] = set()
         stack: list[tuple[bytes, int]] = [(root_body, 0)]
         steps = 0
@@ -1101,7 +1306,7 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             bytes,
             bytes,
             tuple[float, float, float, float, float, float],
-            dict[str, tuple[dict[bytes, str], dict[int, str]]],
+            dict[str, _FontEntry],
             dict[str, int],
         ],
     ] = {}
@@ -1111,26 +1316,29 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             f_mat = (
                 (float(mm.group(1)), float(mm.group(2)), float(mm.group(3)), float(mm.group(4)), float(mm.group(5)), float(mm.group(6)))
                 if mm
-                else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                else _IDENTITY_MATRIX
             )
             form_registry[oid] = (hdr, raw_st, f_mat, _collect_font_names(hdr), _collect_xobject_names(hdr))
 
     # Iteratively collect ordered /Page objects via /Pages tree (immune to deep-tree RecursionError!)
-    page_entries: list[tuple[int, dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] = []
+    page_entries: list[
+        tuple[int, dict[str, _FontEntry], dict[str, int], tuple[float, float, float, float] | None]
+    ] = []
     visited: set[int] = set()
 
     def _walk_pages_iter(root_oid: int) -> None:
         stack: list[
             tuple[
                 int,
-                dict[str, tuple[dict[bytes, str], dict[int, str]]],
+                dict[str, _FontEntry],
                 dict[str, int],
+                tuple[float, float, float, float] | None,
                 int,
             ]
-        ] = [(root_oid, {}, {}, 0)]
+        ] = [(root_oid, {}, {}, None, 0)]
         nodes_seen = 0
         while stack and nodes_seen < MAX_PAGE_TREE_NODES:
-            oid, inherited_fonts, inherited_xobjs, depth = stack.pop()
+            oid, inherited_fonts, inherited_xobjs, inherited_box, depth = stack.pop()
             if oid in visited or oid not in objects or depth > MAX_RESOURCE_DEPTH:
                 continue
             visited.add(oid)
@@ -1140,6 +1348,7 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             merged_f.update(_collect_font_names(b))
             merged_x = dict(inherited_xobjs)
             merged_x.update(_collect_xobject_names(b))
+            cur_box = _parse_page_box(b, b"/CropBox") or _parse_page_box(b, b"/MediaBox") or inherited_box
             if re.search(rb"/Type\s*/Pages\b", b):
                 kids_bytes: bytes | None = None
                 km = re.search(rb"/Kids\s*\[(.*?)\]", b, re.DOTALL)
@@ -1153,9 +1362,9 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                     kids = [int(kid) for kid in re.findall(rb"(\d+)\s+\d+\s+R", kids_bytes)]
                     # Push in reverse so leftmost page is visited first!
                     for kid in reversed(kids):
-                        stack.append((kid, merged_f, merged_x, depth + 1))
+                        stack.append((kid, merged_f, merged_x, cur_box, depth + 1))
             elif re.search(rb"/Type\s*/Page\b", b):
-                page_entries.append((oid, merged_f, merged_x))
+                page_entries.append((oid, merged_f, merged_x, cur_box))
 
     for _oid, b in objects.items():
         if re.search(rb"/Type\s*/Catalog\b", b):
@@ -1165,13 +1374,18 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                 break
     if not page_entries:
         page_entries = [
-            (oid, _collect_font_names(b), _collect_xobject_names(b))
+            (
+                oid,
+                _collect_font_names(b),
+                _collect_xobject_names(b),
+                _parse_page_box(b, b"/CropBox") or _parse_page_box(b, b"/MediaBox"),
+            )
             for oid, b in sorted(objects.items())
             if re.search(rb"/Type\s*/Page\b", b) and not re.search(rb"/Type\s*/Pages\b", b)
         ]
 
-    pages_text: list[str] = []
-    for poid, p_fonts, p_xobjs in page_entries:
+    page_inputs: list[PageLayoutInput] = []
+    for p_idx, (poid, p_fonts, p_xobjs, p_box) in enumerate(page_entries, start=1):
         pb = objects[poid]
         content_ids: list[int] = []
         cm_arr = re.search(rb"/Contents\s*\[(.*?)\]", pb, re.DOTALL)
@@ -1199,22 +1413,23 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                 decoded_chunks.append(dec)
         merged_stream = b"\n".join(decoded_chunks)
         if merged_stream and (b"BT" in merged_stream or (b"Do" in merged_stream and form_registry)):
-            pages_text.append(
-                _extract_text_from_content_stream(
-                    merged_stream,
-                    p_fonts,
-                    merged_cmap,
-                    xobject_map=p_xobjs,
-                    form_registry=form_registry,
-                    budget=budget,
-                )
+            p_spans = _extract_spans_from_content_stream(
+                merged_stream,
+                p_fonts,
+                merged_cmap,
+                xobject_map=p_xobjs,
+                form_registry=form_registry,
+                budget=budget,
             )
+            page_inputs.append(PageLayoutInput(page_no=p_idx, spans=p_spans, page_box=p_box))
         else:
-            pages_text.append("")
+            page_inputs.append(PageLayoutInput(page_no=p_idx, spans=[], page_box=p_box))
+
+    pages_text = reconstruct_document_pages(page_inputs)
 
     # Fallback: scan all BT..ET streams when page tree was absent/malformed
     if not any(p.strip() for p in pages_text):
-        all_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]] = {}
+        all_fonts: dict[str, _FontEntry] = {}
         for _oid, b in objects.items():
             if b"/Font" in b:
                 all_fonts.update(_collect_font_names(b))
