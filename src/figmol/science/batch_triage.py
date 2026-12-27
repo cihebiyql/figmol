@@ -12,7 +12,7 @@ import json
 import math
 import re
 import unicodedata
-from collections import Counter
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -210,6 +210,141 @@ def _classify_qc_token(raw: Any) -> str | None:
     return None
 
 
+_SIDECAR_WARNING_LIMIT = 24
+
+
+class _SidecarWarnings:
+    """Bounded sidecar warning sink with exactly two ways in.
+
+    Deliberately NOT a list. The retained entries are private and there is no `append`, so the
+    mistake this class exists to prevent cannot be written: adding an explanation of an existing
+    finding as a SEPARATE warning, which the retention cap can then drop on its own, leaving the
+    finding stated but unexplained. The only operations are `warn()` (state a new finding) and
+    `amend()` (say more about a finding already stated, via the handle `warn` returned), so a
+    caller wanting to elaborate has nothing else to reach for.
+
+    Capping the retained entries keeps the payload (and the UI tooltip) from being flooded, but a
+    cap that silently discarded the overflow would make a user believe `total` problems are all the
+    problems there are. `total` keeps counting past the cap, and stays truthful even when the entry
+    the cap drops is an important one.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[dict[str, str]] = []
+        self.total = 0
+
+    def warn(self, file: str, error: str) -> dict[str, str] | None:
+        """State a finding. Returns the retained entry, or None if the cap dropped it.
+
+        The return value is the ONLY handle for saying more about this finding later.
+        """
+        self.total += 1
+        # One slot is RESERVED for the "N more not shown" notice, so the notice lives inside the
+        # cap and can never be the thing a consumer's own cap cuts off.
+        if len(self._items) < _SIDECAR_WARNING_LIMIT - 1:
+            item = {"file": file, "error": error}
+            self._items.append(item)
+            return item
+        return None
+
+    @staticmethod
+    def amend(entry: dict[str, str] | None, extra: str) -> None:
+        """Say more about a finding already stated, so the cap cannot separate the two.
+
+        A None handle means the cap dropped the finding; its explanation goes with it, which is
+        correct -- there is nothing left for the explanation to attach to, and `total` still counts
+        the finding so the user knows something is hidden.
+        """
+        if entry is not None:
+            entry["error"] += extra
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Iterator[dict[str, str]]:
+        return iter(self._items)
+
+    @property
+    def suppressed(self) -> int:
+        return max(0, self.total - len(self._items))
+
+    def entries(self) -> list[dict[str, str]]:
+        """Retained warnings, with the truncation notice as the guaranteed last entry.
+
+        Never longer than `_SIDECAR_WARNING_LIMIT`, so applying that cap again is a no-op.
+        """
+        out = list(self._items)
+        if self.suppressed:
+            out.append(
+                {
+                    "file": "(sidecar warning cap)",
+                    "error": (
+                        f"{self.suppressed} more sidecar warning(s) not shown "
+                        f"({self.total} total, showing first {len(self._items)})"
+                    ),
+                }
+            )
+        return out
+
+
+def _warning_total(warnings_out: _SidecarWarnings) -> int:
+    """True problem count, including entries dropped by the retention cap."""
+    return warnings_out.total
+
+
+# Identifier fields, highest precedence first. `rel_path` / `complex_cif` / `filename` are *path-like*
+# by contract and must be strings; the rest are opaque names that real exporters legitimately emit as
+# JSON/CSV numbers (`"candidate_id": 123`).
+_SIDECAR_PATH_ID_KEYS: frozenset[str] = frozenset({"rel_path", "complex_cif", "filename"})
+_SIDECAR_ID_KEYS: tuple[str, ...] = (
+    "rel_path",
+    "complex_cif",
+    "candidate_id",
+    "construct_id",
+    "name",
+    "stem",
+    "filename",
+    "design",
+    "pose_id",
+    "ligand_id",
+)
+
+
+def _coerce_sidecar_raw_id(value: Any, *, path_like: bool = False) -> tuple[str | None, str | None]:
+    """Coerce a sidecar identifier field to the string form the index expects.
+
+    Sidecar ids are path-like strings by contract (see `_normalize_safe_sidecar_id`), but real
+    AssayLink/FigDock exports frequently emit a purely numeric `candidate_id` as a JSON/CSV number
+    (`123` instead of `"123"`). An integral scalar has exactly one unambiguous string spelling, so it
+    is normalized; anything else (non-integral float, bool, list, dict, ...) is *rejected with a
+    reason* rather than blanket-stringified, which would mask genuinely malformed records.
+
+    `path_like=True` marks a field that must be a real relative path (`rel_path`, `complex_cif`,
+    `filename`). A bare number is never a valid path, so coercing one there would mint a bogus id
+    (`0` -> `"0"`) that shadows a perfectly good `candidate_id` further down the precedence chain.
+    Such a value is rejected with a reason instead, letting the chain continue.
+
+    Returns `(normalized_id, rejection_reason)`; `(None, None)` means "field absent/empty, keep
+    looking" and is not an error.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        s = value.strip()
+        return (s, None) if s else (None, None)
+    if isinstance(value, bool):
+        return None, f"non-identifier boolean id {value!r}"
+    if isinstance(value, (int, float)):
+        if path_like:
+            return None, f"numeric value {value!r} where a relative path was expected"
+        if isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                return None, f"non-integral numeric id {value!r}"
+            return str(int(value)), None
+        return str(value), None
+    return None, f"unsupported id type {type(value).__name__}"
+
+
 def _normalize_safe_sidecar_id(
     raw_id: str,
     src_parent: Path,
@@ -248,6 +383,226 @@ def _normalize_safe_sidecar_id(
     return scoped_rel, parent_rel, stem or None, None
 
 
+def _resolve_sidecar_path(raw_id: str, src_parent: Path, base: Path) -> tuple[str, list[str]]:
+    """Resolve a path-like sidecar id against the folder, case-exactly.
+
+    Returns `(status, candidates)` where status is `"unique"` (exactly one file), `"ambiguous"`
+    (a stem-only id that several files answer to, e.g. `x.cif` and `x.pdb`) or `"none"`.
+
+    Name comparison is done against a directory listing rather than by `Path.exists()` so that a
+    case-insensitive filesystem (Windows, macOS) reaches the SAME verdict as a case-sensitive one
+    (Linux): `Erlotinib.cif` must not quietly resolve to `erlotinib.cif` on one platform only.
+    """
+    scoped_rel, _parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
+    if err or not scoped_rel:
+        return "none", []
+    cand = base / scoped_rel
+    try:
+        if not cand.parent.is_dir():
+            return "none", []
+        entries = [e for e in cand.parent.iterdir() if e.is_file()]
+    except OSError:
+        return "none", []
+    scoped_parent = PurePosixPath(scoped_rel).parent
+    # 1. The path exactly as written.
+    if any(e.name == cand.name for e in entries):
+        return "unique", [scoped_rel]
+    # 2. A stem-only id ("rank01") answered by "rank01.<ext>"; several extensions == ambiguous.
+    if stem:
+        hits = sorted((scoped_parent / e.name).as_posix() for e in entries if e.stem == cand.name)
+        if len(hits) == 1:
+            return "unique", hits
+        if len(hits) > 1:
+            return "ambiguous", hits
+    return "none", []
+
+
+class _ScannedStructures:
+    """The structures actually scanned this run -- the only things a sidecar identifier may denote.
+
+    Every identifier, path-shaped or not, is resolved through `resolve()`. Uniqueness is therefore
+    enforced once, here, instead of at the path-parsing step only: a bare stem that several scanned
+    structures answer to is just as undecided as an ambiguous path, and a declared file that was
+    never scanned is never quietly swapped for a same-named one that was.
+    """
+
+    @staticmethod
+    def _build(keys: list[str]) -> dict[str, Any]:
+        """Four lookup tables: {folder-wide, within-one-directory} x {by stem, by full filename}.
+
+        Two independent questions need two independent axes. SCOPE (which directories may answer)
+        is set by whether the identifier contains a path separator; STRICTNESS (whether the
+        extension must match too) is set by whether the identifier carries one.
+        """
+        idx: dict[str, Any] = {
+            "keys": set(keys),
+            "dir_by_stem": {},
+            "dir_by_filename": {},
+            "any_by_stem": {},
+            "any_by_filename": {},
+        }
+        for k in sorted(set(keys)):
+            pp = PurePosixPath(k)
+            parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+            idx["dir_by_stem"].setdefault((parent, pp.stem), []).append(k)
+            idx["dir_by_filename"].setdefault((parent, pp.name), []).append(k)
+            idx["any_by_stem"].setdefault(pp.stem, []).append(k)
+            idx["any_by_filename"].setdefault(pp.name, []).append(k)
+        return idx
+
+    def __init__(
+        self,
+        base: Path,
+        keys: list[str],
+        truncation: str | None,
+        all_keys: list[str] | None = None,
+    ) -> None:
+        self.base = base
+        self.truncation = truncation
+        self.keys = set(keys)
+        self._scanned = _ScannedStructures._build(keys)
+        # The FULL discovered list, before `max_files` cut it down. Ambiguity is judged against this
+        # so that truncating the scan can only ever lower certainty, never raise it.
+        self._full = _ScannedStructures._build(list(all_keys) if all_keys is not None else list(keys))
+        # (warning entry to amend or None if the cap dropped it, candidate keys)
+        self.ambiguous_verdicts: list[tuple[dict[str, str] | None, list[str]]] = []
+
+    @staticmethod
+    def key_for(fpath: Path, base: Path) -> str:
+        """The single key a scanned file is known by. `lookup` MUST use this same function.
+
+        The as-walked path is tried before the fully resolved one: inside a symlinked or junctioned
+        subdirectory the resolved path escapes `base`, and falling straight back to the bare filename
+        would make the scan key ("ext.cif") disagree with the declared identifier ("linked/ext.cif"),
+        costing a correctly declared record its value.
+        """
+        for cand in (fpath, fpath.resolve()):
+            try:
+                return cand.relative_to(base).as_posix()
+            except Exception:
+                continue
+        return fpath.name
+
+    @staticmethod
+    def match_rule(scoped_rel: str, declared_dir: bool) -> tuple[str, str]:
+        """The explicit (scope, strictness) decision for an identifier.
+
+        These two are ORTHOGONAL -- the extension never changes WHERE we look, only HOW we match:
+
+          * scope      - `directory` when the identifier contains a path separator: it named a
+                         directory, so only that directory may answer (round 6). Otherwise
+                         `directory+folder`: the identifier is first read as naming something in the
+                         sidecar's own directory, and failing that may be completed folder-wide.
+          * strictness - `filename` when the identifier carries an extension (the extension must
+                         match too); otherwise `stem` (any extension may answer). Applied
+                         identically at both scope tiers.
+
+        Conflating them made `cyc57.cif` searchable only in its own directory while plain `cyc57`
+        searched the whole folder, so the same file matched or not depending on four extra
+        characters -- and the failure was then blamed on an extension that did in fact match.
+        """
+        pp = PurePosixPath(scoped_rel)
+        return (
+            "directory" if declared_dir else "directory+folder",
+            "filename" if pp.suffix else "stem",
+        )
+
+    @staticmethod
+    def _candidates(idx: dict[str, Any], scoped_rel: str, declared_dir: bool) -> list[str]:
+        """Structures an identifier could denote inside `idx`, per `match_rule`.
+
+        `scoped_rel` already carries the sidecar's own directory (see `_normalize_safe_sidecar_id`),
+        which is what lets per-directory sidecars -- `a/assay_link.json` naming `pose.cif` -- bind to
+        `a/pose.cif` rather than competing with `b/pose.cif`.
+        """
+        pp = PurePosixPath(scoped_rel)
+        parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+        scope, strictness = _ScannedStructures.match_rule(scoped_rel, declared_dir)
+        needle = pp.name if strictness == "filename" else PurePosixPath(pp.name).stem
+        # Tier 1: the directory the identifier names (the sidecar's own, or the declared one).
+        local = list(idx["dir_by_filename" if strictness == "filename" else "dir_by_stem"].get((parent, needle), []))
+        if local or scope == "directory":
+            return local
+        # Tier 2: folder-wide completion, available only to an identifier with no separator.
+        return list(idx["any_by_filename" if strictness == "filename" else "any_by_stem"].get(needle, []))
+
+    def resolve(self, scoped_rel: str, declared_dir: bool = False) -> tuple[str, list[str], str]:
+        """Resolve an identifier to exactly one scanned structure.
+
+        Returns `(status, candidates, detail)` with status `unique`, `ambiguous`, `unscanned` or
+        `none`. Only `unique` may ever produce a value, and `detail` always states the actual
+        reason for anything else.
+        """
+        pp = PurePosixPath(scoped_rel)
+        parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
+        # WHICH structure an identifier denotes is decided on the full discovered list ALONE, so the
+        # answer cannot depend on `max_files`. The scanned set is consulted for one thing only:
+        # whether that structure was actually read. Truncation can therefore turn `unique` into
+        # `unscanned`, but it can never point the same identifier at a DIFFERENT structure.
+        full = self._candidates(self._full, scoped_rel, declared_dir)
+        scanned = [c for c in full if c in self.keys]
+
+        if len(full) > 1:
+            if len(scanned) <= 1 and self.truncation:
+                return (
+                    "ambiguous",
+                    full,
+                    f"matches {len(full)} structure files ({', '.join(full[:4])}); only "
+                    f"{len(scanned)} of them survived the truncated scan ({self.truncation}), so the "
+                    f"ambiguity cannot be resolved",
+                )
+            return "ambiguous", full, f"matches {len(full)} scanned structures ({', '.join(full[:4])})"
+        if len(full) == 1:
+            if scanned:
+                return "unique", scanned, ""
+            why = self.truncation or "it is outside the scanned set"
+            return (
+                "unscanned",
+                [],
+                f"resolves to '{full[0]}', which exists but was never scanned ({why}); a different "
+                f"same-named structure is NOT substituted for it",
+            )
+
+        # Nothing matched. Say which of the several possible reasons it actually was.
+        if _resolve_sidecar_path(scoped_rel, self.base, self.base)[0] == "unique":
+            why = self.truncation or "it is outside the scanned set"
+            return "unscanned", [], f"names a file that exists but was never scanned ({why})"
+        if declared_dir:
+            dir_has_scan = any(k == parent or k.startswith(parent + "/") for k in self.keys)
+            if not dir_has_scan:
+                # The most common cause by far is an export written relative to a different root,
+                # so say that outright: "directory not in the scanned set" otherwise reads as
+                # "the file is missing" and sends people looking for the wrong thing.
+                trunc_note = (
+                    f" (the scan was truncated at {self.truncation}, which may be why nothing under "
+                    f"'{parent}' was scanned)"
+                    if self.truncation
+                    else ""
+                )
+                return (
+                    "none",
+                    [],
+                    f"declared directory '{parent}' is not in the scanned set{trunc_note}; a "
+                    f"same-named file elsewhere in the folder is NOT substituted -- if every record "
+                    f"looks like this, the export's root directory probably differs from the "
+                    f"scanned folder",
+                )
+            return "none", [], f"matches no scanned structure inside the declared directory '{parent}'"
+        if pp.suffix:
+            # Only blame the extension for files that really DO share the stem but not the
+            # filename. Blaming an extension that in fact matches sends people to the wrong place.
+            same_stem = self._scanned["any_by_stem"].get(PurePosixPath(pp.name).stem, [])
+            other_ext = [k for k in same_stem if PurePosixPath(k).name != pp.name]
+            if other_ext:
+                return (
+                    "none",
+                    [],
+                    f"declared extension '{pp.suffix}' does not match the scanned file(s) with that "
+                    f"name ({', '.join(other_ext[:4])})",
+                )
+        return "none", [], "matches no scanned structure"
+
+
 def _canonical_rec_signature(rec: dict[str, Any]) -> str:
     """Canonical NaN-safe record signature so identical sidecar rows containing NaN/Inf never falsely conflict."""
 
@@ -268,19 +623,93 @@ def _canonical_rec_signature(rec: dict[str, Any]) -> str:
 class _SidecarLayerIndex:
     """Collision-safe single-layer sidecar index (never silently overwrites conflicting duplicate records)."""
 
-    def __init__(self, layer_name: str, warnings_out: list[dict[str, str]]) -> None:
+    def __init__(
+        self,
+        layer_name: str,
+        warnings_out: _SidecarWarnings,
+        scan: _ScannedStructures,
+    ) -> None:
         self.layer_name = layer_name
         self.warnings_out = warnings_out
+        self.scan = scan
+        # ONE map, keyed by the resolved structure. The former `dir_map`/`stem_map` are DELETED,
+        # not merely unused: resolving a bare name at INGEST time (against the full file list,
+        # uniqueness-checked) replaces matching it loosely at LOOKUP time, which is what let one
+        # record attach to several structures.
         self.rel_map: dict[str, dict[str, Any]] = {}
-        self.dir_map: dict[tuple[str, str], dict[str, Any]] = {}
-        self.stem_map: dict[str, dict[str, Any]] = {}
         self.ambiguous_rel: set[str] = set()
-        self.ambiguous_dir: set[tuple[str, str]] = set()
-        self.ambiguous_stem: set[str] = set()
+        # Invariant 1 is enforced here, once, for every ingest path: each accepted record is
+        # registered, `lookup` marks the ones it hands out, and `report_unmatched` warns about the
+        # rest. Reporting the *fact* of a non-match centrally is what keeps a newly added ingest
+        # shortcut from inventing another silent drop.
+        # Keyed by (source file, canonical content signature) rather than object identity: two
+        # byte-identical rows are the SAME datum stated twice, not two records one of which went
+        # unused, so they must collapse into one entry instead of manufacturing a false warning.
+        self._registry: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def _warn(self, src_label: str, msg: str) -> None:
-        if len(self.warnings_out) < 24:
-            self.warnings_out.append({"file": src_label, "error": msg})
+    def _register(self, rec: dict[str, Any], src_label: str, id_desc: str, key: str = "") -> None:
+        self._registry.setdefault(
+            (src_label, _canonical_rec_signature(rec)),
+            {"src_label": src_label, "id_desc": id_desc, "matched": False, "key": key},
+        )
+
+    def _mark_matched(self, rec: dict[str, Any] | None) -> None:
+        if rec is None or rec is _AMBIGUOUS_SIDECAR:
+            return
+        sig = _canonical_rec_signature(rec)
+        for (_src, entry_sig), entry in self._registry.items():
+            if entry_sig == sig:
+                entry["matched"] = True
+
+    def report_unmatched(
+        self, truncation: str | None = None, unparsable: frozenset[str] = frozenset()
+    ) -> None:
+        """Warn for every accepted record that no structure in the folder ever claimed.
+
+        When the file scan was cut short by `max_files`, an unmatched row does NOT mean the row has
+        no structure -- its structure may simply never have been scanned. Saying otherwise would be
+        misleading, so in that case the rows are reported as one aggregate note that names the
+        truncation instead of N claims that each row matched nothing.
+        """
+        unmatched = [e for e in self._registry.values() if not e["matched"]]
+        if not unmatched:
+            return
+        if truncation:
+            by_file: dict[str, list[str]] = {}
+            for entry in unmatched:
+                by_file.setdefault(entry["src_label"], []).append(entry["id_desc"])
+            for src_label, ids in sorted(by_file.items()):
+                shown = ", ".join(sorted(ids)[:4]) + (", ..." if len(ids) > 4 else "")
+                self._warn(
+                    src_label,
+                    f"{self.layer_name}: {len(ids)} row(s) unmatched because the scan was truncated at "
+                    f"{truncation}; these rows may belong to files that were never scanned ({shown})",
+                )
+            return
+        for entry in unmatched:
+            if entry.get("key") and entry["key"] in unparsable:
+                # The file IS there; it could not be read. "Matched no structure" would send the
+                # reader looking for a missing file instead of a broken one. This is the
+                # single-candidate half of the note already given for ambiguous candidates.
+                self._warn(
+                    entry["src_label"],
+                    f"{self.layer_name}: record {entry['id_desc']} resolved to '{entry['key']}', which "
+                    f"could not be parsed as a structure, so the record has nothing to attach to "
+                    f"(the file exists; it is unreadable, not missing)",
+                )
+                continue
+            self._warn(
+                entry["src_label"],
+                f"{self.layer_name}: record {entry['id_desc']} matched no structure in the scanned folder (data unused)",
+            )
+
+    def _warn(self, src_label: str, msg: str) -> dict[str, str] | None:
+        """State a finding and return the retained entry, or None if the cap dropped it.
+
+        The handle is how a caller says MORE about this same finding later
+        (`_SidecarWarnings.amend`), instead of a second warning the cap could separate from it.
+        """
+        return self.warnings_out.warn(src_label, msg)
 
     def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_rel:
@@ -290,62 +719,109 @@ class _SidecarLayerIndex:
             self.ambiguous_rel.add(key)
             self.rel_map.pop(key, None)
             self._warn(src_label, f"{self.layer_name}: ambiguous duplicate record for '{key}' (skipped)")
+            # Both sides were dropped BY this conflict, which is already stated; re-reporting them
+            # as "matched no structure" would name the wrong reason.
+            for victim in (prev, rec):
+                entry = self._registry.get((src_label, _canonical_rec_signature(victim)))
+                if entry is not None:
+                    entry["matched"] = True
+            for (_src, sig), entry in self._registry.items():
+                if sig in {_canonical_rec_signature(prev), _canonical_rec_signature(rec)}:
+                    entry["matched"] = True
             return
         self.rel_map[key] = rec
 
-    def _put_dir(self, key: tuple[str, str], rec: dict[str, Any], src_label: str) -> None:
-        if key in self.ambiguous_dir:
-            return
-        prev = self.dir_map.get(key)
-        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
-            self.ambiguous_dir.add(key)
-            self.dir_map.pop(key, None)
-            self._warn(src_label, f"{self.layer_name}: ambiguous duplicate stem '{key[1]}' in '{key[0] or '.'}' (skipped)")
-            return
-        self.dir_map[key] = rec
+    def add_record(
+        self,
+        raw_id: str,
+        rec: dict[str, Any],
+        src_parent: Path,
+        base: Path,
+        src_label: str,
+        *,
+        id_key: str = "id",
+        aliases: Sequence[tuple[str, str]] = (),
+        record_label: str = "record",
+    ) -> bool:
+        """Index `rec` against the ONE structure `raw_id` denotes, or report an undecided identity.
 
-    def _put_stem(self, stem: str, rec: dict[str, Any]) -> None:
-        if stem in self.ambiguous_stem:
-            return
-        prev = self.stem_map.get(stem)
-        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
-            self.ambiguous_stem.add(stem)
-            self.stem_map.pop(stem, None)
-            return
-        self.stem_map[stem] = rec
-
-    def add_record(self, raw_id: str, rec: dict[str, Any], src_parent: Path, base: Path, src_label: str) -> None:
-        scoped_rel, parent_rel, stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
+        This is the single uniqueness gate. Every caller goes through it, and an identifier that
+        cannot pin exactly one scanned structure -- whether it is path-shaped or a bare name --
+        yields no value at all rather than a guess.
+        """
+        scoped_rel, _parent_rel, _stem, err = _normalize_safe_sidecar_id(raw_id, src_parent, base)
         if err:
             self._warn(src_label, err)
-            return
+            return False
         if not scoped_rel:
-            return
-        self._put_rel(scoped_rel, rec, src_label)
-        no_ext = PurePosixPath(scoped_rel).with_suffix("").as_posix()
-        if no_ext != scoped_rel:
-            self._put_rel(no_ext, rec, src_label)
-        if stem:
-            self._put_dir((parent_rel or "", stem), rec, src_label)
-            self._put_stem(stem, rec)
+            # Invariant 2: normalizing away to nothing (e.g. `"."` / `"  "`) is a skip, not a no-op.
+            self._warn(
+                src_label,
+                f"{self.layer_name}: identifier '{raw_id[:64]}' normalized to an empty path (record skipped)",
+            )
+            return False
+        # Whether the identifier ITSELF named a directory (as written), not whether scoping under
+        # the sidecar's own folder produced one.
+        declared_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
+        status, candidates, detail = self.scan.resolve(scoped_rel, declared_dir)
+        # EVERY other identifier field is inspected, not just `ligand_id`: saying "no alternative
+        # identifier on this record" while a perfectly good `candidate_id` sits there is simply
+        # untrue, and the whole point of this note is to tell the reader what else was available.
+        resolved_aliases: list[str] = []
+        unresolved_aliases: list[str] = []
+        for a_key, a_val in aliases:
+            if not a_val or a_val == raw_id:
+                continue
+            a_scoped, _ap, _as_, a_err = _normalize_safe_sidecar_id(a_val, src_parent, base)
+            if not a_scoped or a_err:
+                unresolved_aliases.append(f"{a_key}='{a_val[:32]}'")
+                continue
+            a_declared_dir = "/" in a_val.strip().replace("\\", "/").strip("/")
+            a_status, a_cands, _a_detail = self.scan.resolve(a_scoped, a_declared_dir)
+            if a_status == "unique":
+                resolved_aliases.append(f"{a_key}='{a_val[:32]}' -> {a_cands[0]}")
+            else:
+                unresolved_aliases.append(f"{a_key}='{a_val[:32]}' ({a_status})")
+        if resolved_aliases:
+            alias_note = (
+                f"; other identifiers on this record resolve ({'; '.join(resolved_aliases[:3])})"
+                f" and were NOT used as substitutes"
+            )
+        elif unresolved_aliases:
+            alias_note = (
+                f"; other identifiers on this record resolve to nothing either"
+                f" ({'; '.join(unresolved_aliases[:3])})"
+            )
+        else:
+            alias_note = "; no alternative identifier on this record"
+        if status != "unique":
+            entry = self._warn(
+                src_label,
+                f"{self.layer_name}: {record_label} identity undecided: {id_key}='{raw_id[:64]}' "
+                f"{detail}{alias_note}; no value applied, verify manually",
+            )
+            if status == "ambiguous":
+                # Whether a candidate turns out to be unparsable is only known after the structures
+                # are read, so the note is folded back into THIS entry rather than appended as a
+                # separate warning that the retention cap could drop on its own.
+                self.scan.ambiguous_verdicts.append((entry, list(candidates)))
+            return False
+        # NOTE: when the winning identifier resolves, it is authoritative and the alias is simply
+        # ignored. Treating a differing alias as a conflict here was wrong: a FigDock pose's
+        # `ligand_id` names a LIGAND, and a folder may legitimately hold a structure stem-named
+        # after it, so flagging that coincidence withheld correctly-paired docking scores.
+        self._register(rec, src_label, f"'{candidates[0]}'", candidates[0])
+        self._put_rel(candidates[0], rec, src_label)
+        return True
 
-    def lookup(self, fpath: Path, base: Path, *, allow_bare_stem: bool = True) -> dict[str, Any] | None:
-        try:
-            rel_p = fpath.resolve().relative_to(base).as_posix()
-            parent_rel = fpath.parent.resolve().relative_to(base).as_posix()
-            if parent_rel == ".":
-                parent_rel = ""
-        except Exception:
-            rel_p, parent_rel = fpath.name, ""
-        no_ext = PurePosixPath(rel_p).with_suffix("").as_posix()
-        if rel_p in self.ambiguous_rel or no_ext in self.ambiguous_rel or (parent_rel, fpath.stem) in self.ambiguous_dir:
+    def lookup(self, fpath: Path, base: Path) -> dict[str, Any] | None:
+        rel_p = _ScannedStructures.key_for(fpath, base)
+        if rel_p in self.ambiguous_rel:
             return _AMBIGUOUS_SIDECAR
-        hit = self.rel_map.get(rel_p) or self.rel_map.get(no_ext) or self.dir_map.get((parent_rel, fpath.stem))
+        hit = self.rel_map.get(rel_p)
         if hit is not None:
-            return hit
-        if not allow_bare_stem or fpath.stem in self.ambiguous_stem:
-            return None
-        return self.stem_map.get(fpath.stem)
+            self._mark_matched(hit)
+        return hit
 
 
 def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -410,12 +886,13 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
 
 def _load_bundle_and_assay_sidecars(
     base: Path,
-    sidecar_warnings: list[dict[str, str]],
+    sidecar_warnings: _SidecarWarnings,
+    scan: _ScannedStructures,
 ) -> tuple[_SidecarLayerIndex, _SidecarLayerIndex, _SidecarLayerIndex]:
     """Resiliently load FigDock bundles & AssayLink base/overlay sidecars with collision & traversal protection."""
-    bundle_idx = _SidecarLayerIndex("figdock", sidecar_warnings)
-    assay_overlay_idx = _SidecarLayerIndex("assay_overlay", sidecar_warnings)
-    assay_base_idx = _SidecarLayerIndex("assay_base", sidecar_warnings)
+    bundle_idx = _SidecarLayerIndex("figdock", sidecar_warnings, scan)
+    assay_overlay_idx = _SidecarLayerIndex("assay_overlay", sidecar_warnings, scan)
+    assay_base_idx = _SidecarLayerIndex("assay_base", sidecar_warnings, scan)
 
     def _extract_items(raw: Any, list_keys: tuple[str, ...], src_label: str) -> list[dict[str, Any]]:
         out_items: list[dict[str, Any]] = []
@@ -431,49 +908,130 @@ def _load_bundle_and_assay_sidecars(
             complexes: list[Any] = raw_cpx if isinstance(raw_cpx, list) else []
             # Shape A: nested `complexes[i].ranked_poses`
             nested_found = False
-            for cx in complexes:
-                if isinstance(cx, dict) and isinstance(cx.get("ranked_poses"), list) and isinstance(cx.get("complex_cif"), str):
-                    nested_found = True
-                    # Take rank-1 pose (or first pose) for that complex CIF
-                    valid_poses = [p for p in cx["ranked_poses"] if isinstance(p, dict)]
-                    if valid_poses:
-                        valid_poses.sort(key=lambda p: (_safe_float(p.get("pose_rank")) or 9999.0))
-                        rec = dict(valid_poses[0])
-                        rec["rel_path"] = cx["complex_cif"]
-                        rec.setdefault("generator", f"figdock:{rec.get('engine') or 'vina'}")
-                        out_items.append(rec)
+            nested_skips: list[str] = []
+            for cx_pos, cx in enumerate(complexes):
+                if not isinstance(cx, dict):
+                    nested_skips.append(f"complexes[{cx_pos}] is {type(cx).__name__}, not an object")
+                    continue
+                if not isinstance(cx.get("ranked_poses"), list):
+                    # Not a Shape A complex; Shape B below decides what to do with it.
+                    continue
+                # `complex_cif` is path-like: a non-string there cannot name a structure, so this
+                # complex is dropped -- which must be said out loud (invariant 2), not swallowed.
+                cif = cx.get("complex_cif")
+                if not isinstance(cif, str) or not cif.strip():
+                    nested_skips.append(
+                        f"complexes[{cx_pos}] (ligand_id={cx.get('ligand_id')!r}) has unusable "
+                        f"complex_cif {cif!r}; its {len(cx['ranked_poses'])} pose(s) are dropped"
+                    )
+                    continue
+                nested_found = True
+                # Take rank-1 pose (or first pose) for that complex CIF
+                valid_poses = [p for p in cx["ranked_poses"] if isinstance(p, dict)]
+                dropped_poses = len(cx["ranked_poses"]) - len(valid_poses)
+                if dropped_poses:
+                    nested_skips.append(f"complexes[{cx_pos}] ('{cif}') has {dropped_poses} non-object pose(s) (skipped)")
+                if valid_poses:
+                    valid_poses.sort(key=lambda p: (_safe_float(p.get("pose_rank")) or 9999.0))
+                    rec = dict(valid_poses[0])
+                    rec["rel_path"] = cif
+                    rec.setdefault("generator", f"figdock:{rec.get('engine') or 'vina'}")
+                    out_items.append(rec)
+                else:
+                    nested_skips.append(f"complexes[{cx_pos}] ('{cif}') has no usable pose objects")
             if nested_found:
+                for msg in nested_skips:
+                    sidecar_warnings.warn(src_label, f"figdock: {msg}")
                 return out_items
 
             # Shape B: top-level `ranked_poses` paired with `complexes` by UNIQUE `ligand_id` (NO unsafe positional fallback!)
             if isinstance(raw.get("ranked_poses"), list):
                 cpx_by_lid: dict[str, list[str]] = {}
-                for cx in complexes:
-                    if isinstance(cx, dict) and isinstance(cx.get("ligand_id"), str) and isinstance(cx.get("complex_cif"), str):
-                        cpx_by_lid.setdefault(cx["ligand_id"], []).append(cx["complex_cif"])
+                for cx_pos, cx in enumerate(complexes):
+                    if not isinstance(cx, dict):
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: complexes[{cx_pos}] is {type(cx).__name__}, not an object (skipped)"
+                        )
+                        continue
+                    if not isinstance(cx.get("complex_cif"), str) or not cx["complex_cif"].strip():
+                        sidecar_warnings.warn(
+                            src_label,
+                            f"figdock: complexes[{cx_pos}] (ligand_id={cx.get('ligand_id')!r}) has unusable "
+                            f"complex_cif {cx.get('complex_cif')!r} (no structure pairing available)",
+                        )
+                        continue
+                    # An integral `ligand_id` must take part in pairing AND in the duplicate guard
+                    # below: excluding it used to both lose the real complex_cif pairing and let the
+                    # pose fall back to a bare-stem match on an unrelated structure.
+                    cx_lid, cx_lid_reason = _coerce_sidecar_raw_id(cx.get("ligand_id"))
+                    if not cx_lid:
+                        # Absent and malformed are both "this complex cannot be paired"; neither may
+                        # pass unreported just because one of them leaves `reason` empty.
+                        detail = cx_lid_reason or f"missing ligand_id (got {cx.get('ligand_id')!r})"
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: complex '{cx['complex_cif']}' cannot be paired: {detail}"
+                        )
+                        continue
+                    cpx_by_lid.setdefault(cx_lid, []).append(cx["complex_cif"])
                 dup_lids = {lid for lid, cifs in cpx_by_lid.items() if len(set(cifs)) > 1}
                 for dl in sorted(dup_lids):
-                    if len(sidecar_warnings) < 24:
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
-                        )
-                for pose in raw["ranked_poses"]:
+                    sidecar_warnings.warn(
+                        src_label, f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"
+                    )
+                for pose_pos, pose in enumerate(raw["ranked_poses"]):
                     if not isinstance(pose, dict):
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: ranked_poses[{pose_pos}] is {type(pose).__name__}, not an object (skipped)"
+                        )
                         continue
                     rec = dict(pose)
                     rec.setdefault("generator", f"figdock:{pose.get('engine') or 'vina'}")
-                    lid = pose.get("ligand_id")
-                    if isinstance(lid, str) and lid in dup_lids:
+                    lid, lid_reason = _coerce_sidecar_raw_id(pose.get("ligand_id"))
+                    if lid and lid in dup_lids:
                         continue
-                    if isinstance(lid, str) and lid in cpx_by_lid:
-                        rec.setdefault("rel_path", cpx_by_lid[lid][0])
+                    if lid:
+                        # Normalize in place so the pose can never be bare-stem matched under a
+                        # different spelling than the one used for pairing.
+                        rec["ligand_id"] = lid
+                        if lid in cpx_by_lid:
+                            rec.setdefault("rel_path", cpx_by_lid[lid][0])
+                        else:
+                            # Invariant 3: whether to warn depends on whether this pose actually has
+                            # a usable path of its own, NOT on whether some key happens to exist --
+                            # `rel_path: 0` and `rel_path: ""` are keys that carry no path at all.
+                            own_path = next(
+                                (
+                                    p
+                                    for p in (
+                                        _coerce_sidecar_raw_id(rec.get(k), path_like=True)[0]
+                                        for k in ("rel_path", "complex_cif")
+                                    )
+                                    if p
+                                ),
+                                None,
+                            )
+                            if not own_path:
+                                sidecar_warnings.warn(
+                                    src_label,
+                                    f"figdock: pose ligand_id '{lid}' matches no complex_cif entry (no structure pairing)",
+                                )
+                    elif lid_reason:
+                        sidecar_warnings.warn(src_label, f"figdock: pose has unusable ligand_id ({lid_reason})")
                     out_items.append(rec)
                 return out_items
+
+            # Declared a FigDock bundle but neither shape produced anything: report the Shape A
+            # skips we held back, so a bundle can never evaporate between the two shapes.
+            for msg in nested_skips:
+                sidecar_warnings.warn(src_label, f"figdock: {msg}")
 
         matched_list = False
         for lk in list_keys:
             if isinstance(raw.get(lk), list):
                 out_items = [x for x in raw[lk] if isinstance(x, dict)]
+                dropped = len(raw[lk]) - len(out_items)
+                if dropped:
+                    sidecar_warnings.warn(src_label, f"{dropped} non-object entr(ies) in '{lk}' (skipped)")
                 matched_list = True
                 break
         if not matched_list:
@@ -495,31 +1053,67 @@ def _load_bundle_and_assay_sidecars(
         try:
             raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
-            if len(sidecar_warnings) < 24:
-                sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
+            sidecar_warnings.warn(src_label, f"malformed sidecar JSON: {exc}")
             return
-        for item in _extract_items(raw, list_keys, src_label):
-            raw_id = (
-                item.get("rel_path")
-                or item.get("complex_cif")
-                or item.get("candidate_id")
-                or item.get("construct_id")
-                or item.get("name")
-                or item.get("stem")
-                or item.get("filename")
-                or item.get("design")
-                or item.get("pose_id")
-                or item.get("ligand_id")
-            )
-            if not isinstance(raw_id, str) or not raw_id.strip():
+        for pos, item in enumerate(_extract_items(raw, list_keys, src_label)):
+            # Take the first *usable* identifier; a present-but-unusable one is reported, never
+            # silently dropped (a whole assay file quietly vanishing is worse than a loud warning).
+            raw_id: str | None = None
+            raw_id_key: str | None = None
+            id_rejections: list[str] = []
+            # Every identifier field is inspected, not just those ahead of the winner: a junk
+            # `filename` outranked by a good `candidate_id` is still a malformed field and must be
+            # reported, and "present but empty" must not be described as "absent".
+            empty_keys: list[str] = []
+            for id_key in _SIDECAR_ID_KEYS:
+                if id_key not in item:
+                    continue
+                coerced, reason = _coerce_sidecar_raw_id(item[id_key], path_like=id_key in _SIDECAR_PATH_ID_KEYS)
+                if coerced:
+                    if raw_id is None:
+                        raw_id, raw_id_key = coerced, id_key
+                    continue
+                if reason:
+                    id_rejections.append(f"{id_key}: {reason}")
+                else:
+                    empty_keys.append(id_key)
+            if not raw_id:
+                if id_rejections:
+                    detail = "; ".join(id_rejections)
+                elif empty_keys:
+                    detail = f"{', '.join(empty_keys)} present but empty"
+                else:
+                    detail = "no candidate id field present"
+                sidecar_warnings.warn(src_label, f"skipped record #{pos} with unusable identifier ({detail})")
                 continue
-            target_idx.add_record(raw_id, item, path.parent, base, src_label)
-            lid_extra = item.get("ligand_id")
-            if isinstance(lid_extra, str) and lid_extra.strip() and lid_extra.strip() != raw_id.strip():
-                # Only register bare ligand_id alias when safe & non-colliding
-                s_rel, p_rel, l_stem, _ = _normalize_safe_sidecar_id(lid_extra, path.parent, base)
-                if l_stem and l_stem != PurePosixPath(raw_id.strip().replace("\\", "/")).stem:
-                    target_idx._put_dir((p_rel or "", l_stem), item, src_label)
+            if id_rejections or empty_keys:
+                # The record was usable via some key, but another identifier field was junk or
+                # empty -- say so rather than papering over it.
+                parts = list(id_rejections) + ([f"{', '.join(empty_keys)} present but empty"] if empty_keys else [])
+                sidecar_warnings.warn(
+                    src_label, f"record #{pos} identified by {raw_id_key}='{raw_id[:48]}' ({'; '.join(parts)})"
+                )
+            # The identity decision (including the alias) belongs to the one uniqueness gate in
+            # `_SidecarLayerIndex.add_record`; there is no second place that can produce a value.
+            record_aliases: list[tuple[str, str]] = []
+            for a_key in _SIDECAR_ID_KEYS:
+                if a_key == raw_id_key or a_key not in item:
+                    continue
+                a_coerced, _a_reason = _coerce_sidecar_raw_id(
+                    item[a_key], path_like=a_key in _SIDECAR_PATH_ID_KEYS
+                )
+                if a_coerced:
+                    record_aliases.append((a_key, a_coerced))
+            target_idx.add_record(
+                raw_id,
+                item,
+                path.parent,
+                base,
+                src_label,
+                id_key=raw_id_key or "id",
+                aliases=record_aliases,
+                record_label=f"record #{pos}",
+            )
 
     for bname in ("triage_bundle.json", "figdock_bundle.json", "figdock_triage_bundle.json", "figdock_scores.json"):
         for bp in sorted(base.rglob(bname), key=lambda p: p.as_posix()):
@@ -551,10 +1145,11 @@ def _pick_first_float(*vals: Any) -> float | None:
 
 def _load_bindcraft_tables(
     base: Path,
-    sidecar_warnings: list[dict[str, str]],
+    sidecar_warnings: _SidecarWarnings,
+    scan: _ScannedStructures,
 ) -> _SidecarLayerIndex:
     """Deterministically index BindCraft CSV design stats with sorted traversal and collision protection."""
-    idx = _SidecarLayerIndex("bindcraft", sidecar_warnings)
+    idx = _SidecarLayerIndex("bindcraft", sidecar_warnings, scan)
     for csv_name in ("final_design_stats.csv", "mpnn_design_stats.csv", "trajectory_stats.csv"):
         for csv_path in sorted(base.rglob(csv_name), key=lambda p: p.as_posix()):
             try:
@@ -580,10 +1175,9 @@ def _load_bindcraft_tables(
                             ),
                             "sequence": (row.get("Sequence") or row.get("sequence") or "").strip() or None,
                         }
-                        idx.add_record(design_key, rec, csv_path.parent, base, src_label)
+                        idx.add_record(design_key, rec, csv_path.parent, base, src_label, id_key="Design")
             except Exception as exc:
-                if len(sidecar_warnings) < 24:
-                    sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
+                sidecar_warnings.warn(src_label, f"malformed BindCraft CSV: {exc}")
     return idx
 
 
@@ -592,7 +1186,6 @@ def detect_model_provenance_and_metrics(
     cpx: CanonicalComplex,
     bindcraft_index: _SidecarLayerIndex | None = None,
     base: Path | None = None,
-    allow_bare_stem: bool = True,
 ) -> dict[str, Any]:
     """Identify upstream generative model (Boltz-2 / BoltzGen / Foundry RFD3 / BindCraft / Chai-1 / Protenix-v1 / AF3) & sidecar scores."""
     stem = fpath.stem
@@ -622,7 +1215,7 @@ def detect_model_provenance_and_metrics(
 
     # 1. BindCraft CSV table match (scoped & collision-safe)
     if bindcraft_index is not None:
-        bc = bindcraft_index.lookup(fpath, base or fpath.parent, allow_bare_stem=allow_bare_stem)
+        bc = bindcraft_index.lookup(fpath, base or fpath.parent)
         if bc is not None and bc is not _AMBIGUOUS_SIDECAR:
             meta["model_family"] = "bindcraft"
             if bc.get("iptm") is not None:
@@ -872,9 +1465,7 @@ def triage_folder(
     s_store = store or StructureStore()
     ix_eng = interaction_engine or InteractionEngine()
     rules = InteractionRuleSpec(show_imhb=True)
-    sidecar_warnings: list[dict[str, str]] = []
-    bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings)
-    bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(base, sidecar_warnings)
+    sidecar_warnings = _SidecarWarnings()
 
     patterns = ("*.cif", "*.mmcif", "*.pdb")
     found: list[Path] = []
@@ -884,8 +1475,26 @@ def triage_folder(
     found.sort(key=lambda p: p.resolve().as_posix())
     raw_max = _safe_float(max_files)
     eff_max = int(raw_max) if raw_max is not None else 200
-    unique_files = list(dict.fromkeys(found))[: max(1, min(eff_max, 500))]
-    stem_counts = Counter(p.stem for p in unique_files)
+    _all_unique = list(dict.fromkeys(found))
+    _scan_cap = max(1, min(eff_max, 500))
+    unique_files = _all_unique[:_scan_cap]
+    scan_truncation = (
+        f"max_files={_scan_cap} (scanned {len(unique_files)} of {len(_all_unique)} structure files found)"
+        if len(_all_unique) > len(unique_files)
+        else None
+    )
+    # Sidecars are loaded AFTER the scan so every identifier can be resolved against the structures
+    # that were actually scanned -- the only set a sidecar row may legitimately denote.
+    scan_ctx = _ScannedStructures(
+        base,
+        [_ScannedStructures.key_for(p, base) for p in unique_files],
+        scan_truncation,
+        all_keys=[_ScannedStructures.key_for(p, base) for p in _all_unique],
+    )
+    bindcraft_index = _load_bindcraft_tables(base, sidecar_warnings, scan_ctx)
+    bundle_index, assay_overlay_index, assay_base_index = _load_bundle_and_assay_sidecars(
+        base, sidecar_warnings, scan_ctx
+    )
     eff_seq_id = _safe_float(seq_cluster_identity)
     seq_cluster_identity = min(1.0, max(0.0, eff_seq_id if eff_seq_id is not None else 0.70))
     eff_epi_j = _safe_float(epitope_jaccard_threshold)
@@ -900,6 +1509,7 @@ def triage_folder(
     hotspot_freq: dict[str, int] = {}
     model_family_counts: dict[str, int] = {}
     errors: list[dict[str, str]] = []
+    unparsable_keys: set[str] = set()
 
     active_ledger_path = ledger_path or (base / ".figmol_triage_ledger.json")
     ledger_entries = TriageLedger(active_ledger_path).load()
@@ -910,14 +1520,14 @@ def triage_folder(
             rep = ix_eng.analyze(cpx, rules)
         except Exception as exc:
             errors.append({"file": fpath.name, "error": str(exc)})
+            unparsable_keys.add(_ScannedStructures.key_for(fpath, base))
             continue
 
-        allow_bare = stem_counts.get(fpath.stem, 0) == 1
         prov = detect_model_provenance_and_metrics(
-            fpath, cpx, bindcraft_index=bindcraft_index, base=base, allow_bare_stem=allow_bare
+            fpath, cpx, bindcraft_index=bindcraft_index, base=base
         )
         # Merge optional FigDock triage_bundle.json metadata safely (path/dir-scoped, zero duplicate-stem collisions!)
-        b_meta = bundle_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        b_meta = bundle_index.lookup(fpath, base)
         if isinstance(b_meta, dict) and b_meta is not _AMBIGUOUS_SIDECAR:
             if prov["model_family"] in ("experimental", "ai_generic") and str(b_meta.get("generator") or b_meta.get("source") or "").lower().startswith("figdock"):
                 prov["model_family"] = "figdock"
@@ -944,8 +1554,8 @@ def triage_folder(
 
         # Merge optional AssayLink v0.2.0 (`*_wetlab_overlay.json` + `assay_link.json`) at field level!
         # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
-        ov_meta = assay_overlay_index.lookup(fpath, base, allow_bare_stem=allow_bare)
-        bs_meta = assay_base_index.lookup(fpath, base, allow_bare_stem=allow_bare)
+        ov_meta = assay_overlay_index.lookup(fpath, base)
+        bs_meta = assay_base_index.lookup(fpath, base)
         a_meta = _merge_assay_layers(ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
@@ -1211,6 +1821,27 @@ def triage_folder(
         scale_counters[sc] = scale_counters.get(sc, 0) + 1
         r["scale_rank"] = scale_counters[sc]
 
+    # An ambiguity whose candidates include a file that could not be parsed must say so: otherwise
+    # the user hunts for a duplicate structure when the real obstacle is an unreadable file. The
+    # note is merged into the ambiguity warning itself, so the two can only survive or vanish
+    # together and the explanation never depends on where the retention cap happens to fall.
+    for amb_entry, amb_cands in scan_ctx.ambiguous_verdicts:
+        if amb_entry is None:
+            continue
+        broken = [c for c in amb_cands if c in unparsable_keys]
+        if broken:
+            sidecar_warnings.amend(
+                amb_entry,
+                f" [{len(broken)} of the candidates could not be parsed as structures "
+                f"({', '.join(broken[:4])}); the ambiguity stands because an unreadable file is "
+                f"still a file]",
+            )
+
+    # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.
+    # Reporting it here covers EVERY ingest path at once (invariant 1), including ones added later.
+    for _layer in (bindcraft_index, bundle_index, assay_overlay_index, assay_base_index):
+        _layer.report_unmatched(scan_truncation, frozenset(unparsable_keys))
+
     # Sequence clustering (MMseqs2 MIT if present, else deterministic k-mer identity)
     seq_clusters = cluster_sequences(
         [(r["path"], r["partner_sequence"]) for r in rows if r["partner_sequence"]],
@@ -1230,14 +1861,20 @@ def triage_folder(
     hotspots = [k for k, _ in sorted(hotspot_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:18]]
     heatmap_svg = render_ifp_heatmap_svg(rows[:20], hotspots)
 
+    # The buffer itself materializes the trailing notice inside the cap (see `_SidecarWarnings`),
+    # so consumers that render only the list are not misled and cannot cut the notice off.
+    shown_sidecar_warnings: list[dict[str, str]] = sidecar_warnings.entries()
+
     return {
         "folder": str(base),
         "scanned_count": len(unique_files),
         "succeeded_count": len(rows),
         "error_count": len(errors),
         "errors": errors[:10],
-        "sidecar_warning_count": len(sidecar_warnings),
-        "sidecar_warnings": sidecar_warnings[:24],
+        "sidecar_warning_count": sidecar_warnings.total,
+        "sidecar_warnings_shown": len(shown_sidecar_warnings),
+        "sidecar_warnings_suppressed": sidecar_warnings.suppressed,
+        "sidecar_warnings": shown_sidecar_warnings,
         "model_families": dict(sorted(model_family_counts.items())),
         "sequence_clustering": {
             "method": seq_clusters["method"],
