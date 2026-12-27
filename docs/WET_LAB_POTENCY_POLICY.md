@@ -273,7 +273,8 @@ are facts about the molecule.
 
 | `wet_assessment_status` | Meaning |
 | --- | --- |
-| `assessed` | Affinity verdict made; counts toward the concordance denominator. |
+| `assessed` | Point-estimate affinity verdict made; counts toward the concordance denominator. |
+| `assessed_censored` | Censored upper bound below threshold (`concordant_hit_censored` / `wet_surprise_censored`); tracked separately in `censored_strong_count` so upper bounds never inflate point-estimate concordance. |
 | `assessed_functional` | EC50 judged against a declared criterion; excluded from concordance. |
 | `context_incomplete` | IC50 without Cheng-Prusoff context — **fixable by adding fields**. |
 | `threshold_undeclared` | EC50 with no declared functional criterion. |
@@ -401,18 +402,28 @@ Two rules follow, and both are tested:
 - the anti-laundering sweep walks **every known spelling of every protected field**, including the
   cross-spelling case where the base fails under one alias and the overlay passes under the other.
 
-## Layer precedence: the overlay corrects the base
+## Layer precedence: match strength, conflict honesty & overlay context corrections
 
-`*_wetlab_overlay.json` exists to correct `assay_link.json`, so for **data** fields the overlay
-wins. `_merge_assay_layers` layers non-null base fields on top of the overlay, which inverts this;
-`_apply_overlay_corrections` restores the intended precedence afterwards, uniformly over
-`OVERLAY_CORRECTABLE_FIELDS`, so no single field is special-cased.
+When `*_wetlab_overlay.json` and `assay_link.json` both match a candidate:
 
-Correctable (overlay wins): all affinity values and bounds, `xc50_*`, `tm_c`, `monomer_pct`, the
-Cheng-Prusoff context fields, the interval bounds, `plate`, `well`, `spr_model`.
+- **Stronger identity match tier wins** (`rel_path` > `rel_path_noext` > `dir_scoped` > `bare_stem`),
+  recording the suppressed weaker value in `assay_conflicts` (`weak_match_suppressed`). Wet-lab
+  layers refuse cross-directory bare-stem matching outright (`wetlab_bare_stem_match_rejected`).
+- **At equal match strength**:
+  - **Assay context & auxiliary biophysical fields** (`substrate_conc_uM`, `km_uM`, `tracer_conc_nM`,
+    `tracer_kd_nM`, `ci_low_nm`, `ci_high_nm`, `tm_c`, `monomer_pct`, `spr_model`, `xc50_metric`,
+    `kd_method`): the overlay corrects the base layer.
+  - **Concentration measurements** (`kd_nm`, `ki_nm`, `ic50_nm`, `ec50_nm`, `xc50_nm`,
+    `kd_nm_upper_bound`): never silently overwritten. A sub-2x spread publishes the replicate
+    interval (`<field>_range`) and geometric mean (`replicate_disagreement`), while a >2x spread
+    publishes no value and flags `ambiguous_assay_identity`.
+  - **Sample identity fields** (`plate`, `well`, `barcode`, etc.): exact-string comparison; an
+    equal-strength divergence drops the field and records `identity_field_divergence` (while a
+    stronger-tier overlay still wins with trace).
 
-**Not** correctable, by design — an overlay may correct a measurement but may never relax a safety
-verdict:
+**Not** correctable, by design — an overlay may correct assay context but may never relax a safety
+verdict (enforced via the single-exit `_resolve_assay_gate` over all raw layers and colliding
+records):
 
 | Field | Rule that keeps winning |
 | --- | --- |

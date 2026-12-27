@@ -152,6 +152,58 @@ export interface TriageCandidate {
     fdr_pass?: boolean | null;
     qc_alarms?: string[];
     assay_note?: string | null;
+    /** Provenance: an unresolvable off-rate invalidates the kinetic route to a Kd, not the steady-state one. */
+    kd_method?: 'kinetic' | 'steady_state' | 'equilibrium' | 'unreported' | null;
+    k_off_status?: 'resolved' | 'below_limit' | 'drift' | 'no_convergence' | 'unreported' | null;
+    censor_reason?: string | null;
+    /** The lab's own number, kept even when the tool declines to use it. Never deleted. */
+    reported_kinetic_kd_nm?: number | null;
+    affinity_unavailable_kinetic?: boolean;
+    affinity_unavailable_reason?: string | null;
+    /** Set when the record contradicts itself, e.g. a point estimate above its own upper bound. */
+    affinity_self_contradiction?: string | null;
+    /** Replicate intervals: both measurements, published rather than reduced to a pick. */
+    kd_nm_range?: [number, number] | null;
+    ic50_nm_range?: [number, number] | null;
+    ec50_nm_range?: [number, number] | null;
+    ki_nm_range?: [number, number] | null;
+    affinity_range_nm?: [number, number] | null;
+    replicate_n?: number;
+    replicate_disagreement?: boolean;
+    /** The TOOL's own potency conclusion. `unknown` is a first-class answer, not a fallback to weak. */
+    wet_strength_call?: 'strong' | 'strong_censored' | 'weak' | 'unknown' | null;
+    /** Verdict words the lab gave that the tool could not classify, preserved verbatim. */
+    unreadable_status_tokens?: string[];
+    /** How this pose/measurement pairing was established. */
+    match_tier?: 'rel_path' | 'rel_path_noext' | 'dir_scoped' | 'bare_stem' | null;
+    overlay_match_tier?: string | null;
+    base_match_tier?: string | null;
+    overlay_source?: string | null;
+    base_source?: string | null;
+    /** Set when two equally-strong records contradict each other: NO value was published. */
+    assay_identity_status?: 'ambiguous_assay_identity' | null;
+    assay_conflicts?: Array<{
+      field: string;
+      kind: string;
+      kept: string | null;
+      kept_value?: number | string | boolean | null;
+      overlay_value?: number | string | boolean | null;
+      overlay_source?: string | null;
+      overlay_match_tier?: string | null;
+      base_value?: number | string | boolean | null;
+      base_source?: string | null;
+      base_match_tier?: string | null;
+      suppressed?: string;
+    }>;
+    /** `recognized` false means the key could not be placed in the known vocabulary at all. */
+    assay_key_normalizations?: Array<{
+      raw_key: string;
+      canonical_key: string;
+      recognized?: boolean;
+      collision: boolean;
+    }>;
+    /** Which gate reading set the strictness floor, e.g. `qc:overall_qc`, `bool:fdr_pass`. */
+    qc_floor_sources?: string[];
   } | null;
   /** Metric actually judged: `Ki` when an IC50 was converted via Cheng-Prusoff, else as reported. */
   wet_affinity_metric?: string | null;
@@ -200,6 +252,7 @@ export interface TriageCandidate {
    */
   wet_assessment_status?:
     | 'assessed'
+    | 'assessed_censored'
     | 'assessed_functional'
     | 'ambiguous_band'
     | 'censored_above_threshold'
@@ -224,8 +277,15 @@ export interface TriageCandidate {
     | 'concordant_inactive'
     | 'dry_pose_fail'
     | 'assay_qc_fail'
+    | 'assay_identity_ambiguous'
+    | 'concordant_hit_censored'
+    | 'wet_surprise_censored'
     | 'unpaired'
     | null;
+  wet_strength_call?: string | null;
+  /** A wet-lab record existed but was refused for want of path evidence (bare stem only). */
+  assay_identity_rejected?: string | null;
+  assay_identity_rejected_source?: string | null;
   ipsae?: number | null;
   pdockq2?: number | null;
   lis?: number | null;
@@ -256,7 +316,14 @@ export interface TriageResponse {
   succeeded_count: number;
   error_count: number;
   errors: Array<{ file: string; error: string }>;
+  discovered_count?: number;
+  files_truncated?: boolean;
   sidecar_warning_count?: number;
+  /** Uncapped tally: `sidecar_warnings` is capped at 24, this is how many there really were. */
+  sidecar_warning_total?: number;
+  sidecar_warnings_shown?: number;
+  sidecar_warnings_suppressed?: number;
+  sidecar_warnings_truncated?: boolean;
   sidecar_warnings?: Array<{ file: string; error: string }>;
   model_families?: Record<string, number>;
   sequence_clustering?: { method: string; min_seq_id: number; cluster_count: number; clusters: Array<{ cluster_id: string; size: number; representative: string }> };
@@ -298,6 +365,7 @@ export interface TriageResponse {
     headline_rate_key: 'concordance_rate_direct';
     direct_count: number;
     derived_count: number;
+    censored_strong_count?: number;
     assumed_competitive_count: number;
     functional_only_count: number;
     not_assessed_count: number;

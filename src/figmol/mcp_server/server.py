@@ -397,6 +397,10 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
         return {
             "folder": res["folder"],
             "scanned_count": res["scanned_count"],
+            # Truncation and sidecar-warning honesty must survive the hand-picked projection: a caller
+            # reading only `scanned_count` would otherwise take it for the whole folder.
+            "discovered_count": res["discovered_count"],
+            "files_truncated": res["files_truncated"],
             "succeeded_count": res["succeeded_count"],
             # Both blocks are promised by this docstring and by docs/WET_LAB_POTENCY_POLICY.md, so
             # they must actually be returned: a caller seeing only `top_candidates` cannot tell which
@@ -408,7 +412,9 @@ def build_mcp_server(default_engine: StudioEngine | None = None) -> MCPServer:
             # Sidecar warnings must reach MCP clients too: a caller that only sees `succeeded_count`
             # cannot tell that a whole assay sidecar was skipped.
             "sidecar_warning_count": res["sidecar_warning_count"],
+            "sidecar_warning_total": res["sidecar_warning_total"],
             "sidecar_warnings_suppressed": res["sidecar_warnings_suppressed"],
+            "sidecar_warnings_truncated": res["sidecar_warnings_truncated"],
             "sidecar_warnings": res["sidecar_warnings"],
             "exported_files": out_files,
         }

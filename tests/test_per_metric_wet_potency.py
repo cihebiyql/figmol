@@ -353,10 +353,14 @@ def test_censored_kd_above_the_line_is_indeterminate_not_weak(tmp_path: Path):
     assert hi["wet_assessment_status"] == "censored_above_threshold"
     assert "far stronger" in hi["wet_assessment_detail"]
 
-    # A bound BELOW the line is still sound: the true value can only be stronger.
+    # A bound BELOW the line is still sound, and stays in its own censored tier so upper bounds
+    # never inflate the headline point-estimate concordance rate.
     lo = rows["pose_bound_lo"]
     assert lo["wet_potency_call"] == "strong"
-    assert lo["dry_wet_concordance"] in _CONCLUSIVE
+    assert lo["dry_wet_concordance"] in {"concordant_hit_censored", "wet_surprise_censored"}
+    assert lo["wet_assessment_status"] == "assessed_censored"
+    assert res["wet_assessment_summary"]["censored_strong_count"] == 1
+    assert res["wet_assessment_summary"]["concordance_denominator"] == 0
 
     # And the wrong call must not be frozen into the CSV either.
     crow = _csv_by_name(res)["pose_bound_hi"]
@@ -1209,7 +1213,7 @@ def test_qc_gate_is_one_predicate_not_a_per_field_patch(tmp_path: Path):
 
 
 def test_overlay_corrects_the_base_layer_for_every_correctable_field(tmp_path: Path):
-    """`*_wetlab_overlay.json` exists to correct `assay_link.json`, so it must win on data fields."""
+    """`*_wetlab_overlay.json` corrects assay context at equal tier, and corrects plate/well via stronger match tier."""
     base = {
         "candidate_id": "p",
         "ki_nm": 0.85,
@@ -1225,20 +1229,19 @@ def test_overlay_corrects_the_base_layer_for_every_correctable_field(tmp_path: P
         "ci_high_nm": 1.5,
         "assay_status": "PASS",
     }
-    overlay = {
+    # Equal match tier: overlay corrects assay context fields and tightens inhibition_mode.
+    overlay_ctx = {
         "inhibition_mode": "non_competitive",
         "km_uM": 99.0,
         "substrate_conc_uM": 11.0,
         "tm_c": 71.2,
         "monomer_pct": 95.1,
-        "plate": "OVERLAY_PLATE",
-        "well": "H12",
         "spr_model": "mtl",
         "ci_low_nm": 0.1,
         "ci_high_nm": 9.9,
     }
     row = _rows_by_name(
-        triage_folder(_build_batch_with_overlays(tmp_path, [base], {"p": overlay}))
+        triage_folder(_build_batch_with_overlays(tmp_path, [base], {"p": overlay_ctx}, name="ov_ctx"))
     )["p"]
     af = row["assay_feedback"]
 
@@ -1246,15 +1249,29 @@ def test_overlay_corrects_the_base_layer_for_every_correctable_field(tmp_path: P
     assert row["wet_inhibition_mode"] == "non_competitive"
     assert row["wet_assessment_status"] == "inhibition_mode_not_comparable"
 
-    # ... and every other field reached by the same inverted precedence.
+    # ... and every assay-context field reached by overlay correction at equal tier.
     assert af["km_uM"] == 99.0
     assert af["substrate_conc_uM"] == 11.0
     assert af["tm_c"] == 71.2
     assert af["monomer_pct"] == 95.1
-    assert af["plate"] == "OVERLAY_PLATE"
-    assert af["well"] == "H12"
     assert af["spr_model"] == "mtl"
     assert af["ci_low_nm"] == 0.1 and af["ci_high_nm"] == 9.9
+
+    # Sample-identity fields (`plate`/`well`) require a stronger identity match tier (`p.cif` vs `p`)
+    # so equal-tier diverging sample identities are never silently overwritten.
+    tdir_id = _build_batch(tmp_path, [base], name="ov_plate_stronger")
+    (tdir_id / "p_wetlab_overlay.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_wetlab_overlay.v1",
+                "assays": [{"candidate_id": "p.cif", "plate": "OVERLAY_PLATE", "well": "H12"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    af_id = _rows_by_name(triage_folder(tdir_id))["p"]["assay_feedback"]
+    assert af_id["plate"] == "OVERLAY_PLATE"
+    assert af_id["well"] == "H12"
 
 
 def test_overlay_may_correct_data_but_never_relax_a_safety_verdict(tmp_path: Path):
@@ -1931,7 +1948,8 @@ def test_noncanonical_qc_alarms_and_assay_notes_survive_with_and_without_overlay
             )
         )
     )["p"]
-    assert row_both["assay_feedback"]["qc_alarms"] == ["high_chi2", "ov_drift"]
+    assert {"high_chi2", "ov_drift"} <= set(row_both["assay_feedback"]["qc_alarms"])
+    assert "assay_key_alias_normalized" in row_both["assay_feedback"]["qc_alarms"]
     assert row_both["assay_feedback"]["assay_note"] == "base note | overlay note"
 
 

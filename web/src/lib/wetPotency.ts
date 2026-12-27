@@ -22,11 +22,15 @@ export type Tone = 'ok' | 'warn' | 'danger' | 'special' | 'muted';
  */
 export const CONCORDANCE_META: Record<string, { zh: string; en: string; group: number; rank: number; tone: Tone }> = {
   concordant_hit: { zh: '干湿一致命中', en: 'Dry-Wet Hit', group: 0, rank: 0, tone: 'ok' },
+  // Calls resting on a censored bound (slow dissociation): real, but kept apart from headline point concordance.
+  concordant_hit_censored: { zh: '干湿一致（删失界）', en: 'Hit (censored)', group: 0, rank: 0.5, tone: 'ok' },
   wet_surprise: { zh: '湿实验惊喜', en: 'Wet Hit', group: 0, rank: 1, tone: 'special' },
+  wet_surprise_censored: { zh: '湿实验惊喜（删失界）', en: 'Wet Hit (censored)', group: 0, rank: 1.5, tone: 'special' },
   concordant_inactive: { zh: '干湿一致弱', en: 'Both Weak', group: 0, rank: 2, tone: 'muted' },
   dry_false_positive: { zh: '干湿背离', en: 'Dry FP', group: 0, rank: 3, tone: 'warn' },
   dry_pose_fail: { zh: '构象质检未过', en: 'PB Fail', group: 2, rank: 0, tone: 'danger' },
   assay_qc_fail: { zh: '实验 QC 不通过', en: 'Assay FAIL', group: 2, rank: 1, tone: 'danger' },
+  assay_identity_ambiguous: { zh: '实验身份存疑', en: 'Assay Ambiguous', group: 2, rank: 2, tone: 'danger' },
   unpaired: { zh: '未配对', en: 'Unpaired', group: 3, rank: 0, tone: 'muted' },
 };
 
@@ -170,7 +174,12 @@ export function hasRealAssay(af: TriageCandidate['assay_feedback']): boolean {
     (af.monomer_pct != null && Number.isFinite(af.monomer_pct)) ||
     Boolean(af.assay_status && af.assay_status.trim()) ||
     Boolean(af.qc_status && af.qc_status.trim()) ||
-    Boolean(af.qc_alarms && af.qc_alarms.length > 0)
+    Boolean(af.qc_alarms && af.qc_alarms.length > 0) ||
+    Boolean(af.assay_identity_status) ||
+    Boolean(af.assay_conflicts && af.assay_conflicts.length > 0) ||
+    // Evidence we declined to USE is still evidence, and must not render as "never tested".
+    (af.reported_kinetic_kd_nm != null && Number.isFinite(af.reported_kinetic_kd_nm)) ||
+    Boolean(af.unreadable_status_tokens && af.unreadable_status_tokens.length > 0)
   );
 }
 

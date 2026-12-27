@@ -480,12 +480,36 @@ def test_shape_a_non_string_complex_cif_is_reported_not_silently_dropped(tmp_pat
 
 
 def _value_carriers(res: dict, tdir: Path) -> list[str]:
-    """Relative paths of every scanned structure that ended up carrying the assay value."""
+    """Relative paths of every scanned structure that ended up carrying an assay value."""
     out = []
     for c in res["candidates"]:
-        if c.get("assay_feedback"):
+        af = c.get("assay_feedback")
+        if isinstance(af, dict) and any(
+            af.get(k) is not None for k in ("kd_nm", "kd_nm_upper_bound", "ki_nm", "ic50_nm", "ec50_nm")
+        ):
             out.append(Path(c["path"]).relative_to(tdir).as_posix())
     return sorted(out)
+
+
+def _dry_value_carriers(res: dict, tdir: Path) -> list[str]:
+    """Relative paths of every scanned structure that received a FigDock dry-side docking score."""
+    out = []
+    for c in res["candidates"]:
+        if c.get("vina_kcal_mol") is not None:
+            out.append(Path(c["path"]).relative_to(tdir).as_posix())
+    return sorted(out)
+
+
+def _single_bundle_folder(tmp_path: Path, name: str, files: dict[str, str], record: dict) -> Path:
+    tdir = tmp_path / name
+    for rel, src in files.items():
+        dest = tdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(BENCH / src, dest)
+    (tdir / "triage_bundle.json").write_text(
+        json.dumps({"schema": "figdock.triage_sidecar.v1", "candidates": [record]}), encoding="utf-8"
+    )
+    return tdir
 
 
 def _single_record_folder(tmp_path: Path, name: str, files: dict[str, str], record: dict) -> Path:
@@ -697,12 +721,23 @@ def test_declared_directory_is_never_escaped_by_global_name_completion(tmp_path:
 
 
 def test_bare_name_without_a_separator_still_resolves_folder_wide(tmp_path: Path):
-    """Invariant A, other half: restricting declared directories must not break plain names."""
-    tdir = _single_record_folder(
-        tmp_path, "bare_still_global", {"sub/only.cif": "1M17.cif"}, {"candidate_id": "only", "kd_nm": 5.0}
+    """Invariant A, other half: dry-side bare names resolve folder-wide, while wet-lab bare names refuse cross-dir."""
+    dry_dir = _single_bundle_folder(
+        tmp_path,
+        "bare_still_global_dry",
+        {"sub/only.cif": "1M17.cif"},
+        {"candidate_id": "only", "generator": "figdock:vina", "vina_kcal_mol": -9.4},
     )
-    res = triage_folder(tdir)
-    assert _value_carriers(res, tdir) == ["sub/only.cif"]
+    dry_res = triage_folder(dry_dir)
+    assert _dry_value_carriers(dry_res, dry_dir) == ["sub/only.cif"]
+
+    # Wet-lab layers enforce the stricter refusal: root bare stem must never attach across directories.
+    wet_dir = _single_record_folder(
+        tmp_path, "bare_wet_refused", {"sub/only.cif": "1M17.cif"}, {"candidate_id": "only", "kd_nm": 5.0}
+    )
+    wet_res = triage_folder(wet_dir)
+    assert _value_carriers(wet_res, wet_dir) == []
+    assert wet_res["candidates"][0]["assay_identity_rejected"] == "wetlab_bare_stem_match_rejected"
 
 
 def test_empty_path_field_is_not_reported_as_a_missing_field(tmp_path: Path):
@@ -954,7 +989,8 @@ def test_match_rule_separates_scope_from_strictness(tmp_path: Path):
 def test_all_four_separator_by_extension_combinations(tmp_path: Path):
     """The same target file must be reachable whether or not the identifier spells the extension.
 
-    separator x extension, all four:
+    separator x extension, all four (exercised on dry-side FigDock metadata, where folder-wide
+    bare completion is permitted; wet-lab layers additionally enforce same-directory/path refusal):
       no sep  + no ext  -> folder-wide, stem match
       no sep  + ext     -> folder-wide, filename match   (the case that used to fail)
       sep     + no ext  -> that directory only, stem match
@@ -968,9 +1004,14 @@ def test_all_four_separator_by_extension_combinations(tmp_path: Path):
         "path_with_ext": "sub/deep/cyc57.cif",
     }
     for label, ident in cases.items():
-        tdir = _single_record_folder(tmp_path, f"combo_{label}", files, {"candidate_id": ident, "kd_nm": 5.0})
+        tdir = _single_bundle_folder(
+            tmp_path,
+            f"combo_{label}",
+            files,
+            {"candidate_id": ident, "generator": "figdock:vina", "vina_kcal_mol": -9.1},
+        )
         res = triage_folder(tdir)
-        assert _value_carriers(res, tdir) == ["sub/deep/cyc57.cif"], (
+        assert _dry_value_carriers(res, tdir) == ["sub/deep/cyc57.cif"], (
             f"{label} ({ident!r}) did not reach the file: {res['sidecar_warnings']}"
         )
 
@@ -986,12 +1027,15 @@ def test_extension_blame_only_when_the_extension_really_differs(tmp_path: Path):
     assert len(undecided) == 1
     assert "declared extension '.cif' does not match" in undecided[0]["error"]
 
-    # Matching extension in a nested directory -> must resolve, so there is nothing to blame.
-    tdir2 = _single_record_folder(
-        tmp_path, "ext_actually_matches", {"sub/deep/cyc57.cif": "5O45.cif"}, {"candidate_id": "cyc57.cif", "kd_nm": 5.0}
+    # Matching extension in a nested directory -> must resolve on dry-side, so nothing to blame.
+    tdir2 = _single_bundle_folder(
+        tmp_path,
+        "ext_actually_matches",
+        {"sub/deep/cyc57.cif": "5O45.cif"},
+        {"candidate_id": "cyc57.cif", "generator": "figdock:vina", "vina_kcal_mol": -8.8},
     )
     res2 = triage_folder(tdir2)
-    assert _value_carriers(res2, tdir2) == ["sub/deep/cyc57.cif"]
+    assert _dry_value_carriers(res2, tdir2) == ["sub/deep/cyc57.cif"]
     assert not any("declared extension" in w["error"] for w in res2["sidecar_warnings"]), (
         "an extension that matches was blamed anyway"
     )

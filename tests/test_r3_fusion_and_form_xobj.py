@@ -273,9 +273,12 @@ def test_adversarial_sidecar_collisions_overlay_merge_qc_fdr_and_csv_exporters(t
     assert "unknown_xc50_metric:WEIRD" in c_fdr["assay_feedback"]["qc_alarms"]
     assert c_fdr["dry_wet_concordance"] == "assay_qc_fail"
 
-    # Conflicting duplicate `dup_pose` MUST be dropped rather than silently attaching wrong Kd!
+    # Conflicting duplicate `dup_pose` MUST NOT attach a Kd. It now reports the collision explicitly
+    # instead of returning a bare `None`, so that a FAIL in the other layer cannot vanish with it.
     c_dup = by_rel["dup_pose.cif"]
-    assert c_dup["assay_feedback"] is None
+    assert c_dup["assay_feedback"] is not None
+    assert c_dup["assay_feedback"]["kd_nm"] is None
+    assert c_dup["assay_feedback"]["assay_identity_status"] == "ambiguous_assay_identity"
 
     # Claude Final Sign-Off P1-A: identical sidecar rows carrying NaN floats MUST NOT trigger false ambiguity drops!
     nan_warnings = _SidecarWarnings()
@@ -496,3 +499,4 @@ def test_adversarial_pdf_et_in_string_indirect_length_and_deep_resources():
     ext_deep = extract_pdf_text(b"".join(chunks), fallback_title="DeepResources")
     assert (time.perf_counter() - t1) < 2.0
     assert ext_deep.status == "ok" and "Met769 hinge hydrogen bond preserved safely" in ext_deep.pages[0]
+

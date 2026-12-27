@@ -23,6 +23,7 @@ import {
   PENDING_BADGE_CLASS,
   compareByAssessment,
   compareByWetAffinity,
+  fmtNm,
   hasRealAssay,
   headlineConcordance,
   pendingCaveat,
@@ -58,6 +59,50 @@ const VETO_LABELS: Record<string, { zh: string; en: string }> = {
   developability_risk: { zh: '成药性红灯', en: 'Dev risk' },
 };
 
+/** Explain, in the row, why a measured number is not being used as a potency call. */
+function affinityCaveat(
+  af: NonNullable<TriageCandidate['assay_feedback']>,
+  lang: 'zh' | 'en',
+): { label: string; title: string; tone: 'warn' | 'ok' } | null {
+  if (af.affinity_censored && af.censor_reason) {
+    return {
+      tone: 'ok',
+      label:
+        lang === 'zh'
+          ? `Kd ≤ ${fmtNm(af.kd_nm_upper_bound ?? 0)}（解离过慢，上界）`
+          : `Kd ≤ ${fmtNm(af.kd_nm_upper_bound ?? 0)} (slow off-rate, bound)`,
+      title:
+        lang === 'zh'
+          ? `${af.censor_reason}：拟合出的 k_off 是上界，因此动力学 Kd 是真实 Kd 的上界——至少这么紧，可能更紧。报告值 ${af.reported_kinetic_kd_nm ?? '-'} nM。`
+          : `${af.censor_reason}: the fitted k_off is an upper bound, so the kinetic Kd bounds the true Kd from above - at least this tight, possibly tighter. Reported ${af.reported_kinetic_kd_nm ?? '-'} nM.`,
+    };
+  }
+  if (af.affinity_unavailable_kinetic) {
+    return {
+      tone: 'warn',
+      label:
+        lang === 'zh'
+          ? `动力学 Kd 不可用（报告 ${af.reported_kinetic_kd_nm ?? '-'} nM）`
+          : `Kinetic Kd unusable (reported ${af.reported_kinetic_kd_nm ?? '-'} nM)`,
+      title: af.affinity_unavailable_reason ?? '',
+    };
+  }
+  return null;
+}
+
+/** Human-readable account of an unresolved assay identity, with both candidate values and sources. */
+function assayConflictTitle(af: NonNullable<TriageCandidate['assay_feedback']>, lang: 'zh' | 'en'): string {
+  const head =
+    lang === 'zh'
+      ? '两条同等强度的实验记录互相矛盾，因此没有取值：'
+      : 'Two equally-strong assay records contradict each other, so no value was published:';
+  const lines = (af.assay_conflicts ?? []).map(
+    (k) =>
+      `${k.kind} · ${k.field}: ${String(k.overlay_value)} @ ${k.overlay_source ?? '?'} (${k.overlay_match_tier ?? '-'})` +
+      ` vs ${String(k.base_value)} @ ${k.base_source ?? '?'} (${k.base_match_tier ?? '-'})`,
+  );
+  return [head, ...lines].join('\n');
+}
 function toneBadgeClass(tone: 'ok' | 'warn' | 'danger' | 'special' | 'muted'): string {
   if (tone === 'ok') return 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]';
   if (tone === 'warn') return 'bg-[var(--fm-warn-bg)] text-[var(--fm-warn-ink)] border border-[var(--fm-warn-border)]';
@@ -71,6 +116,9 @@ function assayQcTone(status?: string | null): 'ok' | 'warn' | 'danger' | 'muted'
   if (s === 'PASS' || s === 'CONFIRMED_HIT' || s === 'HIT') return 'ok';
   if (s === 'WARN' || s === 'WEAK' || s === 'BORDERLINE') return 'warn';
   if (s === 'FAIL' || s === 'REJECT' || s === 'INACTIVE') return 'danger';
+  // `INDETERMINATE (...)` comes from the backend label ceiling: the verdict is unknown, so the badge
+  // must stay neutral. It already falls through to 'muted'; named here so the intent is visible.
+  if (s.startsWith('INDETERMINATE')) return 'muted';
   return 'muted';
 }
 
@@ -442,15 +490,41 @@ export function BatchTriageDrawer({
                       : 'PB N/A'}
                   </span>
                 )}
-                {(triageData.sidecar_warning_count ?? 0) > 0 && (
+                {(triageData.sidecar_warning_total ?? triageData.sidecar_warning_count ?? 0) > 0 && (
                   <span
-                    title={(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`).join('\n')}
+                    data-testid="triage-sidecar-warning-badge"
+                    title={[
+                      ...(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`),
+                      ...(triageData.sidecar_warnings_truncated
+                        ? [
+                            lang === 'zh'
+                              ? `（仅显示前 ${triageData.sidecar_warnings?.length ?? 0} 条，共 ${triageData.sidecar_warning_total} 条）`
+                              : `(showing first ${triageData.sidecar_warnings?.length ?? 0} of ${triageData.sidecar_warning_total})`,
+                          ]
+                        : []),
+                    ].join('\n')}
                     className="inline-flex items-center gap-1 font-semibold text-[var(--fm-warn-ink)]"
                   >
                     <AlertTriangle className="w-3 h-3" />
                     {lang === 'zh'
-                      ? `边车告警 ${triageData.sidecar_warning_count}`
-                      : `Sidecar Warn ${triageData.sidecar_warning_count}`}
+                      ? `边车告警 ${triageData.sidecar_warning_total ?? triageData.sidecar_warning_count}${triageData.sidecar_warnings_truncated ? '（已截断）' : ''}`
+                      : `Sidecar Warn ${triageData.sidecar_warning_total ?? triageData.sidecar_warning_count}${triageData.sidecar_warnings_truncated ? ' (truncated)' : ''}`}
+                  </span>
+                )}
+                {triageData.files_truncated && (
+                  <span
+                    data-testid="triage-scan-truncated-badge"
+                    title={
+                      lang === 'zh'
+                        ? `文件夹内共发现 ${triageData.discovered_count} 个结构，仅扫描了前 ${triageData.scanned_count} 个`
+                        : `${triageData.discovered_count} structures found, only the first ${triageData.scanned_count} scanned`
+                    }
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--fm-warn-ink)]"
+                  >
+                    <AlertTriangle className="w-3 h-3" />
+                    {lang === 'zh'
+                      ? `扫描截断 ${triageData.scanned_count}/${triageData.discovered_count}`
+                      : `Scan truncated ${triageData.scanned_count}/${triageData.discovered_count}`}
                   </span>
                 )}
               </div>
@@ -793,7 +867,20 @@ export function BatchTriageDrawer({
                         {c.name}
                       </span>
                       {c.is_pareto_optimal && (
-                        <span className="px-1 py-0.5 rounded bg-[var(--fm-accent)] text-white text-[9px] font-bold shrink-0">
+                        <span
+                          title={
+                            c.assay_feedback?.qc_pass === false
+                              ? lang === 'zh'
+                                ? 'Pareto 前沿只由干端指标（composite/ΔSASA/冲突）决定，不含湿实验 QC——这一行的实验 QC 未通过'
+                                : 'The Pareto frontier is computed from dry metrics only (composite/ΔSASA/clashes) and ignores wet-lab QC - this row FAILED assay QC'
+                              : undefined
+                          }
+                          className={`px-1 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                            c.assay_feedback?.qc_pass === false
+                              ? 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] line-through'
+                              : 'bg-[var(--fm-accent)] text-white'
+                          }`}
+                        >
                           Pareto
                         </span>
                       )}
@@ -953,6 +1040,65 @@ export function BatchTriageDrawer({
                               {wetAff.assumedCompetitive ? (lang === 'zh' ? '·假定竞争性' : ' · assumed competitive') : ''}
                             </span>
                           )}
+                          {c.assay_feedback.affinity_range_nm && (
+                            <span
+                              data-testid={`triage-assay-range-${c.name}`}
+                              title={
+                                lang === 'zh'
+                                  ? `${c.assay_feedback.replicate_n ?? 2} 次重复，发布区间而非挑选其一；槽位里的单值是几何均值`
+                                  : `${c.assay_feedback.replicate_n ?? 2} replicates; the interval is published rather than one value selected (slot value is the geometric mean)`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold"
+                            >
+                              {fmtNm(c.assay_feedback.affinity_range_nm[0])}–{fmtNm(c.assay_feedback.affinity_range_nm[1])}
+                            </span>
+                          )}
+                          {(() => {
+                            const caveat = affinityCaveat(c.assay_feedback!, lang);
+                            return caveat ? (
+                              <span
+                                data-testid={`triage-assay-caveat-${c.name}`}
+                                title={caveat.title}
+                                className={`px-1.5 py-0.5 rounded font-semibold ${toneBadgeClass(caveat.tone)}`}
+                              >
+                                {caveat.label}
+                              </span>
+                            ) : null;
+                          })()}
+                          {(c.assay_feedback.unreadable_status_tokens ?? []).length > 0 && (
+                            <span
+                              data-testid={`triage-assay-unreadable-${c.name}`}
+                              title={
+                                (lang === 'zh'
+                                  ? '实验室给出的判定词本工具无法识别，已原样保留，结论按未知处理：'
+                                  : 'The lab gave a verdict this tool cannot classify; kept verbatim, conclusion left unknown: ') +
+                                (c.assay_feedback.unreadable_status_tokens ?? []).join(', ')
+                              }
+                              className={`px-1.5 py-0.5 rounded font-bold ${toneBadgeClass('warn')}`}
+                            >
+                              {lang === 'zh' ? '判定词无法识别' : 'Verdict unreadable'}
+                            </span>
+                          )}
+                          {c.assay_feedback.assay_identity_status && (
+                            <span
+                              data-testid={`triage-assay-ambiguous-${c.name}`}
+                              title={assayConflictTitle(c.assay_feedback, lang)}
+                              className={`px-1.5 py-0.5 rounded font-bold ${toneBadgeClass('danger')}`}
+                            >
+                              {lang === 'zh' ? '身份存疑 · 未取值' : 'Identity ambiguous · no value'}
+                            </span>
+                          )}
+                          {c.assay_feedback.match_tier && (
+                            <span
+                              title={
+                                `overlay: ${c.assay_feedback.overlay_source ?? '-'} (${c.assay_feedback.overlay_match_tier ?? '-'})\n` +
+                                `base: ${c.assay_feedback.base_source ?? '-'} (${c.assay_feedback.base_match_tier ?? '-'})`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] font-medium"
+                            >
+                              {lang === 'zh' ? `配对 ${c.assay_feedback.match_tier}` : `match ${c.assay_feedback.match_tier}`}
+                            </span>
+                          )}
                           {c.assay_feedback.tm_c != null && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] font-semibold">
                               Tm {c.assay_feedback.tm_c.toFixed(1)}°C
@@ -985,8 +1131,22 @@ export function BatchTriageDrawer({
                           )}
                         </>
                       ) : (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)] font-medium">
-                          {lang === 'zh' ? '湿实验 Assay: N/A' : 'Wet-Lab Assay: N/A'}
+                        <span
+                          data-testid={c.assay_identity_rejected ? `triage-assay-rejected-${c.name}` : undefined}
+                          title={c.assay_identity_rejected_source ?? undefined}
+                          className={`px-1.5 py-0.5 rounded font-medium ${
+                            c.assay_identity_rejected
+                              ? toneBadgeClass('warn')
+                              : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-muted)]'
+                          }`}
+                        >
+                          {c.assay_identity_rejected
+                            ? lang === 'zh'
+                              ? '湿实验记录因仅能靠文件名词干匹配而被拒'
+                              : 'Wet-lab record refused: bare-stem match only'
+                            : lang === 'zh'
+                              ? '湿实验 Assay: N/A'
+                              : 'Wet-Lab Assay: N/A'}
                         </span>
                       )}
                     </div>
