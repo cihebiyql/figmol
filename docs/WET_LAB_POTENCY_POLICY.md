@@ -151,6 +151,14 @@ be overridden, and is written back into the output** — exactly the requirement
 threshold itself. `triage_folder(ambiguous_band_factor=3.0)` records
 `ambiguous_band_source: "user"`.
 
+The floor is **enforced, not merely documented**:
+
+| Value | Behaviour |
+| --- | --- |
+| `> 1` and `>= 3` | Accepted silently. |
+| `> 1` but `< 3` | Accepted, but emits a `UserWarning` and sets `ambiguous_band_below_floor: true` plus `ambiguous_band_warning` in the policy block and in every CSV row. |
+| `<= 1` | **Refused.** A factor of 1 collapses the soft zone to nothing, switching off the convention-softness half of the band entirely. Disabling a safeguard must not be reachable by passing an innocuous-looking number. |
+
 ### Reporting an interval
 
 Put `ci_low_nm` / `ci_high_nm` on the AssayLink record. For a converted IC50 the interval is scaled
@@ -274,7 +282,8 @@ are facts about the molecule.
 | `conversion_context_conflict` | Both conversion contexts supplied; a human must pick one. |
 | `inhibition_mode_not_comparable` | Reported mode is non/un/mixed-competitive, or unrecognized. |
 | `censored_above_threshold` | Only an upper bound, above the line. |
-| `gated` | Assay QC/FDR or PoseBusters gate fired. |
+| `context_unparseable` | A context field was filled in with something unreadable — fix the value, don't re-add the field. |
+| `gated` | Assay QC/FDR or PoseBusters gate fired; no strength call is emitted. |
 | `unmeasured` | No wet value reported. |
 
 ### Wording points at the missing input
@@ -359,6 +368,59 @@ An override that is supplied but unparseable (`nan`, `"abc"`, `""`, `inf`) raise
 swallowed, and in particular a failed override is **never** recorded as `source: "default"` — that
 would tell the user the project convention was applied when their value had in fact been dropped.
 Omitting a parameter entirely is the only way to ask for the default.
+
+## QC failure is one gate, not a set of per-field patches
+
+A QC failure suppresses the potency values — and therefore any strength call — regardless of which
+field carried the failure. The gate is keyed on the **single resolved `qc_pass` verdict**, which
+already subsumes every route into it: `fdr_pass=False` (which forces `qc_status="FAIL"`), a
+FAIL-classified `assay_status`, and a FAIL-classified `overall_qc`. Suppressed rows carry the
+`qc_failed_potency_suppressed` alarm.
+
+Gating on `fdr_pass` alone previously let an `assay_status=FAIL` row keep
+`wet_potency_call="strong"` in the row and in the exported CSV, with only `wet_assessment_status`
+disclosing that it had been gated. Any future QC route that lands in `qc_pass` is covered by the
+same predicate, with no new per-field patch.
+
+## Layer precedence: the overlay corrects the base
+
+`*_wetlab_overlay.json` exists to correct `assay_link.json`, so for **data** fields the overlay
+wins. `_merge_assay_layers` layers non-null base fields on top of the overlay, which inverts this;
+`_apply_overlay_corrections` restores the intended precedence afterwards, uniformly over
+`OVERLAY_CORRECTABLE_FIELDS`, so no single field is special-cased.
+
+Correctable (overlay wins): all affinity values and bounds, `xc50_*`, `tm_c`, `monomer_pct`, the
+Cheng-Prusoff context fields, `inhibition_mode` / `inhibition_type`, the interval bounds, `plate`,
+`well`, `spr_model`, `status`.
+
+**Not** correctable, by design — an overlay may correct a measurement but may never relax a safety
+verdict:
+
+| Field | Rule that keeps winning |
+| --- | --- |
+| `fdr_pass`, `k_off_identifiable` | `False` in **either** layer wins. |
+| `assay_status`, `overall_qc` | The stricter QC verdict wins. |
+| `qc_alarms`, `assay_note` | Unioned / concatenated — neither layer can erase the other. |
+
+## Unparseable is not missing
+
+A context field that was supplied but cannot be parsed (`km_uM: "abc"`) is reported as
+`context_unparseable`, raises an `unparseable_<field>:<value>` alarm quoting the offending text, and
+gets advice to *correct* the value. Telling someone to "add Km" when they already typed one sends
+them looking for the wrong problem. A genuinely absent field keeps the original `context_incomplete`
+advice.
+
+## Provenance in the exports
+
+Two levels, because a CSV row cannot carry a batch-level fact:
+
+- **Per row** — `wet_potency_threshold_nm`, `wet_potency_threshold_source`,
+  `wet_ambiguous_band_factor`, `wet_ambiguous_band_source`, `wet_ambiguous_band_below_floor`. A CSV
+  read in isolation can always state which lines produced its calls.
+- **Per batch** — `triage_summary.policy.json`, written beside `triage_summary.csv` by the CLI and
+  the MCP tool (`export_triage_policy_sidecar`). It carries the full `wet_potency_policy`, the
+  `wet_assessment_summary` with both concordance denominators, and a caption note reminding the
+  reader to state the direct vs derived split.
 
 ## Settled questions
 

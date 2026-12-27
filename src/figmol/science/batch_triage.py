@@ -12,6 +12,7 @@ import json
 import math
 import re
 import unicodedata
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -393,6 +394,9 @@ class WetPotencyPolicy:
     ec50_criterion: Ec50Criterion | None = None
     ambiguous_band_factor: float = AMBIGUOUS_BAND_FACTOR
     ambiguous_band_source: str = "default"
+    #: Set when the caller chose a width below `AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR`; surfaced in
+    #: `as_dict()` so the weakened band is visible in the output, not only at call time.
+    ambiguous_band_below_floor_warning: str | None = None
     # DELIBERATELY EMPTY -- do not fill this in.
     #
     # This slot is kept so the question stays answered rather than re-opened, and its emptiness is
@@ -424,17 +428,34 @@ class WetPotencyPolicy:
         if aff is not None and aff <= 0:
             raise ValueError(f"affinity_threshold_nm must be > 0, got {affinity_threshold_nm!r}")
         band = _require_override("ambiguous_band_factor", ambiguous_band_factor)
-        if band is not None and band < 1.0:
-            raise ValueError(
-                f"ambiguous_band_factor must be >= 1, got {ambiguous_band_factor!r}"
-                f" (default {AMBIGUOUS_BAND_FACTOR:g}x; {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x is the defensible floor)"
-            )
+        band_warning: str | None = None
+        if band is not None:
+            if band <= 1.0:
+                # A factor of 1 collapses the soft zone to nothing, which silently switches the
+                # convention-softness half of the ambiguous band off entirely. Disabling a safeguard
+                # must not be reachable by passing an innocuous-looking number.
+                raise ValueError(
+                    f"ambiguous_band_factor must be > 1, got {ambiguous_band_factor!r}: a factor of"
+                    f" {band:g} removes the soft zone altogether and disables the convention-softness"
+                    f" half of the ambiguous band. The default is {AMBIGUOUS_BAND_FACTOR:g}x and"
+                    f" {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x is the defensible floor."
+                )
+            if band < AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:
+                # Allowed, but never silently: the documented floor has to bite somewhere.
+                band_warning = (
+                    f"ambiguous_band_factor={band:g}x is below the documented defensible floor of"
+                    f" {AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR:g}x (the commonly cited order of magnitude for"
+                    " cross-platform Kd reproducibility). Calls near the threshold will be more decisive"
+                    " than the measurements support."
+                )
+                warnings.warn(band_warning, UserWarning, stacklevel=2)
         return cls(
             affinity_threshold_nm=aff if aff is not None else AFFINITY_THRESHOLD_DEFAULT_NM,
             affinity_threshold_source="user" if aff is not None else "default",
             ec50_criterion=Ec50Criterion.parse(ec50_criterion),
             ambiguous_band_factor=band if band is not None else AMBIGUOUS_BAND_FACTOR,
             ambiguous_band_source="user" if band is not None else "default",
+            ambiguous_band_below_floor_warning=band_warning,
         )
 
     @property
@@ -474,6 +495,8 @@ class WetPotencyPolicy:
             "ambiguous_band_factor": self.ambiguous_band_factor,
             "ambiguous_band_source": self.ambiguous_band_source,
             "ambiguous_band_defensible_floor": AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+            "ambiguous_band_below_floor": self.ambiguous_band_factor < AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR,
+            "ambiguous_band_warning": self.ambiguous_band_below_floor_warning,
             "ambiguous_band_rule": "union: reported CI crosses the threshold OR value inside the soft zone",
             "ic50_conversion": CHENG_PRUSOFF_DERIVATION,
         }
@@ -699,6 +722,7 @@ def _wet_potency_readout(
     interval = reported_interval_nm(assay)
 
     conversion_refusal: dict[str, Any] | None = None
+    unparseable_fields: list[str] = []
     if reported == "IC50":
         cp = cheng_prusoff_ki_nm(assay)
         if isinstance(cp, dict) and cp.get("refused"):
@@ -725,7 +749,19 @@ def _wet_potency_readout(
                 shift = float(cp["shift_factor"])
                 interval = (interval[0] / shift, interval[1] / shift)
         elif conversion_refusal is None:
-            detail = "Add [S] and Km (substrate_conc_uM + km_uM), or tracer and tracer Kd (tracer_conc_nM + tracer_kd_nM), to convert to Ki via Cheng-Prusoff"
+            # "You did not fill this in" and "you filled it in with something unreadable" are
+            # different problems. Telling someone to add Km when they already typed km_uM="abc"
+            # sends them hunting for the wrong thing.
+            bad_ctx = assay.get("unparseable_context_fields")
+            if isinstance(bad_ctx, dict) and bad_ctx:
+                spelled = ", ".join(f"{k}={v!r}" for k, v in sorted(bad_ctx.items()))
+                unparseable_fields = sorted(bad_ctx)
+                detail = (
+                    f"Cheng-Prusoff context was supplied but could not be parsed as a number: {spelled}."
+                    " Correct the value (plain decimal, in the unit named by the field) rather than adding the field again"
+                )
+            else:
+                detail = "Add [S] and Km (substrate_conc_uM + km_uM), or tracer and tracer Kd (tracer_conc_nM + tracer_kd_nM), to convert to Ki via Cheng-Prusoff"
 
     # Inhibition-mode gate. This is an ADMISSION question, not a threshold question: only a
     # competitive inhibitor's Ki is the dissociation constant of the inhibitor-target complex and
@@ -778,7 +814,10 @@ def _wet_potency_readout(
                 " with value_nm, readout and cell_system to enable a call"
             )
         elif reported == "IC50":
-            status = str(conversion_refusal["code"]) if conversion_refusal else "context_incomplete"
+            if conversion_refusal:
+                status = str(conversion_refusal["code"])
+            else:
+                status = "context_unparseable" if unparseable_fields else "context_incomplete"
         else:
             status = "threshold_undeclared"
             detail = detail or f"No threshold declared for {metric}"
@@ -839,6 +878,7 @@ def _wet_potency_readout(
         "interval_nm": list(interval) if interval else None,
         "ambiguous_reason": ambiguous_reason,
         "conversion_refusal": conversion_refusal,
+        "unparseable_context_fields": unparseable_fields or None,
         "is_functional": metric in FUNCTIONAL_METRICS,
     }
 
@@ -848,6 +888,7 @@ NOT_ASSESSED_STATUSES: tuple[str, ...] = (
     "ambiguous_band",
     "censored_above_threshold",
     "context_incomplete",
+    "context_unparseable",
     "conversion_context_conflict",
     "implausible_context",
     "inhibition_mode_not_comparable",
@@ -1125,6 +1166,57 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
     return merged
 
 
+# `_merge_assay_layers` layers non-null BASE fields on top of the overlay, so for every plain scalar
+# the base `assay_link.json` wins over the `*_wetlab_overlay.json` correction. That is backwards:
+# an overlay exists precisely to correct the base layer. These are the fields that inversion reaches
+# -- everything the triage reader consumes that `_merge_assay_layers` does not special-case.
+OVERLAY_CORRECTABLE_FIELDS: tuple[str, ...] = (
+    "kd_nm", "Kd_nM", "kd_nm_upper_bound",
+    "ic50_nm", "IC50_nM", "ec50_nm", "EC50_nM", "ki_nm", "Ki_nM",
+    "xc50_nm", "xc50_metric",
+    "tm_c", "monomer_pct",
+    "substrate_conc_uM", "substrate_conc_um", "km_uM", "km_um",
+    "tracer_conc_nM", "tracer_conc_nm", "tracer_kd_nM", "tracer_kd_nm",
+    "inhibition_mode", "inhibition_type",
+    "ci_low_nm", "ci_low_nM", "value_ci_low_nm",
+    "ci_high_nm", "ci_high_nM", "value_ci_high_nm",
+    "plate", "well", "spr_model", "spr_recommended_model",
+    "status",
+)
+
+# Deliberately NOT corrected, because these are strictness rules rather than data:
+#   `fdr_pass`, `k_off_identifiable`  -- False in EITHER layer must keep winning;
+#   `assay_status`, `overall_qc`      -- the stricter QC verdict must keep winning;
+#   `qc_alarms`, `assay_note`         -- unioned / concatenated, so neither layer may erase the other.
+# An overlay may correct a measurement; it may never relax a safety verdict.
+OVERLAY_NON_CORRECTABLE_FIELDS: tuple[str, ...] = (
+    "fdr_pass", "k_off_identifiable", "assay_status", "overall_qc", "qc_alarms", "assay_note", "note",
+)
+
+
+def _apply_overlay_corrections(
+    merged: dict[str, Any] | None,
+    overlay: dict[str, Any] | None,
+    base_rec: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Restore overlay-wins precedence for correctable data fields, post-merge.
+
+    This runs after `_merge_assay_layers` instead of inside it, so the layer merge's strictness
+    guarantees (False-wins booleans, stricter-QC-wins, unioned alarms and notes) are left exactly
+    as they are. Applied uniformly over `OVERLAY_CORRECTABLE_FIELDS`, so no single field -- such as
+    `inhibition_mode` -- is special-cased.
+    """
+    if merged is None or not isinstance(overlay, dict) or not isinstance(base_rec, dict):
+        return merged
+    for key in OVERLAY_CORRECTABLE_FIELDS:
+        val = overlay.get(key)
+        if val is None or val == "" or val == []:
+            continue
+        if merged.get(key) != val:
+            merged[key] = val
+    return merged
+
+
 def _load_bundle_and_assay_sidecars(
     base: Path,
     sidecar_warnings: list[dict[str, str]],
@@ -1264,6 +1356,32 @@ def _pick_first_float(*vals: Any) -> float | None:
         if f is not None:
             return f
     return None
+
+
+def _assay_number_or_bad(meta: dict[str, Any], *preferred_keys: str) -> tuple[float | None, str | None]:
+    """Like `_assay_number`, but distinguishes "absent" from "supplied and unparseable".
+
+    Returns `(value, bad_raw)`. A `bad_raw` of `None` with a `None` value means the field was simply
+    not provided. A non-`None` `bad_raw` means the user DID fill the field and it could not be
+    parsed -- those two cases must never produce the same message, because telling someone to
+    "add Km" when they already typed `km_uM="abc"` sends them looking for the wrong problem.
+    """
+    present_raw: Any = None
+    wanted = {k.casefold() for k in preferred_keys}
+    for key in (*preferred_keys, *sorted(k for k in meta if k.casefold() in wanted)):
+        if key not in meta:
+            continue
+        raw = meta.get(key)
+        if raw is None:
+            continue
+        val = _safe_float(raw)
+        if val is not None:
+            return val, None
+        if present_raw is None:
+            present_raw = raw
+    if present_raw is None:
+        return None, None
+    return None, str(present_raw)[:48]
 
 
 def _assay_number(meta: dict[str, Any], *preferred_keys: str) -> float | None:
@@ -1699,7 +1817,7 @@ def triage_folder(
         # Strictly preserves native physical modalities, QC/FDR gating & censored bounds (never fabricates point Kd!)
         ov_meta = assay_overlay_index.lookup(fpath, base, allow_bare_stem=allow_bare)
         bs_meta = assay_base_index.lookup(fpath, base, allow_bare_stem=allow_bare)
-        a_meta = _merge_assay_layers(ov_meta, bs_meta)
+        a_meta = _apply_overlay_corrections(_merge_assay_layers(ov_meta, bs_meta), ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
             k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
@@ -1747,13 +1865,22 @@ def triage_folder(
                     elif not xm_raw and raw_ic50 is None:
                         alarms.append("unspecified_xc50_metric")
 
-            # Gate ALL potency values on FDR pass: if `fdr_pass is False`, suppress potency calls from hit metrics
-            if fdr_ok is False:
+            # ONE potency gate, keyed on the single resolved QC verdict rather than on any individual
+            # field. `qc_pass is False` already subsumes every route to a failure -- `fdr_pass=False`
+            # (which forces `qc_status="FAIL"` above), a FAIL-classified `assay_status`, and a
+            # FAIL-classified `overall_qc`. Gating on `fdr_ok` alone used to let an
+            # `assay_status=FAIL` row keep `wet_potency_call="strong"` in the row and in the CSV,
+            # with only `wet_assessment_status` disclosing that it had been gated: a QC FAIL leaking
+            # into a strength verdict carried in a different field. Any future QC route that lands in
+            # `qc_pass` is covered here automatically, with no per-field patch.
+            if qc_pass is False:
                 kd_nm = None
                 kd_ub = None
                 raw_ic50 = None
                 raw_ec50 = None
                 raw_ki = None
+                if "qc_failed_potency_suppressed" not in alarms:
+                    alarms.append("qc_failed_potency_suppressed")
 
             ic50_nm = raw_ic50 if (raw_ic50 is not None and raw_ic50 > 0) else None
             ec50_nm = raw_ec50 if (raw_ec50 is not None and raw_ec50 > 0) else None
@@ -1764,6 +1891,22 @@ def triage_folder(
             # Cheng-Prusoff assay context, carried per record so the experiment dependence of an
             # IC50 enters the conversion explicitly rather than hiding in a per-assay config table.
             # Accepted in either camelCase-unit or lowercase spelling; never unit-guessed.
+            # Every numeric context field is read strictly: a value that was supplied but cannot be
+            # parsed raises a named alarm quoting the offending text, instead of silently looking
+            # like an empty field.
+            cp_bad: dict[str, str] = {}
+            for _ctx_key, _ctx_aliases in (
+                ("substrate_conc_uM", ("substrate_conc_uM", "substrate_conc_um")),
+                ("km_uM", ("km_uM", "km_um")),
+                ("tracer_conc_nM", ("tracer_conc_nM", "tracer_conc_nm")),
+                ("tracer_kd_nM", ("tracer_kd_nM", "tracer_kd_nm")),
+                ("ci_low_nm", ("ci_low_nm", "ci_low_nM", "value_ci_low_nm")),
+                ("ci_high_nm", ("ci_high_nm", "ci_high_nM", "value_ci_high_nm")),
+            ):
+                _bad = _assay_number_or_bad(a_meta, *_ctx_aliases)[1]
+                if _bad is not None:
+                    cp_bad[_ctx_key] = _bad
+                    alarms.append(f"unparseable_{_ctx_key}:{_bad}")
             cp_ctx = {
                 "substrate_conc_uM": _pick_first_float(
                     a_meta.get("substrate_conc_uM"), a_meta.get("substrate_conc_um")
@@ -1773,6 +1916,7 @@ def triage_folder(
                     a_meta.get("tracer_conc_nM"), a_meta.get("tracer_conc_nm")
                 ),
                 "tracer_kd_nM": _pick_first_float(a_meta.get("tracer_kd_nM"), a_meta.get("tracer_kd_nm")),
+                "unparseable_context_fields": dict(sorted(cp_bad.items())) or None,
                 # Admission gate for Ki, kept per record so it is auditable (see
                 # `classify_inhibition_mode`). Unreported stays None and becomes `assumed_competitive`.
                 "inhibition_mode": (
@@ -1973,6 +2117,9 @@ def triage_folder(
         row["wet_affinity_ci_high_nm"] = wet_readout["interval_nm"][1] if (wet_readout and wet_readout["interval_nm"]) else None
         row["wet_ambiguous_reason"] = wet_readout["ambiguous_reason"] if wet_readout else None
         row["wet_conversion_refusal"] = wet_readout["conversion_refusal"] if wet_readout else None
+        row["wet_unparseable_context_fields"] = (
+            wet_readout["unparseable_context_fields"] if wet_readout else None
+        )
         row["functional_potency_call"] = None
 
         # `dry_wet_concordance` carries ONLY statements about the candidate. Anything FigMOL cannot
@@ -2274,6 +2421,29 @@ def render_ifp_heatmap_svg(rows: list[dict[str, Any]], hotspots: list[str]) -> s
     return "\n".join(parts)
 
 
+def export_triage_policy_sidecar(triage_result: dict[str, Any]) -> str:
+    """Serialize the run-level policy and assessment summary that accompany a triage CSV.
+
+    A CSV alone cannot carry batch-level facts: which threshold was applied, how wide the soft zone
+    was, and what the two concordance denominators are. Per-row provenance columns cover the first
+    two, but the concordance split is a property of the batch, so it ships beside the CSV as
+    `<name>.policy.json`. Anyone plotting from the CSV can state which line they used without
+    having to re-run the scan.
+    """
+    payload = {
+        "schema": "figmol.triage_policy.v1",
+        "folder": triage_result.get("folder"),
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "wet_potency_policy": triage_result.get("wet_potency_policy"),
+        "wet_assessment_summary": triage_result.get("wet_assessment_summary"),
+        "caption_note": (
+            "Headline dry-wet concordance uses directly measured Kd/Ki only. Any figure or caption "
+            "reporting a concordance rate must state the direct vs derived split and the threshold used."
+        ),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
 def export_triage_csv(triage_result: dict[str, Any]) -> str:
     """Serialize triage leaderboard to formula-injection-safe RFC 4180 CSV (including FigDock PoseBusters & AssayLink wet-lab columns)."""
     buf = io.StringIO()
@@ -2291,7 +2461,9 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
         "wet_potency_call", "functional_potency_call", "wet_ambiguous_reason",
         "wet_affinity_is_derived", "wet_inhibition_mode", "wet_assumed_competitive",
         "wet_affinity_ci_low_nm", "wet_affinity_ci_high_nm", "wet_conversion_refusal_code",
+        "wet_unparseable_context_fields",
         "wet_potency_threshold_nm", "wet_potency_threshold_source",
+        "wet_ambiguous_band_factor", "wet_ambiguous_band_source", "wet_ambiguous_band_below_floor",
         "assay_substrate_conc_uM", "assay_km_uM", "assay_tracer_conc_nM", "assay_tracer_kd_nM",
         "assay_inhibition_mode",
         "assay_kd_nm", "assay_kd_upper_bound_nm", "assay_ic50_nm", "assay_ec50_nm",
@@ -2303,12 +2475,21 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
     ]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow([sanitize_csv_cell(c) for c in cols])
+    policy = triage_result.get("wet_potency_policy") or {}
     for row in triage_result.get("candidates", []):
         out_r = dict(row)
+        # Run-level provenance stamped onto every row: a CSV read on its own must still be able to
+        # say which threshold line and which soft-zone width produced its calls.
+        out_r["wet_ambiguous_band_factor"] = policy.get("ambiguous_band_factor")
+        out_r["wet_ambiguous_band_source"] = policy.get("ambiguous_band_source")
+        out_r["wet_ambiguous_band_below_floor"] = policy.get("ambiguous_band_below_floor")
         out_r["pb_failed_checks"] = ";".join(_safe_str_list(row.get("pb_failed_checks")))
         out_r["veto_reasons"] = ";".join(_safe_str_list(row.get("veto_reasons")))
         refusal = row.get("wet_conversion_refusal")
         out_r["wet_conversion_refusal_code"] = refusal.get("code") if isinstance(refusal, dict) else None
+        out_r["wet_unparseable_context_fields"] = ";".join(
+            _safe_str_list(row.get("wet_unparseable_context_fields"))
+        )
         af = row.get("assay_feedback")
         if isinstance(af, dict):
             out_r["assay_plate"] = af.get("plate")

@@ -37,14 +37,16 @@ export const CONCORDANCE_META: Record<string, { zh: string; en: string; group: n
 export const ASSESSMENT_META: Record<string, { zh: string; en: string; rank: number }> = {
   context_incomplete: { zh: '可换算·待补实验参数', en: 'Convertible - add [S] & Km', rank: 0 },
   // A context WAS supplied but cannot be trusted, so "add [S] and Km" would be the wrong advice.
-  implausible_context: { zh: '换算参数不合理·未换算', en: 'Implausible context - not converted', rank: 1 },
-  conversion_context_conflict: { zh: '两套换算参数冲突·需人工定夺', en: 'Two contexts conflict - pick one', rank: 2 },
-  ambiguous_band: { zh: '灰带·不构成有意义区分', en: 'Grey band - not a meaningful distinction', rank: 3 },
+  // Supplied but unreadable, which is NOT the same as missing -- the advice must differ.
+  context_unparseable: { zh: '换算参数无法解析·请修正而非补填', en: 'Context unparseable - fix the value', rank: 1 },
+  implausible_context: { zh: '换算参数不合理·未换算', en: 'Implausible context - not converted', rank: 2 },
+  conversion_context_conflict: { zh: '两套换算参数冲突·需人工定夺', en: 'Two contexts conflict - pick one', rank: 3 },
+  ambiguous_band: { zh: '灰带·不构成有意义区分', en: 'Grey band - not a meaningful distinction', rank: 4 },
   // Only a competitive inhibitor's Ki is the same quantity as Kd; this is an admission gate.
-  inhibition_mode_not_comparable: { zh: '抑制模式不可比·不进亲和力通道', en: 'Inhibition mode not comparable', rank: 4 },
-  assessed_functional: { zh: '功能效价·已单独判定', en: 'Functional potency (separate)', rank: 5 },
-  threshold_undeclared: { zh: '功能效价判据未设定', en: 'No criterion declared', rank: 6 },
-  censored_above_threshold: { zh: '仅知上界·无法判定', en: 'Upper bound only', rank: 7 },
+  inhibition_mode_not_comparable: { zh: '抑制模式不可比·不进亲和力通道', en: 'Inhibition mode not comparable', rank: 5 },
+  assessed_functional: { zh: '功能效价·已单独判定', en: 'Functional potency (separate)', rank: 6 },
+  threshold_undeclared: { zh: '功能效价判据未设定', en: 'No criterion declared', rank: 7 },
+  censored_above_threshold: { zh: '仅知上界·无法判定', en: 'Upper bound only', rank: 8 },
 };
 
 /** Why a value landed in the ambiguous band. The band is a UNION, never a fallback. */
@@ -187,6 +189,7 @@ export function pendingCaveat(status: string | null | undefined, lang: 'zh' | 'e
     case 'censored_above_threshold':
       return zh ? ' 【仅知上界不等于弱结合】' : ' [An upper bound alone does NOT mean weak]';
     case 'context_incomplete':
+    case 'context_unparseable':
     case 'implausible_context':
     case 'conversion_context_conflict':
       return zh ? ' 【未换算不等于弱结合】' : ' [Not converted does NOT mean weak]';

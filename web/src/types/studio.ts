@@ -188,6 +188,8 @@ export interface TriageCandidate {
   /** Mode was not reported and competition was assumed; peelable from any statistic. */
   wet_assumed_competitive?: boolean | null;
   wet_conversion_refusal?: { code: string; reason: string; candidates?: Record<string, unknown> } | null;
+  /** Context fields the lab filled in with something unparseable -- distinct from leaving them out. */
+  wet_unparseable_context_fields?: string[] | null;
   /** EC50 call against a declared functional criterion. Never pooled into dry-wet concordance. */
   functional_potency_call?: 'strong' | 'weak' | 'ambiguous' | null;
   wet_potency_threshold_nm?: number | null;
@@ -202,6 +204,7 @@ export interface TriageCandidate {
     | 'ambiguous_band'
     | 'censored_above_threshold'
     | 'context_incomplete'
+    | 'context_unparseable'
     | 'conversion_context_conflict'
     | 'implausible_context'
     | 'inhibition_mode_not_comparable'
@@ -277,6 +280,9 @@ export interface TriageResponse {
     ambiguous_band_factor: number;
     ambiguous_band_source: 'default' | 'user';
     ambiguous_band_defensible_floor: number;
+    /** True when the caller chose a width below the documented defensible floor. */
+    ambiguous_band_below_floor: boolean;
+    ambiguous_band_warning: string | null;
     ambiguous_band_rule: string;
     ic50_conversion: string;
   };

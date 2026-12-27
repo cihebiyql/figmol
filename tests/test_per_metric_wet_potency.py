@@ -22,7 +22,10 @@ import csv
 import io
 import json
 import shutil
+import warnings
 from pathlib import Path
+
+import pytest
 
 from figmol.science.batch_triage import (
     AFFINITY_THRESHOLD_DEFAULT_NM,
@@ -32,6 +35,8 @@ from figmol.science.batch_triage import (
     COMPETITIVE_MODE,
     FUNCTIONAL_METRICS,
     NOT_ASSESSED_STATUSES,
+    OVERLAY_CORRECTABLE_FIELDS,
+    OVERLAY_NON_CORRECTABLE_FIELDS,
     WET_POTENCY_THRESHOLD_NM,
     Ec50Criterion,
     WetPotencyPolicy,
@@ -40,6 +45,7 @@ from figmol.science.batch_triage import (
     cheng_prusoff_ki_nm,
     classify_inhibition_mode,
     export_triage_csv,
+    export_triage_policy_sidecar,
     triage_folder,
 )
 
@@ -999,7 +1005,7 @@ def test_invalid_override_values_are_rejected_not_swallowed(tmp_path: Path):
     # Zero is a different error (supplied, finite, but out of range) and must also not default.
     for kwargs, frag in (
         ({"affinity_threshold_nm": 0}, "must be > 0"),
-        ({"ambiguous_band_factor": 0}, "must be >= 1"),
+        ({"ambiguous_band_factor": 0}, "must be > 1"),
     ):
         try:
             WetPotencyPolicy.resolve(**kwargs)
@@ -1108,3 +1114,354 @@ def test_rest_and_mcp_reject_invalid_overrides(tmp_path: Path):
         headers=hdr,
     )
     assert bare.status_code in (400, 422)
+
+
+# ---------------------------------------------------------------------------
+# 16. A QC FAIL must never leave a strength verdict behind (round-4 finding 1)
+# ---------------------------------------------------------------------------
+
+
+def _build_batch_with_overlays(
+    tmp_path: Path, assays: list[dict], overlays: dict[str, dict], *, name: str = "ov_batch"
+) -> Path:
+    """Same as `_build_batch` plus per-candidate `*_wetlab_overlay.json` correction layers."""
+    tdir = _build_batch(tmp_path, assays, name=name)
+    for cand_id, fields in overlays.items():
+        (tdir / f"{cand_id}_wetlab_overlay.json").write_text(
+            json.dumps(
+                {
+                    "schema": "assaylink.figmol_wetlab_overlay.v1",
+                    "assays": [{"candidate_id": cand_id, **fields}],
+                }
+            ),
+            encoding="utf-8",
+        )
+    return tdir
+
+
+def test_every_qc_failure_route_suppresses_the_strength_call(tmp_path: Path):
+    """A QC FAIL arriving by ANY route must clear the call, not just `fdr_pass=False`.
+
+    `assay_status=FAIL` used to leave `wet_potency_call="strong"` in both the row and the CSV, with
+    only `wet_assessment_status` disclosing that the row had been gated -- a QC failure leaking into
+    a strength verdict carried in a different field. The gate is now keyed on the single resolved
+    `qc_pass` verdict, so every route is covered by one predicate.
+    """
+    assays = [
+        {"candidate_id": "by_status", "kd_nm": 0.85, "assay_status": "FAIL"},
+        {"candidate_id": "by_reject", "kd_nm": 0.85, "assay_status": "REJECT"},
+        {"candidate_id": "by_overall_qc", "kd_nm": 0.85, "overall_qc": "FAIL"},
+        {"candidate_id": "by_fdr", "kd_nm": 0.85, "fdr_pass": False},
+        {"candidate_id": "clean", "kd_nm": 0.85, "assay_status": "PASS"},
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    rows = _rows_by_name(res)
+    csv_rows = _csv_by_name(res)
+
+    for name in ("by_status", "by_reject", "by_overall_qc", "by_fdr"):
+        r = rows[name]
+        assert r["wet_potency_call"] is None, f"{name} kept a strength call through a QC FAIL"
+        assert r["functional_potency_call"] is None
+        assert r["assay_feedback"]["qc_pass"] is False
+        assert r["wet_assessment_status"] == "gated"
+        assert r["dry_wet_concordance"] == "assay_qc_fail"
+        # The CSV is what most people actually read; it must not say `strong` either.
+        assert csv_rows[name]["wet_potency_call"] == "", f"{name} exported a strength call"
+        assert "qc_failed_potency_suppressed" in r["assay_feedback"]["qc_alarms"]
+
+    # The control row is unaffected, so the gate is not simply blanking everything.
+    assert rows["clean"]["wet_potency_call"] == "strong"
+    assert csv_rows["clean"]["wet_potency_call"] == "strong"
+    assert res["wet_assessment_summary"]["gated_count"] == 4
+
+
+def test_qc_gate_is_one_predicate_not_a_per_field_patch(tmp_path: Path):
+    """Both known failure routes must behave identically, field for field."""
+    by_status = _rows_by_name(
+        triage_folder(_build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "FAIL"}], name="s"))
+    )["p"]
+    by_fdr = _rows_by_name(
+        triage_folder(_build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "fdr_pass": False}], name="f"))
+    )["p"]
+    for field in (
+        "wet_potency_call",
+        "wet_assessment_status",
+        "dry_wet_concordance",
+        "wet_affinity_metric",
+        "wet_affinity_value_nm",
+    ):
+        assert by_status[field] == by_fdr[field], f"{field} differs between QC failure routes"
+    assert by_status["assay_feedback"]["kd_nm"] is None and by_fdr["assay_feedback"]["kd_nm"] is None
+
+
+# ---------------------------------------------------------------------------
+# 17. The overlay layer corrects the base layer (round-4 finding 2)
+# ---------------------------------------------------------------------------
+
+
+def test_overlay_corrects_the_base_layer_for_every_correctable_field(tmp_path: Path):
+    """`*_wetlab_overlay.json` exists to correct `assay_link.json`, so it must win on data fields."""
+    base = {
+        "candidate_id": "p",
+        "ki_nm": 0.85,
+        "inhibition_mode": "competitive",
+        "km_uM": 10.0,
+        "substrate_conc_uM": 90.0,
+        "tm_c": 60.0,
+        "monomer_pct": 90.0,
+        "plate": "BASE_PLATE",
+        "well": "A1",
+        "spr_model": "1:1_langmuir",
+        "ci_low_nm": 0.5,
+        "ci_high_nm": 1.5,
+        "assay_status": "PASS",
+    }
+    overlay = {
+        "inhibition_mode": "non_competitive",
+        "km_uM": 99.0,
+        "substrate_conc_uM": 11.0,
+        "tm_c": 71.2,
+        "monomer_pct": 95.1,
+        "plate": "OVERLAY_PLATE",
+        "well": "H12",
+        "spr_model": "mtl",
+        "ci_low_nm": 0.1,
+        "ci_high_nm": 9.9,
+    }
+    row = _rows_by_name(
+        triage_folder(_build_batch_with_overlays(tmp_path, [base], {"p": overlay}))
+    )["p"]
+    af = row["assay_feedback"]
+
+    # The field that surfaced the bug.
+    assert row["wet_inhibition_mode"] == "non_competitive"
+    assert row["wet_assessment_status"] == "inhibition_mode_not_comparable"
+
+    # ... and every other field reached by the same inverted precedence.
+    assert af["km_uM"] == 99.0
+    assert af["substrate_conc_uM"] == 11.0
+    assert af["tm_c"] == 71.2
+    assert af["monomer_pct"] == 95.1
+    assert af["plate"] == "OVERLAY_PLATE"
+    assert af["well"] == "H12"
+    assert af["spr_model"] == "mtl"
+    assert af["ci_low_nm"] == 0.1 and af["ci_high_nm"] == 9.9
+
+
+def test_overlay_may_correct_data_but_never_relax_a_safety_verdict(tmp_path: Path):
+    """Overlay precedence must not become a way to launder a FAIL into a PASS."""
+    assays = [
+        {"candidate_id": "fdr", "kd_nm": 0.85, "fdr_pass": False, "assay_status": "PASS"},
+        {"candidate_id": "stat", "kd_nm": 0.85, "assay_status": "FAIL"},
+        {"candidate_id": "koff", "kd_nm": 0.85, "k_off_identifiable": False, "assay_status": "PASS"},
+        {"candidate_id": "alarm", "kd_nm": 0.85, "assay_status": "PASS", "qc_alarms": ["base_alarm"]},
+    ]
+    overlays = {
+        "fdr": {"fdr_pass": True},
+        "stat": {"assay_status": "PASS", "overall_qc": "PASS"},
+        "koff": {"k_off_identifiable": True},
+        "alarm": {"qc_alarms": ["overlay_alarm"]},
+    }
+    rows = _rows_by_name(triage_folder(_build_batch_with_overlays(tmp_path, assays, overlays)))
+
+    assert rows["fdr"]["assay_feedback"]["fdr_pass"] is False, "False in either layer must still win"
+    assert rows["fdr"]["wet_potency_call"] is None
+    assert rows["stat"]["assay_feedback"]["qc_pass"] is False, "the stricter QC verdict must still win"
+    assert rows["stat"]["wet_potency_call"] is None
+    assert rows["koff"]["assay_feedback"]["kd_nm"] is None, "k_off_identifiable=False must still win"
+    # Alarms are unioned, so an overlay can add but never erase.
+    assert "base_alarm" in rows["alarm"]["assay_feedback"]["qc_alarms"]
+    assert "overlay_alarm" in rows["alarm"]["assay_feedback"]["qc_alarms"]
+
+
+def test_correctable_and_non_correctable_field_sets_are_disjoint():
+    """The safety fields are excluded from overlay precedence by construction, not by accident."""
+    assert not set(OVERLAY_CORRECTABLE_FIELDS) & set(OVERLAY_NON_CORRECTABLE_FIELDS)
+    for safety in ("fdr_pass", "k_off_identifiable", "assay_status", "overall_qc", "qc_alarms"):
+        assert safety in OVERLAY_NON_CORRECTABLE_FIELDS
+        assert safety not in OVERLAY_CORRECTABLE_FIELDS
+    for data in ("inhibition_mode", "km_uM", "kd_nm", "plate", "tm_c", "ci_low_nm"):
+        assert data in OVERLAY_CORRECTABLE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# 18. "Filled in badly" is not "left blank" (round-4 finding 3)
+# ---------------------------------------------------------------------------
+
+
+def test_unparseable_context_is_distinguished_from_a_missing_field(tmp_path: Path):
+    """`km_uM="abc"` must not be reported as a missing Km, and must raise an alarm quoting the value."""
+    assays = [
+        {"candidate_id": "unparseable", "ic50_nm": 8.5, "substrate_conc_uM": 90.0, "km_uM": "abc", "assay_status": "PASS"},
+        {"candidate_id": "missing", "ic50_nm": 8.5, "substrate_conc_uM": 90.0, "assay_status": "PASS"},
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays))
+    rows = _rows_by_name(res)
+
+    bad = rows["unparseable"]
+    assert bad["wet_assessment_status"] == "context_unparseable"
+    assert bad["wet_unparseable_context_fields"] == ["km_uM"]
+    # The alarm must exist AND quote the offending text, so the typo is findable.
+    assert "unparseable_km_uM:abc" in bad["assay_feedback"]["qc_alarms"]
+    detail = bad["wet_assessment_detail"]
+    assert "could not be parsed" in detail and "abc" in detail
+    assert "Add [S] and Km" not in detail, "the user filled Km in; telling them to add it is wrong advice"
+
+    # A genuinely absent field keeps the original, correct advice.
+    absent = rows["missing"]
+    assert absent["wet_assessment_status"] == "context_incomplete"
+    assert absent["wet_unparseable_context_fields"] is None
+    assert "Add [S] and Km" in absent["wet_assessment_detail"]
+    assert not any("unparseable" in a for a in absent["assay_feedback"]["qc_alarms"])
+
+    # The two cases must be distinguishable from the CSV alone.
+    csv_rows = _csv_by_name(res)
+    assert csv_rows["unparseable"]["wet_unparseable_context_fields"] == "km_uM"
+    assert csv_rows["missing"]["wet_unparseable_context_fields"] == ""
+
+
+def test_unparseable_interval_bounds_also_alarm(tmp_path: Path):
+    """The same rule applies to every numeric context field, not just Km."""
+    assays = [
+        {"candidate_id": "p", "kd_nm": 50.0, "ci_low_nm": "n/a", "ci_high_nm": 400.0, "assay_status": "PASS"}
+    ]
+    row = _rows_by_name(triage_folder(_build_batch(tmp_path, assays)))["p"]
+    assert "unparseable_ci_low_nm:n/a" in row["assay_feedback"]["qc_alarms"]
+
+
+# ---------------------------------------------------------------------------
+# 19. The documented band floor must actually bite (round-4 finding 4)
+# ---------------------------------------------------------------------------
+
+
+def test_band_factor_of_one_or_less_is_refused():
+    """A factor of 1 silently switches the soft zone off; that must not be reachable."""
+    for bad in (1.0, 0.5, 1):
+        try:
+            WetPotencyPolicy.resolve(ambiguous_band_factor=bad)
+        except ValueError as exc:
+            assert "must be > 1" in str(exc)
+            assert "removes the soft zone" in str(exc)
+        else:
+            raise AssertionError(f"ambiguous_band_factor={bad!r} must be refused")
+
+
+def test_band_factor_below_the_floor_warns_and_is_marked_in_the_output(tmp_path: Path):
+    """Below 3x is allowed but never silent: it warns, and the output says the band was weakened."""
+    for below in (1.5, 2.0, 2.9):
+        with pytest.warns(UserWarning, match="below the documented defensible floor"):
+            pol = WetPotencyPolicy.resolve(ambiguous_band_factor=below)
+        assert pol.as_dict()["ambiguous_band_below_floor"] is True
+        assert "defensible floor" in pol.as_dict()["ambiguous_band_warning"]
+
+    # At or above the floor there is no warning and no mark.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ok = WetPotencyPolicy.resolve(ambiguous_band_factor=AMBIGUOUS_BAND_FACTOR_DEFENSIBLE_FLOOR)
+    assert ok.as_dict()["ambiguous_band_below_floor"] is False
+    assert ok.as_dict()["ambiguous_band_warning"] is None
+
+    # And the mark reaches a real scan's policy block and its CSV rows.
+    assays = [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS"}]
+    with pytest.warns(UserWarning):
+        res = triage_folder(_build_batch(tmp_path, assays, name="weak_band"), ambiguous_band_factor=2.0)
+    assert res["wet_potency_policy"]["ambiguous_band_below_floor"] is True
+    assert _csv_by_name(res)["p"]["wet_ambiguous_band_below_floor"] == "True"
+
+
+# ---------------------------------------------------------------------------
+# 20. MCP must not swallow the reason an override was rejected (round-4 finding 5)
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_surfaces_the_specific_override_rejection_reason(tmp_path: Path):
+    """A bare "Error executing tool triage_folder" hides the only useful information."""
+    import asyncio
+
+    from figmol.mcp_server.server import build_mcp_server
+
+    folder = _build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS"}], name="mcp_reason")
+    mcp = build_mcp_server()
+
+    for kwargs, fragment in (
+        ({"affinity_threshold_nm": 0}, "must be > 0"),
+        ({"ambiguous_band_factor": 1}, "removes the soft zone"),
+        # Rejected by the tool-schema layer before our own check; its message is equally specific,
+        # which is the actual requirement -- the reason must survive, whoever produced it.
+        ({"affinity_threshold_nm": "abc"}, "valid number"),
+        ({"ec50_criterion": {"value_nm": 10.0}}, "missing required scope field"),
+    ):
+        try:
+            asyncio.run(mcp.call_tool("triage_folder", {"folder": str(folder), **kwargs}))
+        except Exception as exc:  # noqa: BLE001 - the transport wraps our error
+            text = "".join(str(e) for e in _exception_chain(exc))
+            assert fragment in text, f"{kwargs!r} lost its reason; got {text!r}"
+        else:
+            raise AssertionError(f"{kwargs!r} must be rejected")
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and cur not in chain:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+# ---------------------------------------------------------------------------
+# 21. CSV output must state which lines produced it (round-4 finding 6)
+# ---------------------------------------------------------------------------
+
+
+def test_csv_rows_carry_the_threshold_and_band_they_were_judged_against(tmp_path: Path):
+    """"Any figure must be able to say which line it used" -- including a figure built from the CSV."""
+    assays = [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS"}]
+    res = triage_folder(
+        _build_batch(tmp_path, assays, name="prov"), affinity_threshold_nm=5.0, ambiguous_band_factor=4.0
+    )
+    row = _csv_by_name(res)["p"]
+    assert row["wet_potency_threshold_nm"] == "5.0"
+    assert row["wet_potency_threshold_source"] == "user"
+    assert row["wet_ambiguous_band_factor"] == "4.0"
+    assert row["wet_ambiguous_band_source"] == "user"
+    assert row["wet_ambiguous_band_below_floor"] == "False"
+
+    # Defaults are stated just as explicitly as overrides.
+    default_row = _csv_by_name(triage_folder(_build_batch(tmp_path, assays, name="prov_def")))["p"]
+    assert default_row["wet_ambiguous_band_factor"] == "10.0"
+    assert default_row["wet_ambiguous_band_source"] == "default"
+
+
+def test_policy_sidecar_carries_the_batch_level_facts(tmp_path: Path):
+    """The concordance split is a batch property, so it ships beside the CSV rather than in a row."""
+    assays = [
+        {"candidate_id": "direct", "kd_nm": 0.85, "assay_status": "PASS"},
+        {"candidate_id": "derived", "ic50_nm": 8.5, "substrate_conc_uM": 90.0, "km_uM": 10.0, "assay_status": "PASS"},
+    ]
+    res = triage_folder(_build_batch(tmp_path, assays, name="sidecar"))
+    side = json.loads(export_triage_policy_sidecar(res))
+    assert side["schema"] == "figmol.triage_policy.v1"
+    assert side["wet_potency_policy"]["affinity_threshold_nm"] == 100.0
+    assert side["wet_potency_policy"]["ambiguous_band_factor"] == 10.0
+    assert side["wet_assessment_summary"]["concordance_rate_direct"]["n"] == 1
+    assert side["wet_assessment_summary"]["concordance_rate_including_derived"]["n"] == 2
+    assert "direct vs derived split" in side["caption_note"]
+
+
+def test_cli_writes_the_policy_sidecar_next_to_the_csv(tmp_path: Path):
+    """Someone who only has the exported files must still be able to state the threshold used."""
+    from typer.testing import CliRunner
+
+    from figmol.cli import app as cli_app
+
+    folder = _build_batch(tmp_path, [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS"}], name="cli_batch")
+    out_dir = tmp_path / "cli_out"
+    result = CliRunner().invoke(cli_app, ["triage", str(folder), "--out-dir", str(out_dir)])
+    assert result.exit_code == 0, result.output
+    sidecar = out_dir / "triage_summary.policy.json"
+    assert (out_dir / "triage_summary.csv").exists()
+    assert sidecar.exists(), "the CSV must not ship without its policy provenance"
+    side = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert side["wet_potency_policy"]["affinity_threshold_nm"] == 100.0
+    assert side["wet_potency_policy"]["ambiguous_band_factor"] == 10.0

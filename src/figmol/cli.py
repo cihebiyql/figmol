@@ -171,7 +171,7 @@ def triage(
     ),
 ) -> None:
     """Batch-triage a folder of predicted/experimental complexes by ipSAE, pDockQ2, ΔSASA, clashes & IFP heatmap."""
-    from figmol.science.batch_triage import export_triage_csv, triage_folder
+    from figmol.science.batch_triage import export_triage_csv, export_triage_policy_sidecar, triage_folder
 
     anchor_list = [x.strip() for x in anchors.split(",")] if anchors else None
     # Surface a rejected policy override as a clean CLI error, not a traceback. The failure itself
@@ -217,9 +217,14 @@ def triage(
         out_dir.mkdir(parents=True, exist_ok=True)
         csv_p = out_dir / "triage_summary.csv"
         svg_p = out_dir / "ifp_heatmap.svg"
+        pol_p = out_dir / "triage_summary.policy.json"
         csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
         svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
+        # Batch-level provenance that cannot live in a CSV row: the policy and the two concordance
+        # denominators. Without it nobody plotting from the CSV can state which line they used.
+        pol_p.write_text(export_triage_policy_sidecar(res), encoding="utf-8", newline="\n")
         console.print(f"[green]Exported CSV:[/green] {csv_p}")
+        console.print(f"[green]Exported policy sidecar:[/green] {pol_p}")
         console.print(f"[green]Exported IFP Heatmap SVG:[/green] {svg_p}")
 
 

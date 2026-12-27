@@ -295,3 +295,20 @@ test('the tooltip caveat matches the actual reason', () => {
     assert.match(pendingCaveat(st, 'zh'), /不等于弱结合/);
   }
 });
+
+test('"filled in badly" gets different advice from "left blank"', () => {
+  // km_uM="abc" is not a missing field; telling the user to add Km sends them hunting wrongly.
+  assert.ok(isPendingAssessment('context_unparseable'));
+  assert.ok(!('context_unparseable' in CONCORDANCE_META));
+  assert.match(ASSESSMENT_META.context_unparseable.en, /fix the value/i);
+  assert.ok(!/add /i.test(ASSESSMENT_META.context_unparseable.en));
+  assert.match(ASSESSMENT_META.context_incomplete.en, /add \[S\] & Km/i);
+  assert.notEqual(ASSESSMENT_META.context_unparseable.en, ASSESSMENT_META.context_incomplete.en);
+  assert.equal(assessmentGroupRank(cand({ wet_assessment_status: 'context_unparseable' }))[0], 1);
+  assert.match(pendingCaveat('context_unparseable', 'en'), /does NOT mean weak/);
+});
+
+test('every pending status has a distinct rank so the neutral band has a stable order', () => {
+  const ranks = Object.values(ASSESSMENT_META).map((m) => m.rank);
+  assert.equal(new Set(ranks).size, ranks.length, 'duplicate ranks make the pending order unstable');
+});
