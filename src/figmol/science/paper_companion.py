@@ -1424,6 +1424,7 @@ class _Verdict:
     check: dict[str, Any] | None = None
     contacts: list[Any] = field(default_factory=list)
     scope: dict[str, Any] | None = None
+    parts: list[dict[str, str]] = field(default_factory=list)  # filled for sentences whose parts have different verdicts
 
 
 def _rate(n: int, of: int) -> dict[str, Any]:
@@ -1484,19 +1485,23 @@ class _ClaimJudge:
         if not results:
             return _Verdict("context_only", "○ Mapped in 3D", "no contact between named residues is stated")
         weakest = min(results, key=lambda v: _VERDICT_PRIORITY.index(v.verdict))
-        if weakest.verdict == "confirmed_kind_only" and (with_distance := next((v for v in results if v.check), None)):
-            weakest.check = with_distance.check
-            weakest.reason = "only one part of the sentence quotes a distance; the other part was checked for its kind of contact only"
+        verdicts = [v.verdict for v in results if v.verdict != "context_only"]
+        if len(set(verdicts)) > 1:
+            # Say so, or the sentence looks as if its weakest part were all the evidence there is
+            weakest.parts = [{"verdict": v.verdict, "badge": v.badge, "reason": v.reason} for v in results if v.verdict != "context_only"]
+            weakest.reason = f"mixed sentence, counted by its weakest part ({' + '.join(verdicts)}): {weakest.reason}"
+            if weakest.check is None:
+                weakest.check = next((v.check for v in results if v.check), None) if weakest.verdict == "confirmed_kind_only" else None
         return weakest
 
     def _out_of_scope(self, value: float, kinds: set[str]) -> _Verdict | None:
         """A distance longer than any contact record of the claimed kind can carry cannot be compared.
 
         The tolerance is added because a contact just inside the cutoff may still agree with a claim just outside it.
-        Without a single stated kind the widest of the enabled kinds applies.
+        The widest of the stated kinds applies; only a sentence that states no kind falls back to all enabled ones.
         """
-        stated = next(iter(kinds)) if len(kinds) == 1 else None
-        kind = stated if stated in self.limits else max(self.limits, key=lambda k: self.limits[k] + _DIST_TOL[k])
+        stated = [k for k in self.limits if k in kinds]
+        kind = max(stated or self.limits, key=lambda k: self.limits[k] + _DIST_TOL[k])
         cutoff, tol = self.limits[kind], _DIST_TOL[kind]
         limit = round(cutoff + tol, 2)
         if value <= limit + 1e-9:
@@ -1507,7 +1512,7 @@ class _ClaimJudge:
             f"– Out of range: {value:.2f} Å > {limit:.2f} Å",
             f"the claimed {value:g} Å exceeds this run's detection limit of {limit:g} Å ({kind} cutoff {cutoff:g} Å{per_leg} + {tol:g} Å tolerance); "
             "not checked. This is a limit of the tool, not a finding about the paper",
-            scope={"claimed_a": value, "limit_a": limit, "cutoff_a": cutoff, "tolerance_a": tol, "kind": kind, "kind_stated": stated == kind},
+            scope={"claimed_a": value, "limit_a": limit, "cutoff_a": cutoff, "tolerance_a": tol, "kind": kind, "kind_stated": bool(stated)},
         )
 
     def _judge_part(
@@ -1619,6 +1624,9 @@ class _ClaimJudge:
             return _not_checked("probably measured from the hydrogen atom, the model is measured between heavy atoms", pool)
         if _NAMED_ATOM_RE.search(part):
             return _not_checked("the paper names the atoms, the contact found may join other atoms of the same residues", pool)
+        if m.value_a > self.limits.get(contact.kind, 0.0) + tol + 1e-9:
+            # "a hydrogen bond or π stacking at 5.2 Å" with only the hydrogen bond in the model: that one never was the 5.2 Å
+            return _not_checked(f"{m.value_a:g} Å is out of range for the {contact.kind} contact that was found, and no other stated kind was found", pool)
         if self._copy_agrees(a, b, m):
             return _not_checked("another copy of the residue pair in the structure agrees with the paper", pool)
         return _Verdict("distance_mismatch", f"≠ Dist {leg:.2f} Å (paper {m.value_a:.2f} Å)", "the model shows this contact at another distance", check, pool)
@@ -2010,6 +2018,7 @@ def ground_paper_on_complex(
                 "verdict_reason": v.reason,
                 "distance_check": v.check,
                 "scope_check": v.scope,
+                "mixed_parts": v.parts,
                 "matched_contacts": [_contact_entry(c) for c in v.contacts[:6]],
             }
         )

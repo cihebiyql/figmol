@@ -429,7 +429,8 @@ def _with_rules(eng: StudioEngine, text: str, **rules: Any) -> dict[str, Any]:
     [
         ("a hydrogen bond", 4.05), ("a salt bridge", 4.55), ("π–π stacking", 6.35), ("a cation–π interaction", 6.35), ("a halogen bond", 4.25), ("a hydrophobic contact", 4.85),
         ("a water bridge", 4.05), ("a water-mediated hydrogen bond", 4.05), ("a CH–π contact", 5.05),
-        ("a contact", 6.35), ("a hydrogen bond and a salt bridge", 6.35),  # no kind, or several: the widest one
+        ("a contact", 6.35),  # no kind: the widest one enabled
+        ("a hydrogen bond and a salt bridge", 4.55), ("a hydrogen bond or π–π stacking", 6.35), ("a halogen bond and a hydrogen bond", 4.25),  # several: the widest one stated
     ],
 )
 def test_range_follows_the_claimed_kind(egfr: StudioEngine, contact: str, limit: float):
@@ -440,6 +441,41 @@ def test_range_follows_the_claimed_kind(egfr: StudioEngine, contact: str, limit:
     assert outside["scope_check"]["limit_a"] == limit
     # The reader must see that this is the range of the tool, with the number
     assert f"{limit + 0.01:g} Å exceeds this run's detection limit of {limit:g} Å" in outside["verdict_reason"] and f"{limit:.2f} Å" in outside["verdict_badge"]
+
+
+def test_several_stated_kinds(egfr: StudioEngine, ace2: StudioEngine):
+    # 5.2 Å fits neither a hydrogen bond nor a salt bridge: no comparison and no accusation
+    claim = _claim(ace2, "Lys417 forms a hydrogen bond and a salt bridge with Asp30 at 5.2 Å.")
+    assert claim["verdict"] == "out_of_scope" and claim["scope_check"]["kind"] == "SaltBridge" and claim["scope_check"]["kind_stated"]
+    # It does fit π stacking, so it is compared; the hydrogen bond found instead cannot refute it
+    claim = _claim(egfr, "Met769 forms a hydrogen bond or π–π stacking with erlotinib at 5.2 Å.")
+    assert claim["scope_check"] is None and claim["verdict"] == "not_checked" and claim["matched_contacts"]
+    assert "out of range for the HBond contact" in claim["verdict_reason"]
+    # Within the range of the contact found, a wrong distance is still a mismatch
+    assert _claim(egfr, "Met769 forms a hydrogen bond or π–π stacking with erlotinib at 3.9 Å.")["verdict"] == "distance_mismatch"
+    assert _claim(egfr, "Met769 forms a hydrogen bond or π–π stacking with erlotinib at 2.7 Å.")["verdict"] == "confirmed"
+
+
+def test_several_kinds_compare_with_the_one_that_fits(tmp_path: Path):
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(BENCH / "5O45.cif"))
+    stack = next(c for c in eng._compute_interactions(eng.spec, eng.active_complex).contacts if c.kind == "PiStacking" and {c.partner_resname, c.receptor_resname} <= {"PHE", "TYR", "TRP", "HIS"})
+    a, b = (f"{n.capitalize()}{q}" for n, q in ((stack.partner_resname, stack.partner_auth_seq), (stack.receptor_resname, stack.receptor_auth_seq)))
+    claim = _claim(eng, f"{a} forms a hydrogen bond or π–π stacking with {b} at 5.2 Å.")
+    assert claim["verdict"] == ("confirmed" if abs(stack.distance - 5.2) <= 0.85 else "distance_mismatch"), claim["verdict_reason"]
+
+
+def test_mixed_sentences_say_so(ace2: StudioEngine):
+    claim = _claim(ace2, "Lys417 forms a salt bridge with Asp30 (2.9 Å), and Thr500 forms a hydrogen bond with Tyr41.")
+    assert claim["verdict"] == "confirmed_kind_only"
+    assert [p["verdict"] for p in claim["mixed_parts"]] == ["confirmed", "confirmed_kind_only"]
+    assert claim["verdict_reason"].startswith("mixed sentence, counted by its weakest part (confirmed + confirmed_kind_only)")
+    assert claim["distance_check"]["claimed_a"] == 2.9
+    claim = _claim(ace2, "Lys417 forms a salt bridge with Asp30 (2.9 Å), and Thr500 forms a hydrogen bond with Tyr41 (7.0 Å).")
+    assert claim["verdict"] == "out_of_scope" and len(claim["mixed_parts"]) == 2 and "mixed sentence" in claim["verdict_reason"]
+    for plain in ("Thr500 forms a hydrogen bond with Tyr41.", "Lys417 forms a salt bridge with Asp30 (2.9 Å)."):
+        claim = _claim(ace2, plain)
+        assert claim["mixed_parts"] == [] and "mixed" not in claim["verdict_reason"]
 
 
 def test_same_distance_is_in_range_for_one_kind_only(egfr: StudioEngine):
@@ -539,3 +575,64 @@ def test_every_card_that_is_counted_is_returned(ace2: StudioEngine):
 
 def test_probable_hydrogen_atom_distance_is_no_accusation(egfr: StudioEngine):
     assert _claim(egfr, f"{HB} at 1.8 Å.")["verdict"] == "not_checked"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# What the reader sees
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.browser
+def test_ui_never_pools_the_confirmed_claims(tmp_path: Path):
+    """Render the built UI: split counters, the range number on out_of_scope cards, distinct badges, nothing undefined."""
+    import figmol
+    from figmol.adapters.headless_renderer import HeadlessRenderer
+
+    if not (Path(figmol.__file__).parent / "static_ui" / "index.html").exists():
+        pytest.skip("static_ui is not built")
+    text = (
+        "Lys417 forms a salt bridge with Asp30 (2.9 Å). Thr500 forms a hydrogen bond with Tyr41. Lys417 forms a salt bridge with Asp30 (7.0 Å). "
+        "Lys417 forms a salt bridge with Asp30 (2.9 Å), and Thr500 forms a hydrogen bond with Tyr41."
+    )
+    lines = [f"BT /F1 10 Tf 1 0 0 1 54 {700 - 16 * i} Tm ({t.strip()}.) Tj ET" for i, t in enumerate(text.replace("Å", "angstrom").split(". "))]
+    stream = "\n".join(lines).encode()
+    pdf = (
+        b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n4 0 obj << /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream endobj\n%%EOF\n"
+    )
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(BENCH / "6M0J.cif"))
+    renderer = HeadlessRenderer(eng)
+    try:
+        renderer._ensure_started()
+        assert renderer._browser is not None
+        page = renderer._browser.new_context(viewport={"width": 1600, "height": 1000}).new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"http://127.0.0.1:{renderer._port}/", wait_until="networkidle", timeout=40000)
+        page.click("[data-testid=btn-paper-companion]")
+        page.fill("[data-testid=paper-paste-textarea]", text)
+        page.click("[data-testid=btn-analyze-paper-text]")
+        page.wait_for_selector("[data-testid=paper-claim-breakdown]", timeout=20000)
+        pane = page.locator("[data-testid=paper-companion-pane]")
+        split = "距离吻合 1 · 仅类型吻合 2 · 共 4 条"
+        shown = page.inner_text("body")
+        assert shown.count(split) == 2  # notification and heading
+        assert "证实率 25% (1/4)；含仅类型吻合 75% (3/4)" in shown
+        assert "声称 7 Å 超出本次运行的接触判定上限 4.55 Å，未核对；这是工具的量程限制，不代表论文有误" in shown
+        assert "混合句：距离吻合 + 仅类型吻合，按最弱的一部分计数" in shown
+        assert not re.search(r"undefined|NaN|\[object|已证实\s*\d|论断确认|条论断获", shown)
+        styles = {
+            label: pane.locator("span.rounded-full", has_text=label).first.evaluate("n => { const s = getComputedStyle(n); return [s.color, s.backgroundColor, s.borderStyle].join() }")
+            for label in ("距离吻合 ·", "仅类型吻合 ·", "超出工具量程 ·")
+        }
+        assert len(set(styles.values())) == 3, styles
+        # The PDF view has its own summary strip
+        page.locator("input[type=file][accept*=pdf]").first.set_input_files({"name": "p.pdf", "mimeType": "application/pdf", "buffer": pdf})
+        page.wait_for_selector("iframe[title='Paper PDF Viewer']", timeout=20000)
+        strip = pane.locator("button", has_text="论断：")
+        strip.wait_for(timeout=20000)
+        assert split in strip.inner_text() and "undefined" not in pane.inner_text()
+        assert errors == []
+    finally:
+        renderer.close()

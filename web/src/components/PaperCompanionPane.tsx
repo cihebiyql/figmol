@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { CuratedPaperItem, PaperAnalysisResult, PaperClaimCard, PaperResidueMention } from '../types/studio';
 import { Lang } from './i18n';
-import { confirmedRates, confirmedSplit, remainingClaims } from './paperClaims';
+import { confirmedRates, confirmedSplit, mixedNote, remainingClaims, tierLabel } from './paperClaims';
 
 export type PaperSubTab = 'pdf' | 'digest' | 'library';
 
@@ -286,7 +286,7 @@ export function PaperCompanionPane({
           </span>
           {paper && (
             <span className="px-1.5 py-0.5 rounded-full text-[10px] fm-num font-semibold bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)] shrink-0">
-              ✓ {paper.summary.verified_contact}
+              {lang === 'zh' ? `接触残基 ${paper.summary.verified_contact}` : `${paper.summary.verified_contact} contact residues`}
             </span>
           )}
         </div>
@@ -392,8 +392,8 @@ export function PaperCompanionPane({
                 <span className="flex items-center gap-2 fm-num">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fm-ok-ink)]" />
                   {lang === 'zh'
-                    ? `${paper.summary.verified_contact} 残基实证 · 论断：${confirmedSplit(paper.summary, lang)}`
-                    : `${paper.summary.verified_contact} residues verified · claims: ${confirmedSplit(paper.summary, lang)}`}
+                    ? `接触残基 ${paper.summary.verified_contact} · 论断：${confirmedSplit(paper.summary, lang)}`
+                    : `${paper.summary.verified_contact} contact residues · claims: ${confirmedSplit(paper.summary, lang)}`}
                 </span>
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--fm-accent-ink)]">
                   {stripExpanded ? (lang === 'zh' ? '收起' : 'Collapse') : lang === 'zh' ? '展开 3D 联动条' : 'Live 3D Strip'}
@@ -592,11 +592,11 @@ export function PaperCompanionPane({
                           : cl.verdict === 'distance_mismatch'
                             ? 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]'
                             : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance' || cl.verdict === 'confirmed_kind_only'
-                              ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                              ? `bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] ${cl.verdict === 'confirmed_kind_only' ? 'border border-dashed border-[var(--fm-accent)]' : ''}`
                               : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                       }`}
                     >
-                      {cl.verdict_badge}
+                      {tierLabel(cl.verdict, lang)} · {cl.verdict_badge}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {cl.distance_check && (
@@ -626,6 +626,11 @@ export function PaperCompanionPane({
                     </div>
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--fm-ink-primary)]">{renderInlineSentence(cl)}</p>
+                  {cl.mixed_parts && cl.mixed_parts.length > 0 && (
+                    <p data-testid="paper-claim-mixed" className="text-[10.5px] font-semibold text-[var(--fm-ink-secondary)]">
+                      {mixedNote(cl.mixed_parts, lang)}
+                    </p>
+                  )}
                   {cl.verdict !== 'confirmed' && cl.verdict_reason && (
                     <p className="text-[10.5px] text-[var(--fm-ink-muted)]">
                       {lang === 'zh' ? `${claimNoteZh(cl)}（${cl.verdict_reason}）` : cl.verdict_reason}

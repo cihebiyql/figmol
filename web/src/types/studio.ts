@@ -265,6 +265,8 @@ export interface PaperClaimCard {
   verdict_badge: string;
   verdict_reason?: string;
   scope_check?: { claimed_a: number; limit_a: number; cutoff_a: number; tolerance_a: number; kind: string; kind_stated: boolean } | null;
+  /** Non-empty when parts of the sentence have different verdicts; the card then carries the weakest one. */
+  mixed_parts?: Array<{ verdict: string; badge: string; reason: string }>;
   section?: string;
   sentence_class?: 'claim' | 'negation' | 'other';
   class_evidence?: string[];

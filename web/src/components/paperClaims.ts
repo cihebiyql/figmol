@@ -33,3 +33,25 @@ export function remainingClaims(s: Summary, lang: Lang): string {
     .map(([n, zh, en]) => (lang === 'zh' ? `${zh} ${n}` : `${n} ${en}`))
     .join(' · ');
 }
+
+const TIERS: Record<string, [string, string]> = {
+  confirmed: ['距离吻合', 'distance agrees'],
+  confirmed_kind_only: ['仅类型吻合', 'kind only'],
+  confirmed_wide_tolerance: ['误差过宽', 'error too wide'],
+  distance_mismatch: ['距离不符', 'distance mismatch'],
+  partial: ['部分依据', 'partial'],
+  out_of_scope: ['超出工具量程', 'beyond tool range'],
+  not_checked: ['未核对', 'not checked'],
+  unverified: ['无法证实', 'unverified'],
+  context_only: ['非断言', 'not a claim'],
+};
+
+export function tierLabel(verdict: string, lang: Lang): string {
+  const t = TIERS[verdict];
+  return t ? t[lang === 'zh' ? 0 : 1] : verdict;
+}
+
+export function mixedNote(parts: Array<{ verdict: string }>, lang: Lang): string {
+  const list = parts.map((p) => tierLabel(p.verdict, lang)).join(' + ');
+  return lang === 'zh' ? `混合句：${list}，按最弱的一部分计数` : `Mixed sentence: ${list}; counted by its weakest part`;
+}
