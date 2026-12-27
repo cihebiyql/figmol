@@ -194,7 +194,32 @@ _QC_WARN_ALIASES = frozenset({
 _QC_PASS_ALIASES = frozenset({
     "PASS", "PASSED", "OK", "VALID", "HIT", "CONFIRMED_HIT", "CONFIRMED", "ACTIVE",
 })
-_QC_SEVERITY = {"FAIL": 3, "WARN": 2, "PASS": 1}
+_QC_SEVERITY = {"FAIL": 4, "UNRECOGNIZED": 3, "WARN": 2, "PASS": 1}
+
+
+def _has_nonempty_value(raw: Any) -> bool:
+    """Return True when a field carries a non-blank value (as opposed to None / empty / whitespace)."""
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return True
+
+
+def _classify_bool_gate_value(raw: Any) -> bool | None:
+    """Classify a boolean safety gate (`fdr_pass`, `k_off_identifiable`) on the same QC vocabulary.
+
+    Explicit failure tokens (`False`, `0`, `"false"`, `"no"`, `"fail"`, `"invalid"`, `"reject"`, ...)
+    return `False`; explicit pass tokens (`True`, `1`, `"true"`, `"yes"`, `"pass"`, `"valid"`, ...)
+    return `True`. Anything else — unset/blank OR an unrecognized non-empty value — returns `None`,
+    so callers can distinguish silence from an unrecognized token and emit an alarm for the latter.
+    """
+    cls = _classify_qc_value(raw)
+    if cls == "FAIL":
+        return False
+    if cls == "PASS":
+        return True
+    return None
 
 
 def _classify_qc_value(raw: Any) -> str | None:
@@ -1306,9 +1331,34 @@ OVERLAY_NON_CORRECTABLE_FIELDS: tuple[str, ...] = _spellings_of(OVERLAY_PROTECTE
 
 
 def _qc_severity_of(raw: Any) -> int:
-    """Severity of any QC-shaped value: string token, boolean, or 0/1. 0 means "says nothing"."""
+    """Severity of any QC-shaped value: string token, boolean, or 0/1.
+
+    Order: FAIL (4) > UNRECOGNIZED (3) > WARN (2) > PASS (1) > UNSET (0).
+    An unrecognized non-empty value outranks PASS (and WARN) so an overlay saying PASS can never
+    silently launder an unknown lab verdict and erase its `unrecognized_*` alarm; an explicit FAIL
+    from either layer still outranks everything.
+    """
     cls = _classify_qc_value(raw)
-    return _QC_SEVERITY.get(cls, 0) if cls else 0
+    if cls is not None:
+        return _QC_SEVERITY[cls]
+    if _has_nonempty_value(raw):
+        return _QC_SEVERITY["UNRECOGNIZED"]
+    return 0
+
+
+def _bool_gate_strictness(raw: Any) -> int:
+    """Rank a boolean safety gate (`fdr_pass`, `k_off_identifiable`) for strictest-wins resolution.
+
+    Order: FAIL (3) > UNRECOGNIZED (2) > PASS (1) > UNSET (0).
+    """
+    parsed = _classify_bool_gate_value(raw)
+    if parsed is False:
+        return 3
+    if parsed is True:
+        return 1
+    if _has_nonempty_value(raw):
+        return 2
+    return 0
 
 
 def _inhibition_strictness(raw: Any, present: bool) -> int:
@@ -1327,16 +1377,69 @@ def _inhibition_strictness(raw: Any, present: bool) -> int:
     return 1
 
 
+def _layer_matching_items(layer: dict[str, Any], identity: str) -> list[tuple[str, Any]]:
+    """Return every `(key, value)` in `layer` resolving to `identity` via `canonical_assay_field`."""
+    spellings = ASSAY_FIELD_ALIASES.get(identity, (identity,))
+    seen: set[str] = set()
+    items: list[tuple[str, Any]] = []
+    for sp in spellings:
+        if sp in layer and sp not in seen:
+            seen.add(sp)
+            items.append((sp, layer[sp]))
+    for key in sorted(layer):
+        if key not in seen and canonical_assay_field(key) == identity:
+            seen.add(key)
+            items.append((key, layer[key]))
+    return items
+
+
 def _layer_lookup(layer: dict[str, Any], identity: str) -> tuple[bool, Any]:
     """Find `identity` in a layer under any of its spellings. Returns `(present, value)`."""
-    for spelling in ASSAY_FIELD_ALIASES.get(identity, (identity,)):
-        if spelling in layer:
-            return True, layer[spelling]
-    squashed_targets = {_squash_key(sp) for sp in ASSAY_FIELD_ALIASES.get(identity, (identity,))}
-    for key in sorted(layer):
-        if _squash_key(key) in squashed_targets:
-            return True, layer[key]
-    return False, None
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None
+    return True, items[0][1]
+
+
+def _pick_layer_strictest(layer: dict[str, Any] | None, identity: str) -> tuple[bool, Any, int]:
+    """Pick the strictest value for a `strictest-wins` identity across all spellings in one layer."""
+    if not isinstance(layer, dict):
+        return False, None, 0
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None, 0
+    best_val = items[0][1]
+    best_rank = -1
+    for _, val in items:
+        if identity == "inhibition_mode":
+            rank = _inhibition_strictness(val, True)
+        elif identity in ("fdr_pass", "k_off_identifiable"):
+            rank = _bool_gate_strictness(val)
+        else:
+            rank = _qc_severity_of(val)
+        if rank > best_rank:
+            best_rank = rank
+            best_val = val
+    return True, best_val, best_rank
+
+
+def _pick_layer_data(layer: dict[str, Any] | None, identity: str) -> tuple[bool, Any]:
+    """Pick a data value for a correctable identity in one layer, preferring non-empty entries."""
+    if not isinstance(layer, dict):
+        return False, None
+    items = _layer_matching_items(layer, identity)
+    if not items:
+        return False, None
+    for _, val in items:
+        if val is not None and val != "" and val != []:
+            return True, val
+    return True, items[0][1]
+
+
+def _pop_identity(merged: dict[str, Any], identity: str) -> None:
+    """Remove every key in `merged` whose canonical identity is `identity`."""
+    for key in [k for k in merged if canonical_assay_field(k) == identity]:
+        merged.pop(key, None)
 
 
 def _write_identity(merged: dict[str, Any], identity: str, value: Any) -> None:
@@ -1345,12 +1448,10 @@ def _write_identity(merged: dict[str, Any], identity: str, value: Any) -> None:
     Without the drop, a stale base value left under a different spelling could still be picked up
     by a reader that happens to try that alias first.
     """
-    spellings = ASSAY_FIELD_ALIASES.get(identity, (identity,))
-    for spelling in spellings[1:]:
-        merged.pop(spelling, None)
-    for key in [k for k in merged if _squash_key(k) in {_squash_key(sp) for sp in spellings} and k != spellings[0]]:
+    canonical_key = ASSAY_FIELD_ALIASES.get(identity, (identity,))[0]
+    for key in [k for k in merged if k != canonical_key and canonical_assay_field(k) == identity]:
         merged.pop(key, None)
-    merged[spellings[0]] = value
+    merged[canonical_key] = value
 
 
 def _apply_overlay_corrections(
@@ -1358,47 +1459,78 @@ def _apply_overlay_corrections(
     overlay: dict[str, Any] | None,
     base_rec: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Resolve layer precedence by field IDENTITY, after `_merge_assay_layers` has run.
+    """Canonicalize and resolve layer precedence by field IDENTITY after `_merge_assay_layers`.
+
+    Runs for single-layer records (base-only or overlay-only) as well as two-layer merges so
+    non-canonical spellings (`FDR_PASS`, `fdr-pass`, `QC_ALARMS`, `ASSAY_NOTE`, `NOTE`, ...) are
+    never skipped just because one layer is absent.
 
     Three rules, chosen per canonical identity rather than per spelling:
 
-    * `OVERLAY_CORRECTABLE_IDENTITIES` -- the overlay wins. `_merge_assay_layers` layers non-null
-      base fields on top of the overlay, which inverts the intended precedence for plain data.
-    * `OVERLAY_STRICTEST_WINS_IDENTITIES` -- the stricter of the two layers wins, in BOTH
-      directions. Previously a FAIL newly reported by the overlay was silently dropped whenever the
-      base said PASS or WARN, so "stricter QC wins" only held when the base happened to be the
-      strict one.
-    * `OVERLAY_UNIONED_IDENTITIES` -- left exactly as `_merge_assay_layers` produced them.
+    * `OVERLAY_CORRECTABLE_IDENTITIES` -- the overlay wins when non-empty; otherwise base.
+    * `OVERLAY_STRICTEST_WINS_IDENTITIES` -- the stricter value wins in BOTH directions, with
+      unrecognized non-empty tokens outranking PASS so PASS can never erase an `unrecognized_*`
+      alarm while an explicit FAIL still tightens.
+    * `OVERLAY_UNIONED_IDENTITIES` -- unioned (`qc_alarms`) / concatenated (`assay_note`) across
+      every spelling of the field in both layers and written under the canonical key.
     """
-    if merged is None or not isinstance(overlay, dict) or not isinstance(base_rec, dict):
+    if merged is None:
+        return None
+    ov = overlay if isinstance(overlay, dict) else None
+    ba = base_rec if isinstance(base_rec, dict) else None
+    if ov is None and ba is None:
         return merged
 
     for identity in sorted(OVERLAY_CORRECTABLE_IDENTITIES):
-        present, val = _layer_lookup(overlay, identity)
-        if not present or val is None or val == "" or val == []:
+        ov_present, ov_val = _pick_layer_data(ov, identity)
+        if ov_present and ov_val is not None and ov_val != "" and ov_val != []:
+            _write_identity(merged, identity, ov_val)
             continue
-        _write_identity(merged, identity, val)
+        ba_present, ba_val = _pick_layer_data(ba, identity)
+        if ba_present:
+            _write_identity(merged, identity, ba_val)
+        elif ov_present:
+            _write_identity(merged, identity, ov_val)
 
     for identity in sorted(OVERLAY_STRICTEST_WINS_IDENTITIES):
-        ov_present, ov_val = _layer_lookup(overlay, identity)
-        ba_present, ba_val = _layer_lookup(base_rec, identity)
+        ov_present, ov_val, ov_rank = _pick_layer_strictest(ov, identity)
+        ba_present, ba_val, ba_rank = _pick_layer_strictest(ba, identity)
         if not ov_present and not ba_present:
             continue
-        if identity == "inhibition_mode":
-            ov_rank = _inhibition_strictness(ov_val, ov_present)
-            ba_rank = _inhibition_strictness(ba_val, ba_present)
-        elif identity in ("fdr_pass", "k_off_identifiable"):
-            # False is the strict value for these gates.
-            ov_rank = 2 if (ov_present and _safe_bool(ov_val, None) is False) else (1 if ov_present else 0)
-            ba_rank = 2 if (ba_present and _safe_bool(ba_val, None) is False) else (1 if ba_present else 0)
-        else:
-            ov_rank = _qc_severity_of(ov_val) if ov_present else 0
-            ba_rank = _qc_severity_of(ba_val) if ba_present else 0
         # Ties keep the base value, so an equally strict overlay changes nothing.
-        if ov_rank > ba_rank:
+        if ov_present and (not ba_present or ov_rank > ba_rank):
             _write_identity(merged, identity, ov_val)
-        elif ba_present:
+        else:
             _write_identity(merged, identity, ba_val)
+
+    # Unioned identities: collect across ALL spellings in both layers so an empty canonical key
+    # cannot shadow a non-canonical alias (e.g. `qc_alarms: []` beside `QC_ALARMS: ['high_chi2']`).
+    alarm_items = (
+        (_layer_matching_items(ba, "qc_alarms") if ba is not None else [])
+        + (_layer_matching_items(ov, "qc_alarms") if ov is not None else [])
+    )
+    if alarm_items:
+        unioned_alarms = sorted({a for _, raw in alarm_items for a in _safe_str_list(raw)})
+        if unioned_alarms:
+            _write_identity(merged, "qc_alarms", unioned_alarms)
+        else:
+            _pop_identity(merged, "qc_alarms")
+
+    note_items = (
+        (_layer_matching_items(ba, "assay_note") if ba is not None else [])
+        + (_layer_matching_items(ov, "assay_note") if ov is not None else [])
+    )
+    if note_items:
+        unioned_notes = list(
+            dict.fromkeys(
+                raw.strip() for _, raw in note_items if isinstance(raw, str) and raw.strip()
+            )
+        )
+        if unioned_notes:
+            _write_identity(merged, "assay_note", " | ".join(unioned_notes))
+        else:
+            _pop_identity(merged, "assay_note")
+
     return merged
 
 
@@ -2023,9 +2155,27 @@ def triage_folder(
         a_meta = _apply_overlay_corrections(_merge_assay_layers(ov_meta, bs_meta), ov_meta, bs_meta)
         assay_summary: dict[str, Any] | None = None
         if isinstance(a_meta, dict):
-            k_off_ok = _safe_bool(a_meta.get("k_off_identifiable"), True)
-            fdr_ok = _safe_bool(a_meta.get("fdr_pass"), None)
-            alarms = _safe_str_list(a_meta.get("qc_alarms"))
+            alarms: list[str] = []
+            for _, _raw_alarms in _layer_matching_items(a_meta, "qc_alarms"):
+                alarms.extend(_safe_str_list(_raw_alarms))
+
+            k_off_present, k_off_raw, _ = _pick_layer_strictest(a_meta, "k_off_identifiable")
+            if k_off_present:
+                k_off_parsed = _classify_bool_gate_value(k_off_raw)
+                if k_off_parsed is None and _has_nonempty_value(k_off_raw):
+                    alarms.append(f"unrecognized_k_off_identifiable:{str(k_off_raw).strip()[:24]}")
+                k_off_ok: bool | None = True if k_off_parsed is None else k_off_parsed
+            else:
+                k_off_ok = True
+
+            fdr_present, fdr_raw, _ = _pick_layer_strictest(a_meta, "fdr_pass")
+            if fdr_present:
+                fdr_ok = _classify_bool_gate_value(fdr_raw)
+                if fdr_ok is None and _has_nonempty_value(fdr_raw):
+                    alarms.append(f"unrecognized_fdr_pass:{str(fdr_raw).strip()[:24]}")
+            else:
+                fdr_ok = None
+
             if fdr_ok is False and "fdr_failed" not in alarms:
                 alarms.append("fdr_failed")
 
@@ -2033,17 +2183,19 @@ def triage_folder(
             # no spelling is a blind spot. `qc_status` / `qc_pass` are read as inputs too: they are
             # part of the schema FigMOL itself emits, so a round-tripped or lab-authored record can
             # carry them, and not reading them would mean ignoring the lab's own verdict.
-            raw_status_s = str(a_meta.get("assay_status") or a_meta.get("status") or "").strip()[:48] or None
-            raw_ov_qc_s = str(a_meta.get("overall_qc") or "").strip()[:48] or None
+            _st_present, _st_raw, _ = _pick_layer_strictest(a_meta, "assay_status")
+            raw_status_s = _st_raw.strip()[:48] or None if (_st_present and isinstance(_st_raw, str)) else None
+            _oq_present, _oq_raw, _ = _pick_layer_strictest(a_meta, "overall_qc")
+            raw_ov_qc_s = _oq_raw.strip()[:48] or None if (_oq_present and isinstance(_oq_raw, str)) else None
             qc_candidates = []
             for _qc_identity in ("assay_status", "overall_qc", "qc_status", "qc_pass"):
-                _present, _raw = _layer_lookup(a_meta, _qc_identity)
+                _present, _raw, _ = _pick_layer_strictest(a_meta, _qc_identity)
                 if not _present:
                     continue
                 _cls = _classify_qc_value(_raw)
                 if _cls is not None:
                     qc_candidates.append(_cls)
-                elif _raw is not None and str(_raw).strip():
+                elif _has_nonempty_value(_raw):
                     alarms.append(f"unrecognized_{_qc_identity}:{str(_raw).strip()[:24]}")
             qc_status = max(qc_candidates, key=lambda c: _QC_SEVERITY[c]) if qc_candidates else None
             if fdr_ok is False:
@@ -2073,8 +2225,11 @@ def triage_folder(
                         raw_ic50 = xc_val
                     elif xm_raw == "EC50" and raw_ec50 is None:
                         raw_ec50 = xc_val
-                    elif xm_raw == "KD" and kd_nm is None and k_off_ok is not False:
-                        kd_nm = xc_val
+                    elif xm_raw == "KD" and kd_nm is None:
+                        if k_off_ok is not False:
+                            kd_nm = xc_val
+                        elif "k_off_unidentifiable_kd_suppressed" not in alarms:
+                            alarms.append("k_off_unidentifiable_kd_suppressed")
                     elif xm_raw == "KI" and raw_ki is None:
                         raw_ki = xc_val
                     elif xm_raw and xm_raw not in ("IC50", "EC50", "KD", "KI"):
@@ -2161,7 +2316,12 @@ def triage_folder(
                 affinity_censored = True
 
             alarms = sorted(dict.fromkeys(alarms))
-            raw_note = str(a_meta.get("assay_note") or a_meta.get("note") or "").strip()
+            note_parts = [
+                val.strip()
+                for _, val in _layer_matching_items(a_meta, "assay_note")
+                if isinstance(val, str) and val.strip()
+            ]
+            raw_note = " | ".join(dict.fromkeys(note_parts))
             a_note = (raw_note or "; ".join(alarms))[:240] or None
             plate_s = str(a_meta.get("plate") or "").strip()[:48] or None
             well_s = str(a_meta.get("well") or "").strip()[:16] or None

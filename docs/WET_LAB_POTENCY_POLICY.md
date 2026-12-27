@@ -409,22 +409,25 @@ wins. `_merge_assay_layers` layers non-null base fields on top of the overlay, w
 `OVERLAY_CORRECTABLE_FIELDS`, so no single field is special-cased.
 
 Correctable (overlay wins): all affinity values and bounds, `xc50_*`, `tm_c`, `monomer_pct`, the
-Cheng-Prusoff context fields, `inhibition_mode` / `inhibition_type`, the interval bounds, `plate`,
-`well`, `spr_model`, `status`.
+Cheng-Prusoff context fields, the interval bounds, `plate`, `well`, `spr_model`.
 
 **Not** correctable, by design — an overlay may correct a measurement but may never relax a safety
 verdict:
 
 | Field | Rule that keeps winning |
 | --- | --- |
-| `fdr_pass`, `k_off_identifiable` | `False` in **either** layer wins. |
-| `assay_status`, `overall_qc`, `qc_status`, `qc_pass` | The stricter QC verdict wins, **in both directions**. |
+| `fdr_pass`, `k_off_identifiable` | Strictest wins (`FAIL > UNRECOGNIZED > PASS > UNSET`), **in both directions**. |
+| `assay_status`, `overall_qc`, `qc_status`, `qc_pass` | Strictest QC verdict wins (`FAIL > UNRECOGNIZED > WARN > PASS > UNSET`), **in both directions**. |
 | `inhibition_mode` | The stricter mode wins. An overlay may close the gate, never re-open it. |
-| `qc_alarms`, `assay_note` | Unioned / concatenated — neither layer can erase the other. |
+| `qc_alarms`, `assay_note` | Unioned / concatenated across all spellings — neither layer can erase the other. |
 
-Strictness is **bidirectional**. Previously a FAIL newly reported by the overlay was silently
-dropped whenever the base said PASS or WARN, so "stricter QC wins" only held when the base happened
-to be the strict layer — the opposite of what a correction layer is for.
+Strictness is **bidirectional**, and identity canonicalization applies identically to single-layer
+records (base-only or overlay-only) as well as two-layer merges so non-canonical spellings
+(`FDR_PASS`, `fdr-pass`, `K_OFF_IDENTIFIABLE`, `QC_ALARMS`, `ASSAY_NOTE`, `NOTE`, ...) never bypass
+a gate or drop alarms/notes when no overlay is present. Previously a FAIL newly reported by the
+overlay was silently dropped whenever the base said PASS or WARN, and an unrecognized token in the
+base could be overwritten by an overlay PASS — both are now closed because unrecognized non-empty
+tokens outrank PASS while an explicit FAIL still outranks everything.
 
 `inhibition_mode` is in this group rather than among the correctable data fields because the
 inhibition-mode gate rests entirely on it: an overlay flipping `non_competitive` back to
@@ -433,13 +436,16 @@ which is the direction a correction layer legitimately needs.
 
 ### QC verdicts are read in every shape, from every field
 
-One classifier (`_classify_qc_value`) handles strings, booleans and `0`/`1`, and it is applied to
-`assay_status`, `overall_qc`, `qc_status` and `qc_pass` alike. `overall_qc: false` used to vanish
-entirely, because `str(value or "")` turns `False` and `0` into the empty string — a boolean FAIL
-was simply not a failure route. `qc_status` and `qc_pass` are read as inputs because they are part
-of the schema FigMOL itself emits, so a round-tripped or lab-authored record can carry them;
-ignoring them would mean discarding a verdict the lab stated outright. An unrecognizable value in
-any of these raises an `unrecognized_<field>:<value>` alarm rather than being dropped.
+One classifier (`_classify_qc_value`) handles strings, booleans and `0`/`1`, and it drives
+`assay_status`, `overall_qc`, `qc_status`, `qc_pass`, `fdr_pass` and `k_off_identifiable` alike.
+`overall_qc: false` used to vanish entirely, because `str(value or "")` turns `False` and `0` into
+the empty string — a boolean FAIL was simply not a failure route. `qc_status` and `qc_pass` are read
+as inputs because they are part of the schema FigMOL itself emits, so a round-tripped or
+lab-authored record can carry them; ignoring them would mean discarding a verdict the lab stated
+outright. Explicit negative tokens (`False`, `0`, `"false"`, `"no"`, `"fail"`, `"invalid"`,
+`"reject"`, ...) in `fdr_pass` or `k_off_identifiable` trigger the corresponding gate, and any
+unrecognizable non-empty value in any of these six fields raises an `unrecognized_<field>:<value>`
+alarm rather than passing silently.
 
 ### Reported-but-empty is not unreported
 

@@ -1795,3 +1795,320 @@ def test_rest_reports_the_reason_a_nan_override_was_rejected(tmp_path: Path):
     assert resp.status_code in (400, 422)
     detail = json.dumps(resp.json())
     assert "nan" in detail.lower() or "finite" in detail.lower(), detail
+
+
+# ---------------------------------------------------------------------------
+# 28. Single-layer non-canonical spellings & unioned fields (round-6 finding 1)
+# ---------------------------------------------------------------------------
+
+
+def test_base_only_noncanonical_spellings_trigger_fdr_and_koff_gates(tmp_path: Path):
+    """Single-layer records without an overlay must canonicalize protected gate spellings too."""
+    for spelling in ("FDR_PASS", "fdr-pass", "fdrPass"):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, spelling: False, "assay_status": "PASS"}],
+                    name=f"base_fdr_{spelling}",
+                )
+            )
+        )["p"]
+        af = row["assay_feedback"]
+        assert af["fdr_pass"] is False, f"base-only {spelling}=False was ignored"
+        assert af["qc_pass"] is False
+        assert row["wet_potency_call"] is None
+        assert row["dry_wet_concordance"] == "assay_qc_fail"
+        assert "fdr_failed" in af["qc_alarms"]
+        assert "qc_failed_potency_suppressed" in af["qc_alarms"]
+
+    for spelling in ("K_OFF_IDENTIFIABLE", "k-off-identifiable", "kOffIdentifiable"):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, spelling: False, "assay_status": "PASS"}],
+                    name=f"base_koff_{spelling}",
+                )
+            )
+        )["p"]
+        af = row["assay_feedback"]
+        assert af["kd_nm"] is None, f"base-only {spelling}=False did not suppress Kd"
+        assert row["wet_potency_call"] is None
+        assert "k_off_unidentifiable_kd_suppressed" in af["qc_alarms"]
+
+    # Overlay-only (no base assay_link.json at all) with non-canonical spellings must also work.
+    ov_only_dir = tmp_path / "overlay_only_noncanon"
+    ov_only_dir.mkdir()
+    shutil.copy(BENCH / _CIFS[0], ov_only_dir / "p.cif")
+    (ov_only_dir / "p_wetlab_overlay.json").write_text(
+        json.dumps(
+            {
+                "schema": "assaylink.figmol_wetlab_overlay.v1",
+                "assays": [
+                    {
+                        "candidate_id": "p",
+                        "kd_nm": 0.85,
+                        "FDR_PASS": False,
+                        "QC_ALARMS": ["ov_only_alarm"],
+                        "NOTE": "overlay only note",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ov_only_row = _rows_by_name(triage_folder(ov_only_dir))["p"]
+    assert ov_only_row["assay_feedback"]["fdr_pass"] is False
+    assert ov_only_row["wet_potency_call"] is None
+    assert "ov_only_alarm" in ov_only_row["assay_feedback"]["qc_alarms"]
+    assert ov_only_row["assay_feedback"]["assay_note"] == "overlay only note"
+
+
+def test_noncanonical_qc_alarms_and_assay_notes_survive_with_and_without_overlay(tmp_path: Path):
+    """`QC_ALARMS`/`qc-alarms` and `ASSAY_NOTE`/`NOTE`/`assay-note` must be read in every layer config."""
+    # Single-layer Base only (no overlay)
+    for idx, rec in enumerate(
+        (
+            {"QC_ALARMS": ["high_chi2"], "ASSAY_NOTE": "upper note"},
+            {"qc-alarms": ["baseline_drift"], "NOTE": "short upper note"},
+            {"qcAlarms": ["low_rmax"], "assay-note": "kebab note"},
+        )
+    ):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, "assay_status": "PASS", **rec}],
+                    name=f"base_union_{idx}",
+                )
+            )
+        )["p"]
+        af = row["assay_feedback"]
+        expected_alarm = next(v[0] for k, v in rec.items() if canonical_assay_field(k) == "qc_alarms")
+        expected_note = next(v for k, v in rec.items() if canonical_assay_field(k) == "assay_note")
+        assert expected_alarm in af["qc_alarms"], f"base-only alarm lost: {rec}"
+        assert af["assay_note"] == expected_note, f"base-only note lost: {rec}"
+
+    # Base + Overlay with empty canonical keys (reproduces coexistence of empty canonical + non-canonical keys)
+    row_empty_ov = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [
+                    {
+                        "candidate_id": "p",
+                        "kd_nm": 0.85,
+                        "assay_status": "PASS",
+                        "QC_ALARMS": ["high_chi2"],
+                        "ASSAY_NOTE": "base upper note",
+                    }
+                ],
+                {"p": {"qc_alarms": [], "assay_note": ""}},
+                name="ov_empty_union",
+            )
+        )
+    )["p"]
+    assert "high_chi2" in row_empty_ov["assay_feedback"]["qc_alarms"]
+    assert row_empty_ov["assay_feedback"]["assay_note"] == "base upper note"
+
+    # Base + Overlay both carrying non-canonical alarms and notes
+    row_both = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [
+                    {
+                        "candidate_id": "p",
+                        "kd_nm": 0.85,
+                        "assay_status": "PASS",
+                        "qc-alarms": ["high_chi2"],
+                        "NOTE": "base note",
+                    }
+                ],
+                {"p": {"QC_ALARMS": ["ov_drift"], "assay-note": "overlay note"}},
+                name="ov_both_union",
+            )
+        )
+    )["p"]
+    assert row_both["assay_feedback"]["qc_alarms"] == ["high_chi2", "ov_drift"]
+    assert row_both["assay_feedback"]["assay_note"] == "base note | overlay note"
+
+
+# ---------------------------------------------------------------------------
+# 29. Strict classification & unknown alarms on boolean gates (round-6 finding 2)
+# ---------------------------------------------------------------------------
+
+
+def test_fdr_pass_and_k_off_identifiable_classify_failures_and_alarm_on_unknowns(tmp_path: Path):
+    """`fdr_pass` and `k_off_identifiable` must gate on explicit failures and alarm on unknown values."""
+    for i, fail_val in enumerate((False, "false", 0, "0", "fail", "invalid", "no", "REJECT")):
+        row_fdr = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, "fdr_pass": fail_val, "assay_status": "PASS"}],
+                    name=f"fdr_fail_{i}",
+                )
+            )
+        )["p"]
+        af = row_fdr["assay_feedback"]
+        assert af["fdr_pass"] is False, f"fdr_pass={fail_val!r} must fail"
+        assert af["qc_pass"] is False
+        assert row_fdr["wet_potency_call"] is None
+        assert row_fdr["dry_wet_concordance"] == "assay_qc_fail"
+        assert "fdr_failed" in af["qc_alarms"]
+        assert "qc_failed_potency_suppressed" in af["qc_alarms"]
+
+        row_koff = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, "k_off_identifiable": fail_val, "assay_status": "PASS"}],
+                    name=f"koff_fail_{i}",
+                )
+            )
+        )["p"]
+        assert row_koff["assay_feedback"]["kd_nm"] is None, f"k_off_identifiable={fail_val!r} must suppress Kd"
+        assert row_koff["wet_potency_call"] is None
+        assert "k_off_unidentifiable_kd_suppressed" in row_koff["assay_feedback"]["qc_alarms"]
+
+    for i, unknown_val in enumerate(("mystery_qc_word", "maybe", 2)):
+        row_fdr = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, "fdr_pass": unknown_val, "assay_status": "PASS"}],
+                    name=f"fdr_unk_{i}",
+                )
+            )
+        )["p"]
+        assert f"unrecognized_fdr_pass:{unknown_val}" in row_fdr["assay_feedback"]["qc_alarms"], (
+            f"fdr_pass={unknown_val!r} must raise an unrecognized alarm"
+        )
+
+        row_koff = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, "k_off_identifiable": unknown_val, "assay_status": "PASS"}],
+                    name=f"koff_unk_{i}",
+                )
+            )
+        )["p"]
+        assert f"unrecognized_k_off_identifiable:{unknown_val}" in row_koff["assay_feedback"]["qc_alarms"], (
+            f"k_off_identifiable={unknown_val!r} must raise an unrecognized alarm"
+        )
+
+    # Absent / None / blank values remain benign unset semantics with zero false alarms.
+    for i, unset_val in enumerate((None, "", "   ")):
+        row_unset = _rows_by_name(
+            triage_folder(
+                _build_batch(
+                    tmp_path,
+                    [
+                        {
+                            "candidate_id": "p",
+                            "kd_nm": 0.85,
+                            "fdr_pass": unset_val,
+                            "k_off_identifiable": unset_val,
+                            "assay_status": "PASS",
+                        }
+                    ],
+                    name=f"gate_unset_{i}",
+                )
+            )
+        )["p"]
+        assert row_unset["wet_potency_call"] == "strong"
+        assert row_unset["dry_wet_concordance"] == "concordant_hit"
+        assert row_unset["assay_feedback"]["qc_alarms"] == []
+
+
+# ---------------------------------------------------------------------------
+# 30. Overlay PASS cannot launder an unrecognized QC value (round-6 finding 3)
+# ---------------------------------------------------------------------------
+
+
+def test_overlay_pass_cannot_launder_base_unrecognized_qc_values(tmp_path: Path):
+    """Strictness order `FAIL > UNRECOGNIZED >= WARN > PASS > UNSET` stops PASS from erasing unknown verdicts."""
+    cases = (
+        ("overall_qc", "overall_qc", "mystery_qc_word", "PASS", "overall_qc"),
+        ("overall_qc", "overall_qc", "mystery_qc_word", True, "overall_qc"),
+        ("assay_status", "assay_status", "NON-BINDER", "PASS", "assay_status"),
+        ("status", "assay_status", "NON-BINDER", "PASS", "assay_status"),
+        ("qc_status", "qc_status", "NON-BINDER", "PASS", "qc_status"),
+        ("qc_pass", "qc_pass", "NON-BINDER", True, "qc_pass"),
+        ("fdr_pass", "fdr_pass", "mystery_qc_word", True, "fdr_pass"),
+        ("k_off_identifiable", "k_off_identifiable", "mystery_qc_word", True, "k_off_identifiable"),
+    )
+    for idx, (base_field, ov_field, bad_val, pass_val, canon) in enumerate(cases):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, base_field: bad_val}],
+                    {"p": {ov_field: pass_val}},
+                    name=f"unk_launder_{idx}",
+                )
+            )
+        )["p"]
+        expected_alarm = f"unrecognized_{canon}:{bad_val}"
+        assert expected_alarm in row["assay_feedback"]["qc_alarms"], (
+            f"overlay {ov_field}={pass_val!r} laundered base {base_field}={bad_val!r}"
+        )
+
+    # Bidirectional: an unrecognized token introduced by the overlay is also preserved over base PASS.
+    for idx, (field, pass_val, bad_val) in enumerate(
+        (
+            ("overall_qc", "PASS", "mystery_qc_word"),
+            ("fdr_pass", True, "mystery_qc_word"),
+            ("k_off_identifiable", True, "mystery_qc_word"),
+        )
+    ):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, field: pass_val}],
+                    {"p": {field: bad_val}},
+                    name=f"unk_from_ov_{idx}",
+                )
+            )
+        )["p"]
+        assert f"unrecognized_{field}:{bad_val}" in row["assay_feedback"]["qc_alarms"]
+
+    # Explicit FAIL from the overlay still outranks an unrecognized base value and tightens the gate.
+    for idx, (field, bad_val, fail_val) in enumerate(
+        (
+            ("overall_qc", "mystery_qc_word", "FAIL"),
+            ("assay_status", "NON-BINDER", "FAIL"),
+            ("fdr_pass", "mystery_qc_word", False),
+            ("fdr_pass", "mystery_qc_word", "invalid"),
+        )
+    ):
+        row = _rows_by_name(
+            triage_folder(
+                _build_batch_with_overlays(
+                    tmp_path,
+                    [{"candidate_id": "p", "kd_nm": 0.85, field: bad_val}],
+                    {"p": {field: fail_val}},
+                    name=f"unk_tighten_{idx}",
+                )
+            )
+        )["p"]
+        assert row["assay_feedback"]["qc_pass"] is False, f"overlay {field}={fail_val!r} failed to tighten"
+        assert row["wet_potency_call"] is None
+        assert row["dry_wet_concordance"] == "assay_qc_fail"
+
+    row_koff_tighten = _rows_by_name(
+        triage_folder(
+            _build_batch_with_overlays(
+                tmp_path,
+                [{"candidate_id": "p", "kd_nm": 0.85, "k_off_identifiable": "mystery_qc_word", "assay_status": "PASS"}],
+                {"p": {"k_off_identifiable": "invalid"}},
+                name="unk_koff_tighten",
+            )
+        )
+    )["p"]
+    assert row_koff_tighten["assay_feedback"]["kd_nm"] is None
+    assert "k_off_unidentifiable_kd_suppressed" in row_koff_tighten["assay_feedback"]["qc_alarms"]
