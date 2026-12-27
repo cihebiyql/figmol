@@ -98,7 +98,7 @@ def test_paper_companion_extraction_grounding_and_curated_cards(tmp_path: Path):
     # 1. Curated 1M17: confirms Met769 HBond + Thr766 WaterBridge + automatic Δ-24 offset for clinical T790M & L858R!
     p_1m17 = eng.open_curated_paper("1M17", open_structure=True)
     assert p_1m17["summary"]["verified_contact"] >= 3
-    assert p_1m17["summary"]["claims_confirmed"] >= 2
+    assert p_1m17["summary"]["claims_confirmed_with_distance"] >= 2
     assert p_1m17["detected_offset"] is not None and p_1m17["detected_offset"]["delta"] == -24
     res_map = {r["key"]: r for r in p_1m17["residues"]}
     assert res_map["Met769"]["status"] == "verified_contact"
@@ -107,7 +107,7 @@ def test_paper_companion_extraction_grounding_and_curated_cards(tmp_path: Path):
 
     # 2. Curated 6M0J: confirms Lys417 <-> Asp30 SaltBridge
     p_6m0j = eng.open_curated_paper("6M0J", open_structure=True)
-    assert p_6m0j["summary"]["claims_confirmed"] >= 3
+    assert p_6m0j["summary"]["claims_confirmed_with_distance"] >= 1 and p_6m0j["summary"]["claims_confirmed_kind_only"] >= 1
     r6 = {r["key"]: r for r in p_6m0j["residues"]}
     assert r6["Lys417"]["status"] == "verified_contact" and r6["Asp30"]["status"] == "verified_contact"
 
@@ -139,7 +139,7 @@ def test_paper_companion_extraction_grounding_and_curated_cards(tmp_path: Path):
     assert r_list.status_code == 200 and len(r_list.json()["papers"]) == 5
 
     r_open = client.post("/api/paper/curated/1M17", json={"open_structure": True}, headers=hdr)
-    assert r_open.status_code == 200 and r_open.json()["paper"]["summary"]["claims_confirmed"] >= 2
+    assert r_open.status_code == 200 and r_open.json()["paper"]["summary"]["claims_confirmed_with_distance"] >= 2
 
     im_buf = io.BytesIO()
     Image.new("RGBA", (320, 200), (255, 255, 255, 255)).save(im_buf, format="PNG")
@@ -460,13 +460,13 @@ def test_paper_companion_scientific_truthfulness_and_lexer_hardening(tmp_path: P
     false_pair = eng.analyze_paper_text("Met769 and Thr766 form a hydrogen bond to each other.", title="FalsePair")
     assert len(false_pair["claims"]) == 1
     assert false_pair["claims"][0]["verdict"] == "unverified"
-    assert false_pair["summary"]["claims_confirmed"] == 0
+    assert false_pair["summary"]["claims_confirmed_with_distance"] == 0
 
-    # 2. Codex P0 #2: Grossly wrong distance (9.99 A vs 2.70 A) MUST downgrade to distance_mismatch!
-    bad_dist = eng.analyze_paper_text("Met769 forms a hydrogen bond with erlotinib at 9.99 Å.", title="BadDist")
+    # 2. Codex P0 #2: Grossly wrong distance (3.90 A vs 2.70 A) MUST downgrade to distance_mismatch!
+    bad_dist = eng.analyze_paper_text("Met769 forms a hydrogen bond with erlotinib at 3.90 Å.", title="BadDist")
     assert bad_dist["claims"][0]["verdict"] == "distance_mismatch"
     assert bad_dist["claims"][0]["distance_check"]["within_tolerance"] is False
-    assert bad_dist["summary"]["claims_confirmed"] == 0 and bad_dist["summary"]["claims_mismatch"] == 1
+    assert bad_dist["summary"]["claims_confirmed_with_distance"] == 0 and bad_dist["summary"]["claims_mismatch"] == 1
 
     # 3. Claude P1: WaterBridge compares against nearest leg (2.78 A matches leg 1 of 2.78/3.10 A -> delta 0.0!)
     wb_ok = eng.analyze_paper_text("Thr766 forms a water bridge with erlotinib at 2.78 Å.", title="WaterLeg")

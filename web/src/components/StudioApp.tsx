@@ -60,6 +60,7 @@ import {
   isDarkHex,
   templateThumbKind,
 } from './i18n';
+import { confirmedSplit } from './paperClaims';
 import { ExportDrawer } from './ExportDrawer';
 import { OverviewPipCard } from './OverviewPipCard';
 import { ResidueActionBar } from './ResidueActionBar';
@@ -619,8 +620,8 @@ export function StudioApp() {
       setPaperDocSeq((s) => s + 1);
       flash(
         lang === 'zh'
-          ? `已验真摘录 · ${res.summary.claims_confirmed}/${res.summary.claims_total} 条论断获 3D 实证`
-          : `Verified excerpt · ${res.summary.claims_confirmed}/${res.summary.claims_total} claims confirmed`,
+          ? `已验真摘录 · ${confirmedSplit(res.summary, lang)}`
+          : `Verified excerpt · ${confirmedSplit(res.summary, lang)}`,
       );
     } catch (e: any) {
       flash(e.message);
@@ -647,8 +648,8 @@ export function StudioApp() {
       setPaperDocSeq((s) => s + 1);
       flash(
         lang === 'zh'
-          ? `已打开经典论文 PDB ${paperId} · ${res.paper.summary.claims_confirmed} 条原文论断获 3D 实证`
-          : `Loaded classic paper PDB ${paperId} · ${res.paper.summary.claims_confirmed} claims confirmed in 3D`,
+          ? `已打开经典论文 PDB ${paperId} · ${confirmedSplit(res.paper.summary, lang)}`
+          : `Loaded classic paper PDB ${paperId} · ${confirmedSplit(res.paper.summary, lang)}`,
       );
     } catch (e: any) {
       flash(e.message);

@@ -252,13 +252,34 @@ export interface PaperClaimCard {
   sentence: string;
   claimed_kinds: string[];
   claimed_distances: number[];
-  verdict: 'confirmed' | 'distance_mismatch' | 'partial' | 'context_only' | 'unverified';
+  verdict:
+    | 'confirmed'
+    | 'confirmed_kind_only'
+    | 'confirmed_wide_tolerance'
+    | 'distance_mismatch'
+    | 'partial'
+    | 'out_of_scope'
+    | 'not_checked'
+    | 'context_only'
+    | 'unverified';
   verdict_badge: string;
+  verdict_reason?: string;
+  scope_check?: { claimed_a: number; limit_a: number; cutoff_a: number; tolerance_a: number; kind: string; kind_stated: boolean } | null;
+  /** Non-empty when parts of the sentence have different verdicts; the card then carries the weakest one. */
+  mixed_parts?: Array<{ verdict: string; badge: string; reason: string }>;
+  section?: string;
+  sentence_class?: 'claim' | 'negation' | 'other';
+  class_evidence?: string[];
+  claimed_uncertainties?: Array<number | null>;
+  unread_quantities?: string[];
+  extraction_warnings?: string[];
   distance_check?: {
     claimed_a: number;
+    claimed_uncertainty_a?: number | null;
     measured_a: number;
     delta_a: number;
     tolerance_a?: number;
+    effective_tolerance_a?: number;
     within_tolerance?: boolean;
     water_legs?: number[] | null;
   } | null;
@@ -299,12 +320,24 @@ export interface PaperAnalysisResult {
     mismatch_resname: number;
     not_in_structure: number;
     claims_total: number;
-    claims_confirmed: number;
-    claims_mismatch?: number;
+    // One counter per verdict; together they add up to claims_total
+    claims_confirmed_with_distance: number;
+    claims_confirmed_kind_only: number;
+    claims_confirmed_wide_tolerance: number;
+    claims_mismatch: number;
     claims_partial: number;
+    claims_out_of_scope: number;
+    claims_not_checked: number;
+    claims_unverified: number;
+    claims_context_only: number;
+    confirmed_rate: { n: number; of: number; rate: number | null };
+    confirmed_rate_including_kind_only: { n: number; of: number; rate: number | null };
+    claims_beyond_limit?: number;
+    definition_sentences_excluded?: number;
   };
   residues: PaperResidueMention[];
   claims: PaperClaimCard[];
+  excluded_sentences?: Array<{ page: number; section: string; sentence: string; class_evidence: string[] }>;
 }
 
 export interface StudioStatePayload {

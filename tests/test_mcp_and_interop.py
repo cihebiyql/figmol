@@ -316,7 +316,7 @@ def test_obsidian_dark_2d_print_white_override_and_paper_auto_reground(tmp_path:
     p_6m0j = eng.open_structure(str(BENCH / "6M0J.cif"))
     assert p_6m0j["paper_analysis"] is not None
     assert p_6m0j["paper_analysis"]["active_structure_name"] == "6M0J.cif"
-    assert p_6m0j["paper_analysis"]["summary"]["claims_confirmed"] >= 1
+    assert p_6m0j["paper_analysis"]["summary"]["claims_confirmed_kind_only"] >= 1
 
     # Undo back to 1M17 -> paper_analysis automatically re-grounds back to 1M17!
     p_undo = eng.undo()

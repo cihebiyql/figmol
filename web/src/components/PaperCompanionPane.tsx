@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { CuratedPaperItem, PaperAnalysisResult, PaperClaimCard, PaperResidueMention } from '../types/studio';
 import { Lang } from './i18n';
+import { confirmedRates, confirmedSplit, mixedNote, remainingClaims, tierLabel } from './paperClaims';
 
 export type PaperSubTab = 'pdf' | 'digest' | 'library';
 
@@ -40,6 +41,30 @@ interface Props {
   onClearHighlight: () => void;
   onInspectSiteTool?: (res: PaperResidueMention, tool: 'lint' | 'dev' | 'mod') => void;
   onClose: () => void;
+}
+
+function claimNoteZh(cl: PaperClaimCard): string {
+  if (cl.sentence_class === 'negation') return '否定句，不核对';
+  switch (cl.verdict) {
+    case 'out_of_scope':
+      return cl.scope_check
+        ? `声称 ${cl.scope_check.claimed_a} Å 超出本次运行的接触判定上限 ${cl.scope_check.limit_a} Å，未核对；这是工具的量程限制，不代表论文有误`
+        : '声称距离超出本次运行的接触判定上限，未核对';
+    case 'confirmed_kind_only':
+      return '仅类型吻合：找到同类接触，但没有距离可比';
+    case 'confirmed_wide_tolerance':
+      return '论文给出的误差大于判定容差本身，不计入已证实';
+    case 'distance_mismatch':
+      return '模型中该接触的距离与论文不同';
+    case 'partial':
+      return '只找到部分依据，不计入已证实';
+    case 'not_checked':
+      return '未核对';
+    case 'unverified':
+      return '接触列表中没有对应接触，无法证实';
+    default:
+      return '仅定位残基';
+  }
 }
 
 export function PaperCompanionPane({
@@ -261,7 +286,7 @@ export function PaperCompanionPane({
           </span>
           {paper && (
             <span className="px-1.5 py-0.5 rounded-full text-[10px] fm-num font-semibold bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)] shrink-0">
-              ✓ {paper.summary.verified_contact}
+              {lang === 'zh' ? `接触残基 ${paper.summary.verified_contact}` : `${paper.summary.verified_contact} contact residues`}
             </span>
           )}
         </div>
@@ -367,8 +392,8 @@ export function PaperCompanionPane({
                 <span className="flex items-center gap-2 fm-num">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fm-ok-ink)]" />
                   {lang === 'zh'
-                    ? `${paper.summary.verified_contact} 残基实证 · ${paper.summary.claims_confirmed} 论断确认`
-                    : `${paper.summary.verified_contact} residues verified · ${paper.summary.claims_confirmed} claims confirmed`}
+                    ? `接触残基 ${paper.summary.verified_contact} · 论断：${confirmedSplit(paper.summary, lang)}`
+                    : `${paper.summary.verified_contact} contact residues · claims: ${confirmedSplit(paper.summary, lang)}`}
                 </span>
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--fm-accent-ink)]">
                   {stripExpanded ? (lang === 'zh' ? '收起' : 'Collapse') : lang === 'zh' ? '展开 3D 联动条' : 'Live 3D Strip'}
@@ -535,16 +560,19 @@ export function PaperCompanionPane({
           <div className="space-y-2">
             <div className="fm-eyebrow">
               {lang === 'zh'
-                ? `原文互作论断逐句验真 (${paper.summary.claims_confirmed}/${paper.summary.claims_total} 实证)`
-                : `Claim-by-Claim 3D Verification (${paper.summary.claims_confirmed}/${paper.summary.claims_total} confirmed)`}
+                ? `原文互作论断逐句验真（${confirmedSplit(paper.summary, lang)}）`
+                : `Claim-by-Claim 3D Verification (${confirmedSplit(paper.summary, lang)})`}
             </div>
+            <p data-testid="paper-claim-breakdown" className="text-[10.5px] text-[var(--fm-ink-muted)] fm-num">
+              {[confirmedRates(paper.summary, lang), remainingClaims(paper.summary, lang)].filter(Boolean).join(lang === 'zh' ? '。其余：' : '. Others: ')}
+            </p>
             {paper.claims.map((cl) => {
               const borderCol =
                 cl.verdict === 'confirmed'
                   ? 'border-l-[var(--fm-ok-ink)]'
                   : cl.verdict === 'distance_mismatch'
                     ? 'border-l-[var(--fm-danger-ink)]'
-                    : cl.verdict === 'partial'
+                    : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance' || cl.verdict === 'confirmed_kind_only'
                       ? 'border-l-[var(--fm-accent)]'
                       : 'border-l-[var(--fm-border-strong)]';
               const firstRes = cl.residue_keys
@@ -563,12 +591,12 @@ export function PaperCompanionPane({
                           ? 'bg-[var(--fm-ok-bg)] text-[var(--fm-ok-ink)] border border-[var(--fm-ok-border)]'
                           : cl.verdict === 'distance_mismatch'
                             ? 'bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]'
-                            : cl.verdict === 'partial'
-                              ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                            : cl.verdict === 'partial' || cl.verdict === 'confirmed_wide_tolerance' || cl.verdict === 'confirmed_kind_only'
+                              ? `bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] ${cl.verdict === 'confirmed_kind_only' ? 'border border-dashed border-[var(--fm-accent)]' : ''}`
                               : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                       }`}
                     >
-                      {cl.verdict_badge}
+                      {tierLabel(cl.verdict, lang)} · {cl.verdict_badge}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {cl.distance_check && (
@@ -598,6 +626,21 @@ export function PaperCompanionPane({
                     </div>
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--fm-ink-primary)]">{renderInlineSentence(cl)}</p>
+                  {cl.mixed_parts && cl.mixed_parts.length > 0 && (
+                    <p data-testid="paper-claim-mixed" className="text-[10.5px] font-semibold text-[var(--fm-ink-secondary)]">
+                      {mixedNote(cl.mixed_parts, lang)}
+                    </p>
+                  )}
+                  {cl.verdict !== 'confirmed' && cl.verdict_reason && (
+                    <p className="text-[10.5px] text-[var(--fm-ink-muted)]">
+                      {lang === 'zh' ? `${claimNoteZh(cl)}（${cl.verdict_reason}）` : cl.verdict_reason}
+                    </p>
+                  )}
+                  {cl.extraction_warnings?.map((w) => (
+                    <p key={w} className="text-[10.5px] text-[var(--fm-ink-muted)]">
+                      {lang === 'zh' ? `抽取告警，数值可能读错：${w}` : `Extraction warning: ${w}`}
+                    </p>
+                  ))}
                   {firstRes && (
                     <div className="flex items-center gap-2 pt-0.5">
                       <button

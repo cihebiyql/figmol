@@ -417,7 +417,7 @@ def test_nested_form_xobject_pdf_cycle_guard_and_recall_benchmark(tmp_path: Path
     claims_by_text = {c["sentence"]: c for c in analysis["claims"]}
     mutual_claim = next(v for k, v in claims_by_text.items() if "to each other" in k)
     assert mutual_claim["verdict"] == "unverified"
-    assert analysis["summary"]["claims_confirmed"] >= 2
+    assert analysis["summary"]["claims_confirmed_with_distance"] >= 2
     assert analysis["detected_offset"] is not None and analysis["detected_offset"]["delta"] == -24
 
     # 2. Cyclic Form XObject DoS guard: /FmA -> /FmB -> /FmA terminates safely in milliseconds!

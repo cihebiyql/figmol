@@ -8,15 +8,36 @@ Uploaded PDFs are processed strictly in memory and never persisted to disk.
 from __future__ import annotations
 
 import base64
+import math
 import re
 import unicodedata
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from figmol.science.interactions import InteractionReport, format_res_label
+from figmol.science.interactions import InteractionReport, contact_distance_limits, format_res_label
+from figmol.science.paper_claims import (
+    Entity,
+    Extraction,
+    Measurement,
+    Quantity,
+    classify_sentence,
+    extract_quantities,
+    has_length_sign,
+    mentions_contact,
+    segment_pages,
+    split_assertions,
+)
+from figmol.science.pdf_layout import (
+    FontMetrics,
+    PageLayoutInput,
+    TextSpan,
+    estimate_text_width_em,
+    reconstruct_document_pages,
+)
 from figmol.science.structure import CanonicalComplex
+from figmol.spec.models import InteractionRuleSpec
 
 MAX_PDF_BYTES = 30 * 1024 * 1024  # 30 MB upload ceiling
 MAX_STREAM_BYTES = 4 * 1024 * 1024
@@ -303,99 +324,24 @@ def _unescape_pdf_string(s: bytes) -> bytes:
 
 
 def _reorder_multicolumn_spans(spans: list[tuple[float, float, float, str]]) -> str:
-    """Reconstruct natural reading order for both single-column and 2-column academic journal PDFs.
-
-    Each span is `(x, y, font_size, text)` in PDF user space (y increases upward).
-    Detects a genuine central column gutter when substantial text sits cleanly on both left and right halves
-    and reads: Top Full-Width Banner -> Left Column (top-to-bottom) -> Right Column (top-to-bottom) -> Bottom Footer.
-    """
-    non_empty = [(x, y, fs, s.strip()) for x, y, fs, s in spans if s.strip()]
-    if not non_empty:
-        return ""
-
-    def _assemble_lines(items: list[tuple[float, float, float, str]]) -> str:
-        if not items:
-            return ""
-        # Group into visual lines by Y-proximity (tolerance ~0.45 * median font size), sorted top-to-bottom then left-to-right
-        ordered = sorted(items, key=lambda t: (-t[1], t[0]))
-        lines: list[list[tuple[float, float, float, str]]] = []
-        for sp in ordered:
-            tol = max(2.5, 0.45 * sp[2])
-            if lines and abs(lines[-1][0][1] - sp[1]) <= tol:
-                lines[-1].append(sp)
-            else:
-                lines.append([sp])
-        out_lines: list[str] = []
-        prev_y: float | None = None
-        for ln in lines:
-            ln.sort(key=lambda t: t[0])
-            line_y = ln[0][1]
-            line_fs = max(6.0, ln[0][2])
-            if prev_y is not None and (prev_y - line_y) > 1.85 * line_fs:
-                out_lines.append("")
-            out_lines.append(" ".join(t[3] for t in ln))
-            prev_y = line_y
-        return "\n".join(out_lines)
-
-    # Check whether spans carry genuine 2D positioning (at least 6 spans spanning >200 pt horizontally)
-    xs = [t[0] for t in non_empty]
-    min_x, max_x = min(xs), max(xs)
-    x_span = max_x - min_x
-    if len(non_empty) < 6 or x_span < 180.0:
-        return _assemble_lines(non_empty)
-
-    # Reject tabular/multi-column-figure layouts with >= 3 distinct stable X-start columns (keep tables row-major!)
-    x_clusters: list[list[float]] = []
-    for xv in sorted(xs):
-        placed_c = False
-        for cl in x_clusters:
-            if abs(cl[0] - xv) <= 22.0:
-                cl.append(xv)
-                placed_c = True
-                break
-        if not placed_c:
-            x_clusters.append([xv])
-    major_x_clusters = [cl for cl in x_clusters if len(cl) >= 2]
-    if len(major_x_clusters) >= 3:
-        return _assemble_lines(non_empty)
-
-    # Detect genuine 2-column prose: two dominant column-start clusters on left (<45%) and right (>48%) of page width
-    mid_x = min_x + 0.48 * x_span
-    left_starts = [t for t in non_empty if t[0] < min_x + 0.42 * x_span]
-    right_starts = [t for t in non_empty if t[0] >= mid_x]
-    if len(left_starts) < 3 or len(right_starts) < 3:
-        return _assemble_lines(non_empty)
-
-    # Require average words/span >= 3 in BOTH halves so short figure callouts / numeric table cells never trigger column split
-    right_words = sum(len(t[3].split()) for t in right_starts)
-    left_words = sum(len(t[3].split()) for t in left_starts)
-    if right_words < 9 or left_words < 9 or (right_words / len(right_starts)) < 2.2 or (left_words / len(left_starts)) < 2.2:
-        return _assemble_lines(non_empty)
-
-    # Estimate right-column left margin (20th percentile of right_starts X)
-    r_xs = sorted(t[0] for t in right_starts)
-    right_col_x = r_xs[max(0, len(r_xs) // 5)]
-    gutter_x = 0.5 * ((min_x + 0.42 * x_span) + right_col_x)
-    ly_min, ly_max = min(t[1] for t in left_starts), max(t[1] for t in left_starts)
-    ry_min, ry_max = min(t[1] for t in right_starts), max(t[1] for t in right_starts)
-    y_overlap = min(ly_max, ry_max) - max(ly_min, ry_min)
-    if y_overlap < 24.0:
-        return _assemble_lines(non_empty)
-
-    # Use outermost column Y bounds (never kick uneven left/right continuation lines into bottom footer!)
-    # Only promote spans clearly above the right column AND larger font (title/header) as top banner.
-    top_banner = [t for t in non_empty if t[1] > ry_max + 18.0 and (t[2] >= 11.5 or t[1] > max(ly_max, ry_max) - 4.0)]
-    top_set = {id(t) for t in top_banner}
-    body = [t for t in non_empty if id(t) not in top_set]
-    left_col = [t for t in body if t[0] < gutter_x]
-    right_col = [t for t in body if t[0] >= gutter_x]
-
-    parts = [
-        _assemble_lines(top_banner),
-        _assemble_lines(left_col),
-        _assemble_lines(right_col),
+    """Reconstruct natural reading order for single-column, 2-column, and mixed-layout PDFs."""
+    text_spans = [
+        TextSpan(
+            x0=x,
+            x1=x + estimate_text_width_em(s) * max(4.0, fs),
+            y=y,
+            font_size=max(4.0, fs),
+            text=s,
+            rotated=False,
+            positioned=True,
+            seq_idx=idx,
+        )
+        for idx, (x, y, fs, s) in enumerate(spans)
+        if s.strip()
     ]
-    return "\n\n".join(p for p in parts if p.strip())
+    if not text_spans:
+        return ""
+    return reconstruct_document_pages([PageLayoutInput(page_no=1, spans=text_spans)])[0]
 
 
 def _ctm_mul(
@@ -566,57 +512,191 @@ def _extract_balanced_pdf_dict(body: bytes, key: bytes) -> bytes | None:
     return body[start:]
 
 
-def _extract_text_from_content_stream(
+_FontEntry = tuple[dict[bytes, str], dict[int, str], FontMetrics]
+_DEFAULT_METRICS = FontMetrics()
+_IDENTITY_MATRIX: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_BT_ARR_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_BT_NAME_RE = re.compile(rb"/([A-Za-z0-9._+-]+)")
+_BT_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])")
+_BT_OP_RE = re.compile(rb"[A-Za-z*'\"0-9]+")
+
+
+def _extract_pdf_array(body: bytes, key: bytes, objects: dict[int, bytes]) -> bytes | None:
+    """Resolve either an inline `key [...]` or indirect `key N 0 R` PDF array."""
+    m_ref = re.search(re.escape(key) + rb"\s+(\d+)\s+\d+\s+R\b", body)
+    src = body
+    start = -1
+    if m_ref:
+        oid = int(m_ref.group(1))
+        if oid not in objects:
+            return None
+        src = objects[oid]
+        start = src.find(b"[")
+    else:
+        m_arr = re.search(re.escape(key) + rb"\s*\[", body)
+        if m_arr:
+            start = m_arr.end() - 1
+    if start < 0:
+        return None
+    depth = 0
+    i = start
+    n = len(src)
+    while i < n:
+        b = src[i]
+        if b == 0x5B:  # [
+            depth += 1
+        elif b == 0x5D:  # ]
+            depth -= 1
+            if depth == 0:
+                return src[start + 1 : i]
+        i += 1
+    return None
+
+
+def _parse_font_metrics(body: bytes, objects: dict[int, bytes], cmap: dict[bytes, str]) -> FontMetrics:
+    """Parse PDF /Widths (simple font) or CIDFont /W & /DW (Type0 font) for exact span width computation."""
+    scale = 0.001
+    fm_m = re.search(rb"/FontMatrix\s*\[\s*([+-]?(?:\d+\.?\d*|\.\d+))", body)
+    if fm_m:
+        try:
+            s_val = abs(float(fm_m.group(1)))
+            if 1e-5 <= s_val <= 1.0:
+                scale = s_val
+        except ValueError:
+            pass
+
+    is_type0 = b"/Subtype /Type0" in body or b"/Subtype/Type0" in body or b"/DescendantFonts" in body
+    if is_type0:
+        two_byte = (
+            b"/Identity-H" in body
+            or b"/Identity-V" in body
+            or any(len(k) == 2 for k in cmap)
+        )
+        desc_body = body
+        df_arr = _extract_pdf_array(body, b"/DescendantFonts", objects)
+        if df_arr:
+            m_cid = re.search(rb"(\d+)\s+\d+\s+R", df_arr)
+            if m_cid and int(m_cid.group(1)) in objects:
+                desc_body = objects[int(m_cid.group(1))]
+        dw = 1000.0
+        dw_m = re.search(rb"/DW\s+([+-]?(?:\d+\.?\d*|\.\d+))", desc_body)
+        if dw_m:
+            try:
+                dw = abs(float(dw_m.group(1)))
+            except ValueError:
+                pass
+        w_map: dict[int, float] = {}
+        w_arr = _extract_pdf_array(desc_body, b"/W", objects)
+        if w_arr:
+            toks = re.findall(rb"\[|\]|[+-]?(?:\d+\.?\d*|\.\d+)", w_arr)
+            ti = 0
+            nt = len(toks)
+            while ti < nt and len(w_map) < 16384:
+                if toks[ti] in (b"[", b"]"):
+                    ti += 1
+                    continue
+                try:
+                    c_start = int(float(toks[ti]))
+                except ValueError:
+                    ti += 1
+                    continue
+                ti += 1
+                if ti >= nt:
+                    break
+                if toks[ti] == b"[":
+                    ti += 1
+                    off = 0
+                    while ti < nt and toks[ti] != b"]":
+                        try:
+                            w_map[c_start + off] = float(toks[ti])
+                        except ValueError:
+                            pass
+                        off += 1
+                        ti += 1
+                    if ti < nt and toks[ti] == b"]":
+                        ti += 1
+                elif ti + 1 < nt and toks[ti] not in (b"[", b"]") and toks[ti + 1] not in (b"[", b"]"):
+                    try:
+                        c_end = int(float(toks[ti]))
+                        w_val = float(toks[ti + 1])
+                        for cid in range(c_start, min(c_end + 1, c_start + 2048)):
+                            w_map[cid] = w_val
+                    except ValueError:
+                        pass
+                    ti += 2
+                else:
+                    ti += 1
+        return FontMetrics(widths=w_map, default_width=dw if (w_map or dw_m) else 0.0, two_byte=two_byte, scale=scale)
+
+    # Simple font (/Type1, /TrueType, /Type3)
+    w_simple: dict[int, float] = {}
+    fc_m = re.search(rb"/FirstChar\s+(\d+)", body)
+    first_char = int(fc_m.group(1)) if fc_m else 0
+    w_arr = _extract_pdf_array(body, b"/Widths", objects)
+    if w_arr:
+        for off, num_b in enumerate(re.findall(rb"[+-]?(?:\d+\.?\d*|\.\d+)", w_arr)[:512]):
+            try:
+                w_simple[first_char + off] = float(num_b)
+            except ValueError:
+                pass
+    missing_w = 0.0
+    mw_m = re.search(rb"/MissingWidth\s+([+-]?(?:\d+\.?\d*|\.\d+))", body)
+    if not mw_m:
+        fd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+\d+\s+R", body)
+        if fd_m and int(fd_m.group(1)) in objects:
+            mw_m = re.search(rb"/MissingWidth\s+([+-]?(?:\d+\.?\d*|\.\d+))", objects[int(fd_m.group(1))])
+    if mw_m:
+        try:
+            missing_w = abs(float(mw_m.group(1)))
+        except ValueError:
+            pass
+    return FontMetrics(widths=w_simple, default_width=missing_w, two_byte=False, scale=scale)
+
+
+def _parse_page_box(body: bytes, key: bytes) -> tuple[float, float, float, float] | None:
+    m = re.search(
+        re.escape(key)
+        + rb"\s*\[\s*([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*\]",
+        body,
+    )
+    if not m:
+        return None
+    x0, y0, x1, y1 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _extract_spans_from_content_stream(
     stream: bytes,
-    font_cmaps: dict[str, tuple[dict[bytes, str], dict[int, str]]],
+    font_cmaps: dict[str, _FontEntry],
     fallback_cmap: dict[bytes, str],
     *,
     xobject_map: dict[str, int] | None = None,
-    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] | None = None,
+    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, _FontEntry], dict[str, int]]] | None = None,
     budget: list[int] | None = None,
-) -> str:
-    """Coordinate-aware PDF content stream extractor with full 6-param CTM, nested Form XObject (`Do`) expansion & 2-column reordering."""
-    spans: list[tuple[float, float, float, str]] = []
-    positioned_count = 0
-    unpositioned_count = 0
+) -> list[TextSpan]:
+    """Coordinate-aware PDF content stream extractor with full 6-param CTM, Tm/Tlm, font widths & nested Form XObject (`Do`) expansion."""
+    spans: list[TextSpan] = []
     seq_y = 10000.0
+    seq_counter = 0
     expansions = [0]
     eff_budget = budget if budget is not None else [MAX_TOTAL_DECOMPRESSED]
 
-    def _flush_buf(
-        buf: list[str],
-        bx: float,
-        by: float,
-        has_pos: bool,
-        ctm: tuple[float, float, float, float, float, float],
-        fs: float,
-    ) -> None:
-        nonlocal seq_y, positioned_count, unpositioned_count
-        if buf:
-            txt = "".join(buf)
-            if txt.strip():
-                a_c, b_c, c_c, d_c, e_c, f_c = ctm
-                if has_pos:
-                    ux = a_c * bx + c_c * by + e_c
-                    uy = b_c * bx + d_c * by + f_c
-                    positioned_count += 1
-                else:
-                    ux, uy = 0.0, seq_y
-                    seq_y -= max(10.0, fs * 1.2)
-                    unpositioned_count += 1
-                spans.append((ux, uy, fs, txt))
-            buf.clear()
-
     def _walk_stream(
         cur_stream: bytes,
-        cur_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]],
+        cur_fonts: dict[str, _FontEntry],
         cur_xobjs: dict[str, int],
         init_ctm: tuple[float, float, float, float, float, float],
         active_forms: frozenset[int],
         depth: int,
     ) -> None:
+        nonlocal seq_y, seq_counter
         cur_font = ""
         cur_size = 10.0
+        leading = 0.0
+        char_space = 0.0
+        word_space = 0.0
+        h_scale = 1.0
+        rise = 0.0
         ctm_stack: list[tuple[float, float, float, float, float, float]] = [init_ctm]
 
         def _apply_gfx(raw_gfx: bytes) -> None:
@@ -667,12 +747,199 @@ def _extract_text_from_content_stream(
                         depth + 1,
                     )
 
+        def _exec_bt_tokens(
+            tokens: list[tuple[str, Any]],
+            cur_ctm: tuple[float, float, float, float, float, float],
+        ) -> None:
+            nonlocal seq_y, seq_counter, cur_font, cur_size, leading, char_space, word_space, h_scale, rise
+            # Per ISO 32000-1 §9.4.1, Tm and Tlm reset to identity at each BT
+            ctm_translated = cur_ctm != _IDENTITY_MATRIX
+            tm = _IDENTITY_MATRIX
+            tlm = _IDENTITY_MATRIX
+            blk_has_pos = ctm_translated
+            cur_buf: list[str] = []
+            cur_adv_ts = 0.0
+            span_start_tm = _IDENTITY_MATRIX
+            span_has_pos = ctm_translated
+            span_fs_ts = cur_size
+            span_rise_ts = rise
+            span_exact_w = True
+
+            def _emit_span() -> None:
+                nonlocal seq_y, seq_counter, cur_adv_ts, span_exact_w
+                if not cur_buf:
+                    return
+                txt = "".join(cur_buf)
+                cur_buf.clear()
+                adv = cur_adv_ts
+                cur_adv_ts = 0.0
+                ex_w = span_exact_w
+                span_exact_w = True
+                if not txt.strip():
+                    return
+                trm = _ctm_mul(cur_ctm, span_start_tm)
+                fs_y = span_fs_ts * math.hypot(trm[2], trm[3])
+                fs_x = span_fs_ts * math.hypot(trm[0], trm[1])
+                eff_fs = max(1.0, fs_y if fs_y > 0.1 else fs_x)
+                rotated = (trm[0] < -1e-6) or (abs(trm[1]) > 0.35 * max(1e-6, abs(trm[0])))
+                if span_has_pos:
+                    ux0 = trm[4] + trm[2] * span_rise_ts
+                    uy0 = trm[5] + trm[3] * span_rise_ts
+                    ux1 = trm[0] * adv + trm[4] + trm[2] * span_rise_ts
+                    x0, x1 = (ux0, ux1) if ux0 <= ux1 else (ux1, ux0)
+                    if x1 <= x0:
+                        x1 = x0 + estimate_text_width_em(txt) * eff_fs
+                        ex_w = False
+                    uy = uy0
+                else:
+                    x0 = 0.0
+                    x1 = estimate_text_width_em(txt) * eff_fs
+                    ex_w = False
+                    uy = seq_y
+                    seq_y -= max(10.0, eff_fs * 1.2)
+                seq_counter += 1
+                spans.append(
+                    TextSpan(
+                        x0=x0,
+                        x1=x1,
+                        y=uy,
+                        font_size=eff_fs,
+                        text=txt,
+                        rotated=rotated,
+                        positioned=span_has_pos,
+                        seq_idx=seq_counter,
+                        exact_width=ex_w,
+                    )
+                )
+
+            def _append_str(
+                raw_b: bytes,
+                cmap: dict[bytes, str],
+                diffs: dict[int, str],
+                metrics: FontMetrics,
+                *,
+                tc_cancels_in_tj: bool = False,
+            ) -> None:
+                nonlocal tm, cur_adv_ts, span_start_tm, span_has_pos, span_fs_ts, span_rise_ts, span_exact_w
+                s_dec = _decode_pdf_literal(raw_b, cmap, diffs)
+                if not s_dec:
+                    return
+                adv_em = metrics.advance_em(raw_b, s_dec)
+                n_chars = len(s_dec)
+                n_spaces = raw_b.count(0x20) if not metrics.two_byte else s_dec.count(" ")
+                adv_ts = (adv_em * cur_size + n_chars * char_space + n_spaces * word_space) * h_scale
+                if adv_ts < 0.0:
+                    adv_ts = 0.0
+                # Some PDF generators (Nature/InDesign) encode word spaces via large positive Tc (>=0.15 em)
+                # inside short 2-char boundary strings `(ca)`, `(do)`, `(ft)` in a TJ array that cancels Tc
+                # with large positive adjustments inside words.
+                if tc_cancels_in_tj and cur_size > 1e-4 and (char_space / cur_size) >= 0.15 and len(s_dec) == 2 and " " not in s_dec:
+                    s_out = s_dec[0] + " " + s_dec[1]
+                else:
+                    s_out = s_dec
+                if not cur_buf:
+                    span_start_tm = tm
+                    span_has_pos = blk_has_pos
+                    span_fs_ts = cur_size
+                    span_rise_ts = rise
+                    span_exact_w = metrics.has_metrics
+                    cur_adv_ts = 0.0
+                else:
+                    span_exact_w = span_exact_w and metrics.has_metrics
+                cur_buf.append(s_out)
+                cur_adv_ts += adv_ts
+                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, adv_ts, 0.0))
+
+            stack: list[tuple[str, Any]] = []
+            for kind, val in tokens:
+                if kind != "op":
+                    stack.append((kind, val))
+                    continue
+                cmap, diffs, metrics = cur_fonts.get(cur_font, (fallback_cmap, {}, _DEFAULT_METRICS))
+                if val == "Tf" and len(stack) >= 2:
+                    _emit_span()
+                    if stack[-2][0] == "name":
+                        cur_font = str(stack[-2][1])
+                    if stack[-1][0] == "num":
+                        f_sz = abs(float(stack[-1][1]))
+                        cur_size = f_sz if f_sz > 1e-4 else 1.0
+                elif val == "Tc" and stack and stack[-1][0] == "num":
+                    char_space = float(stack[-1][1])
+                elif val == "Tw" and stack and stack[-1][0] == "num":
+                    word_space = float(stack[-1][1])
+                elif val == "Tz" and stack and stack[-1][0] == "num":
+                    tz = float(stack[-1][1])
+                    h_scale = (tz / 100.0) if abs(tz) > 1e-4 else 1.0
+                elif val == "Ts" and stack and stack[-1][0] == "num":
+                    _emit_span()
+                    rise = float(stack[-1][1])
+                elif val == "TL" and stack and stack[-1][0] == "num":
+                    leading = abs(float(stack[-1][1]))
+                elif val == "Tm" and len(stack) >= 6:
+                    _emit_span()
+                    if all(stack[-k][0] == "num" for k in range(1, 7)):
+                        tm = (
+                            float(stack[-6][1]),
+                            float(stack[-5][1]),
+                            float(stack[-4][1]),
+                            float(stack[-3][1]),
+                            float(stack[-2][1]),
+                            float(stack[-1][1]),
+                        )
+                        tlm = tm
+                        blk_has_pos = True
+                elif val in ("Td", "TD") and len(stack) >= 2:
+                    dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
+                    dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
+                    if val == "TD":
+                        leading = abs(dy)
+                    _emit_span()
+                    tlm = _ctm_mul(tlm, (1.0, 0.0, 0.0, 1.0, dx, dy))
+                    tm = tlm
+                    blk_has_pos = True
+                elif val in ("T*", "'", '"'):
+                    _emit_span()
+                    if val == '"' and len(stack) >= 3:
+                        if stack[-3][0] == "num":
+                            word_space = float(stack[-3][1])
+                        if stack[-2][0] == "num":
+                            char_space = float(stack[-2][1])
+                    eff_lead = leading if leading > 1e-4 else 1.2 * cur_size
+                    tlm = _ctm_mul(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -eff_lead))
+                    tm = tlm
+                    if val in ("'", '"') and stack and stack[-1][0] == "str":
+                        _append_str(stack[-1][1], cmap, diffs, metrics)
+                elif val == "Tj" and stack and stack[-1][0] == "str":
+                    _append_str(stack[-1][1], cmap, diffs, metrics)
+                elif val == "TJ" and stack and stack[-1][0] == "arr":
+                    tc_em = (char_space / cur_size) if cur_size > 1e-4 else 0.0
+                    arr_items_cur = stack[-1][1]
+                    has_tc_cancel = tc_em >= 0.15 and any(ak == "num" and float(av) >= 140.0 for ak, av in arr_items_cur)
+                    for ak, av in arr_items_cur:
+                        if ak == "str":
+                            _append_str(av, cmap, diffs, metrics, tc_cancels_in_tj=has_tc_cancel)
+                        elif ak == "num":
+                            adj = float(av)
+                            delta_ts = (-adj / 1000.0) * cur_size * h_scale
+                            net_gap_em = tc_em - (adj / 1000.0)
+                            if net_gap_em >= 1.30:
+                                # Huge horizontal jump (>1.3 em): split into separate spans so cross-column TJ jumps never merge!
+                                _emit_span()
+                                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, delta_ts, 0.0))
+                            else:
+                                if net_gap_em >= 0.125 and cur_buf and not cur_buf[-1].endswith(" "):
+                                    cur_buf.append(" ")
+                                if cur_buf:
+                                    cur_adv_ts += delta_ts
+                                tm = _ctm_mul(tm, (1.0, 0.0, 0.0, 1.0, delta_ts, 0.0))
+                stack.clear()
+            _emit_span()
+
         bt_blocks, trailing_gfx = _split_stream_bt_blocks(cur_stream)
         for gfx_before, bt_blk in bt_blocks:
             if gfx_before:
                 _apply_gfx(gfx_before)
             cur_ctm = ctm_stack[-1]
-            ctm_translated = cur_ctm != (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
             i = 0
             n = len(bt_blk)
             tokens: list[tuple[str, Any]] = []
@@ -746,111 +1013,65 @@ def _extract_text_from_content_stream(
                                 pass
                             j = end + 1
                         else:
-                            m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", bt_blk[j:])
+                            m_num = _BT_ARR_NUM_RE.match(bt_blk, j)
                             if m_num:
                                 arr_items.append(("num", float(m_num.group(0))))
-                                j += m_num.end()
+                                j = m_num.end()
                             else:
                                 j += 1
                     tokens.append(("arr", arr_items))
                     i = min(n, j + 1)
                 elif b == 0x2F:  # /Name
-                    m_nm = re.match(rb"/([A-Za-z0-9._+-]+)", bt_blk[i:])
+                    m_nm = _BT_NAME_RE.match(bt_blk, i)
                     if m_nm:
                         tokens.append(("name", m_nm.group(1).decode("latin-1", errors="ignore")))
-                        i += m_nm.end()
+                        i = m_nm.end()
                     else:
                         i += 1
                 else:
-                    m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)(?![A-Za-z])", bt_blk[i:])
+                    m_num = _BT_NUM_RE.match(bt_blk, i)
                     if m_num:
                         tokens.append(("num", float(m_num.group(0))))
-                        i += m_num.end()
+                        i = m_num.end()
                     else:
-                        m_op = re.match(rb"[A-Za-z*'\"0-9]+", bt_blk[i:])
+                        m_op = _BT_OP_RE.match(bt_blk, i)
                         if m_op:
                             tokens.append(("op", m_op.group(0).decode("latin-1", errors="ignore")))
-                            i += m_op.end()
+                            i = m_op.end()
                         else:
                             i += 1
-
-            # Text state within this BT..ET block
-            tx, ty = 0.0, 0.0
-            leading = 12.0
-            blk_has_pos = ctm_translated
-            cur_buf: list[str] = []
-            buf_x, buf_y = 0.0, (0.0 if ctm_translated else seq_y)
-
-            stack: list[tuple[str, Any]] = []
-            for kind, val in tokens:
-                if kind != "op":
-                    stack.append((kind, val))
-                    continue
-                cmap, diffs = cur_fonts.get(cur_font, (fallback_cmap, {}))
-                if val == "Tf" and len(stack) >= 2:
-                    if stack[-2][0] == "name":
-                        cur_font = str(stack[-2][1])
-                    if stack[-1][0] == "num":
-                        cur_size = max(4.0, abs(float(stack[-1][1])))
-                elif val == "TL" and stack and stack[-1][0] == "num":
-                    leading = abs(float(stack[-1][1])) or 12.0
-                elif val == "Tm" and len(stack) >= 6:
-                    _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                    tx = float(stack[-2][1]) if stack[-2][0] == "num" else tx
-                    ty = float(stack[-1][1]) if stack[-1][0] == "num" else ty
-                    blk_has_pos = True
-                    buf_x, buf_y = tx, ty
-                elif val in ("Td", "TD") and len(stack) >= 2:
-                    dx = float(stack[-2][1]) if stack[-2][0] == "num" else 0.0
-                    dy = float(stack[-1][1]) if stack[-1][0] == "num" else 0.0
-                    if val == "TD":
-                        leading = abs(dy) or leading
-                    if abs(dy) > 0.35 * cur_size or abs(dx) > 4.0 * cur_size:
-                        _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                        tx += dx
-                        ty += dy
-                        blk_has_pos = True
-                        buf_x, buf_y = tx, ty
-                    else:
-                        if abs(dx) > 0.25 * cur_size and cur_buf:
-                            cur_buf.append(" ")
-                        tx += dx
-                        ty += dy
-                elif val in ("T*", "'", '"'):
-                    _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
-                    ty -= leading
-                    buf_x, buf_y = tx, ty
-                    if val in ("'", '"') and stack and stack[-1][0] == "str":
-                        cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-                elif val == "Tj" and stack and stack[-1][0] == "str":
-                    if not cur_buf:
-                        buf_x, buf_y = tx, ty
-                    cur_buf.append(_decode_pdf_literal(stack[-1][1], cmap, diffs))
-                elif val == "TJ" and stack and stack[-1][0] == "arr":
-                    if not cur_buf:
-                        buf_x, buf_y = tx, ty
-                    for ak, av in stack[-1][1]:
-                        if ak == "str":
-                            cur_buf.append(_decode_pdf_literal(av, cmap, diffs))
-                        elif ak == "num" and float(av) < -120.0:
-                            cur_buf.append(" ")
-                stack.clear()
-            _flush_buf(cur_buf, buf_x, buf_y, blk_has_pos, cur_ctm, cur_size)
+            _exec_bt_tokens(tokens, cur_ctm)
 
         # Always process trailing graphics ops after the final BT..ET (handles pages whose text lives strictly inside `/Fm Do`!)
         if trailing_gfx:
             _apply_gfx(trailing_gfx)
 
-    _walk_stream(stream, font_cmaps, xobject_map or {}, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), frozenset(), 0)
+    _walk_stream(stream, font_cmaps, xobject_map or {}, _IDENTITY_MATRIX, frozenset(), 0)
+    return spans
 
-    # Only invoke 2D coordinate reordering when ALL spans have explicit coordinates (never mix unpositioned x=0 spans!)
-    raw_txt = _reorder_multicolumn_spans(spans) if (positioned_count > 0 and unpositioned_count == 0) else "\n".join(s[3] for s in spans)
-    # Normalize ligatures, soft-hyphen line breaks, Angstrom sign, and whitespace
-    raw_txt = raw_txt.replace("\ufb01", "fi").replace("\ufb02", "fl").replace("\ufb00", "ff").replace("\u212b", "Å")
-    raw_txt = re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z0-9])", r"\1\2", raw_txt)
-    raw_txt = re.sub(r"[ \t]+", " ", raw_txt)
-    raw_txt = re.sub(r"\n{3,}", "\n\n", raw_txt)
-    return raw_txt.strip()
+
+def _extract_text_from_content_stream(
+    stream: bytes,
+    font_cmaps: dict[str, _FontEntry],
+    fallback_cmap: dict[bytes, str],
+    *,
+    xobject_map: dict[str, int] | None = None,
+    form_registry: dict[int, tuple[bytes, bytes, tuple[float, float, float, float, float, float], dict[str, _FontEntry], dict[str, int]]] | None = None,
+    budget: list[int] | None = None,
+    page_box: tuple[float, float, float, float] | None = None,
+) -> str:
+    """Single-page wrapper over coordinate-aware span extraction & layout reconstruction."""
+    spans = _extract_spans_from_content_stream(
+        stream,
+        font_cmaps,
+        fallback_cmap,
+        xobject_map=xobject_map,
+        form_registry=form_registry,
+        budget=budget,
+    )
+    if not spans:
+        return ""
+    return reconstruct_document_pages([PageLayoutInput(page_no=1, spans=spans, page_box=page_box)])[0]
 
 
 _OBJ_START_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+\d+\s+obj(?=[\s<\[\(/])")
@@ -1003,8 +1224,8 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
         if len(cand_t) >= 4 and sum(c.isalnum() for c in cand_t) / len(cand_t) > 0.5:
             title = cand_t
 
-    # Build font CMap + Differences table for every /Font object
-    font_obj_map: dict[int, tuple[dict[bytes, str], dict[int, str]]] = {}
+    # Build font CMap + Differences + glyph width metrics for every /Font object
+    font_obj_map: dict[int, _FontEntry] = {}
     merged_cmap: dict[bytes, str] = {}
     for oid, body in objects.items():
         if b"/Type /Font" not in body and b"/Type/Font" not in body and b"/ToUnicode" not in body:
@@ -1022,11 +1243,12 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
         enc_m = re.search(rb"/Encoding\s+(\d+)\s+\d+\s+R", body)
         if enc_m and int(enc_m.group(1)) in objects:
             diffs.update(_parse_differences_encoding(objects[int(enc_m.group(1))]))
-        font_obj_map[oid] = (cmap, diffs)
+        metrics = _parse_font_metrics(body, objects, cmap)
+        font_obj_map[oid] = (cmap, diffs, metrics)
 
-    def _collect_font_names(root_body: bytes) -> dict[str, tuple[dict[bytes, str], dict[int, str]]]:
+    def _collect_font_names(root_body: bytes) -> dict[str, _FontEntry]:
         """Iteratively resolve indirect `/Resources` -> `/Font` dictionaries with strict depth & ref budgets (immune to RecursionError)."""
-        res: dict[str, tuple[dict[bytes, str], dict[int, str]]] = {}
+        res: dict[str, _FontEntry] = {}
         seen: set[int] = set()
         stack: list[tuple[bytes, int]] = [(root_body, 0)]
         steps = 0
@@ -1088,7 +1310,7 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             bytes,
             bytes,
             tuple[float, float, float, float, float, float],
-            dict[str, tuple[dict[bytes, str], dict[int, str]]],
+            dict[str, _FontEntry],
             dict[str, int],
         ],
     ] = {}
@@ -1098,26 +1320,29 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             f_mat = (
                 (float(mm.group(1)), float(mm.group(2)), float(mm.group(3)), float(mm.group(4)), float(mm.group(5)), float(mm.group(6)))
                 if mm
-                else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                else _IDENTITY_MATRIX
             )
             form_registry[oid] = (hdr, raw_st, f_mat, _collect_font_names(hdr), _collect_xobject_names(hdr))
 
     # Iteratively collect ordered /Page objects via /Pages tree (immune to deep-tree RecursionError!)
-    page_entries: list[tuple[int, dict[str, tuple[dict[bytes, str], dict[int, str]]], dict[str, int]]] = []
+    page_entries: list[
+        tuple[int, dict[str, _FontEntry], dict[str, int], tuple[float, float, float, float] | None]
+    ] = []
     visited: set[int] = set()
 
     def _walk_pages_iter(root_oid: int) -> None:
         stack: list[
             tuple[
                 int,
-                dict[str, tuple[dict[bytes, str], dict[int, str]]],
+                dict[str, _FontEntry],
                 dict[str, int],
+                tuple[float, float, float, float] | None,
                 int,
             ]
-        ] = [(root_oid, {}, {}, 0)]
+        ] = [(root_oid, {}, {}, None, 0)]
         nodes_seen = 0
         while stack and nodes_seen < MAX_PAGE_TREE_NODES:
-            oid, inherited_fonts, inherited_xobjs, depth = stack.pop()
+            oid, inherited_fonts, inherited_xobjs, inherited_box, depth = stack.pop()
             if oid in visited or oid not in objects or depth > MAX_RESOURCE_DEPTH:
                 continue
             visited.add(oid)
@@ -1127,6 +1352,7 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
             merged_f.update(_collect_font_names(b))
             merged_x = dict(inherited_xobjs)
             merged_x.update(_collect_xobject_names(b))
+            cur_box = _parse_page_box(b, b"/CropBox") or _parse_page_box(b, b"/MediaBox") or inherited_box
             if re.search(rb"/Type\s*/Pages\b", b):
                 kids_bytes: bytes | None = None
                 km = re.search(rb"/Kids\s*\[(.*?)\]", b, re.DOTALL)
@@ -1140,9 +1366,9 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                     kids = [int(kid) for kid in re.findall(rb"(\d+)\s+\d+\s+R", kids_bytes)]
                     # Push in reverse so leftmost page is visited first!
                     for kid in reversed(kids):
-                        stack.append((kid, merged_f, merged_x, depth + 1))
+                        stack.append((kid, merged_f, merged_x, cur_box, depth + 1))
             elif re.search(rb"/Type\s*/Page\b", b):
-                page_entries.append((oid, merged_f, merged_x))
+                page_entries.append((oid, merged_f, merged_x, cur_box))
 
     for _oid, b in objects.items():
         if re.search(rb"/Type\s*/Catalog\b", b):
@@ -1152,13 +1378,18 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                 break
     if not page_entries:
         page_entries = [
-            (oid, _collect_font_names(b), _collect_xobject_names(b))
+            (
+                oid,
+                _collect_font_names(b),
+                _collect_xobject_names(b),
+                _parse_page_box(b, b"/CropBox") or _parse_page_box(b, b"/MediaBox"),
+            )
             for oid, b in sorted(objects.items())
             if re.search(rb"/Type\s*/Page\b", b) and not re.search(rb"/Type\s*/Pages\b", b)
         ]
 
-    pages_text: list[str] = []
-    for poid, p_fonts, p_xobjs in page_entries:
+    page_inputs: list[PageLayoutInput] = []
+    for p_idx, (poid, p_fonts, p_xobjs, p_box) in enumerate(page_entries, start=1):
         pb = objects[poid]
         content_ids: list[int] = []
         cm_arr = re.search(rb"/Contents\s*\[(.*?)\]", pb, re.DOTALL)
@@ -1186,22 +1417,23 @@ def extract_pdf_text(pdf_bytes: bytes, fallback_title: str = "Uploaded Paper") -
                 decoded_chunks.append(dec)
         merged_stream = b"\n".join(decoded_chunks)
         if merged_stream and (b"BT" in merged_stream or (b"Do" in merged_stream and form_registry)):
-            pages_text.append(
-                _extract_text_from_content_stream(
-                    merged_stream,
-                    p_fonts,
-                    merged_cmap,
-                    xobject_map=p_xobjs,
-                    form_registry=form_registry,
-                    budget=budget,
-                )
+            p_spans = _extract_spans_from_content_stream(
+                merged_stream,
+                p_fonts,
+                merged_cmap,
+                xobject_map=p_xobjs,
+                form_registry=form_registry,
+                budget=budget,
             )
+            page_inputs.append(PageLayoutInput(page_no=p_idx, spans=p_spans, page_box=p_box))
         else:
-            pages_text.append("")
+            page_inputs.append(PageLayoutInput(page_no=p_idx, spans=[], page_box=p_box))
+
+    pages_text = reconstruct_document_pages(page_inputs)
 
     # Fallback: scan all BT..ET streams when page tree was absent/malformed
     if not any(p.strip() for p in pages_text):
-        all_fonts: dict[str, tuple[dict[bytes, str], dict[int, str]]] = {}
+        all_fonts: dict[str, _FontEntry] = {}
         for _oid, b in objects.items():
             if b"/Font" in b:
                 all_fonts.update(_collect_font_names(b))
@@ -1252,24 +1484,38 @@ _AA3_LIST = "|".join(
 )
 _RES3_RE = re.compile(rf"(?<![A-Za-z])(?:([A-Z]):)?({_AA3_LIST})[\s\-]?(\d{{1,4}})([A-Za-z])?(?![A-Za-z0-9])")
 _MUT1_RE = re.compile(r"(?<![A-Za-z0-9])([ACDEFGHIKLMNPQRSTVWY])(\d{2,4})([ACDEFGHIKLMNPQRSTVWY])(?![A-Za-z0-9])")
-_DIST_RE = re.compile(r"(\d\.\d{1,2})\s*(?:Å|angstrom)", re.IGNORECASE)
+# "Met 5.9 Å" names no residue 5: the digits belong to the distance
+_NUMBER_GOES_ON_RE = re.compile(r"[.,·]\d|\s*(?:Å|\u212b|A\u030a|[˚°º∘]\s?A|[Aa]ngstr)")
 
 _INTERACTION_CUES: list[tuple[str, re.Pattern[str]]] = [
-    ("WaterBridge", re.compile(r"water[- ]mediated|water\s+bridge|bridging\s+water|ordered\s+water|crystallographic\s+water|bound\s+water", re.IGNORECASE)),
-    ("SaltBridge", re.compile(r"salt\s+bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
-    ("HBond", re.compile(r"hydrogen\s+bond|h-?bond|hinge|backbone\s+amide|backbone\s+nh|backbone\s+carbonyl|donor|acceptor", re.IGNORECASE)),
-    ("PiStacking", re.compile(r"π[–-]π|pi[–-]pi|stacking|aromatic\s+interaction|t-?shaped|ch[–-]π|ch-pi|cation[–-]π", re.IGNORECASE)),
-    ("CovalentBridge", re.compile(r"covalent|disulfide|thioether|macrocycl|cycliz|warhead|lactam|adduct", re.IGNORECASE)),
-    ("Metal", re.compile(r"metal\s+coordinat|zinc|zn2\+|mg2\+|chelat", re.IGNORECASE)),
-    ("Hydrophobic", re.compile(r"hydrophobic|van\s+der\s+waals|vdw|apolar|packing|pocket|lipophilic", re.IGNORECASE)),
+    ("WaterBridge", re.compile(r"water[- ]mediated|water[- ]bridge|bridging\s+water", re.IGNORECASE)),
+    ("SaltBridge", re.compile(r"salt[- ]?bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
+    ("HBond", re.compile(r"hydrogen[- ]?bond|h-?bond", re.IGNORECASE)),
+    ("PiStacking", re.compile(r"(?:π|\bpi)[-\u2010-\u2015\u2212](?:π|pi\b)|stacking|stacks|stacked|aromatic\s+interaction|t-?shaped", re.IGNORECASE)),
+    ("CationPi", re.compile(r"cation[-\u2010-\u2015\u2212]\s?(?:π|pi\b)|(?:π|\bpi)[-\u2010-\u2015\u2212]\s?cation", re.IGNORECASE)),
+    ("CHPi", re.compile(r"\bC[-\u2010-\u2015\u2212]?H[-\u2010-\u2015\u2212]\s?(?:π|pi\b)", re.IGNORECASE)),
+    ("Halogen", re.compile(r"halogen[- ]?bond", re.IGNORECASE)),
+    ("CovalentBridge", re.compile(r"(?<!non)(?<!non[- \u2010\u2011])covalent|disulfide|thioether|lactam|adduct", re.IGNORECASE)),
+    ("Metal", re.compile(r"metal\s+coordinat|zn2\+|mg2\+|chelat", re.IGNORECASE)),
+    ("Hydrophobic", re.compile(r"hydrophobic|van\s+der\s+waals|vdw|lipophilic", re.IGNORECASE)),
+]
+# Words that go with an interaction without stating one ("hinge", "pocket"). They label the card, but neither confirm nor refute.
+_CONTEXT_CUES: list[tuple[str, re.Pattern[str]]] = [
+    ("WaterBridge", re.compile(r"ordered\s+water|crystallographic\s+water|bound\s+water", re.IGNORECASE)),
+    ("HBond", re.compile(r"hinge|backbone\s+amide|backbone\s+nh|backbone\s+carbonyl|donor|acceptor", re.IGNORECASE)),
+    ("CovalentBridge", re.compile(r"macrocycl|cycliz|warhead", re.IGNORECASE)),
+    ("Metal", re.compile(r"zinc", re.IGNORECASE)),
+    ("Hydrophobic", re.compile(r"apolar|packing|pocket", re.IGNORECASE)),
 ]
 
 
-def _split_sentences(text: str) -> list[str]:
-    protected = re.sub(r"\b(Fig|Figs|Eq|Table|Ref|et al|e\.g|i\.e|vs|Dr|Prof|No)\.", r"\1<DOT>", text)
-    protected = re.sub(r"(\d)\.(\d)", r"\1<DEC>\2", protected)
-    raw = re.split(r"(?<=[.!?。！？])\s+|\n{2,}", protected)
-    return [s.replace("<DOT>", ".").replace("<DEC>", ".").strip() for s in raw if len(s.strip()) >= 14]
+# One interaction named with the words of two: "water-mediated hydrogen bond", "cation–π stacking"
+_COMPOUND_NAME_RE = re.compile(r"(water[- ]mediated)\s+(?:hydrogen[- ]?bond|h-?bond)\w*|((?:cation|C[-\u2010-\u2015\u2212]?H)[-\u2010-\u2015\u2212]\s?(?:π|pi\b))[- ]?(?:stacking|stacks|stacked)", re.IGNORECASE)
+
+
+def _stated_kinds(text: str) -> list[str]:
+    text = _COMPOUND_NAME_RE.sub(lambda m: m[1] or m[2], text)
+    return [k for k, pat in _INTERACTION_CUES if pat.search(text)]
 
 
 def _available_local_pdbs(cache_dir: Path | None = None) -> tuple[set[str], set[str]]:
@@ -1289,6 +1535,331 @@ def _available_local_pdbs(cache_dir: Path | None = None) -> tuple[set[str], set[
     return bundled, cached
 
 
+MAX_CLAIMS = 36
+MAX_SHOWN_CHARS = 360  # display only; sentences are always read in full
+
+
+@dataclass(frozen=True)
+class _Mention:
+    start: int
+    end: int
+    raw: str
+    key: str
+    resname_3: str
+    seq: int
+    chain_hint: str | None = None
+    icode: str = ""
+    mut_to: str | None = None
+
+
+@dataclass
+class _RawClaim:
+    entities: list[Entity]
+    full_text: str
+    asides: tuple[tuple[int, int], ...]
+    extraction: Extraction
+    stated: bool  # names an interaction or a length, whatever the class
+    card: dict[str, Any]
+
+
+# ==============================================================================
+# 2b. COMPARING A CLAIM WITH THE MODEL
+# ==============================================================================
+
+_DIST_TOL: dict[str, float] = {
+    "HBond": 0.55,
+    "SaltBridge": 0.55,
+    "WaterBridge": 0.55,
+    "Metal": 0.55,
+    "Halogen": 0.55,
+    "CovalentBridge": 0.45,
+    "PiStacking": 0.85,
+    "CationPi": 0.85,
+    "CHPi": 0.85,
+    "SPi": 0.85,
+    "AmidePi": 0.85,
+    "Hydrophobic": 0.85,
+}
+_GENERIC_LIGAND_RE = re.compile(r"\b(?:ligand|inhibitor|drug|compound|substrate|cofactor|quinazoline|warhead)\b", re.IGNORECASE)
+# A named molecule only stands for the loaded ligand when it is that ligand
+_NAMED_LIGANDS: dict[str, set[str]] = {
+    "erlotinib": {"AQ4"}, "gefitinib": {"IRE"}, "osimertinib": {"YY3"}, "lapatinib": {"FMM"}, "afatinib": {"0WM", "0WN"}, "imatinib": {"STI"},
+    "atp": {"ATP"}, "adp": {"ADP"}, "amp": {"AMP"}, "gtp": {"GTP"}, "gdp": {"GDP"}, "heme": {"HEM", "HEC", "HEA"},
+}
+_NAMED_LIGAND_RE = re.compile(rf"\b(?:{'|'.join(_NAMED_LIGANDS)})\b", re.IGNORECASE)
+_LANDMARK_RE = re.compile(r"\b(?:near|adjacent\s+to|next\s+to|close\s+to|proximal\s+to)\s+(?:the\s+)?$", re.IGNORECASE)
+_MUTUAL_RE = re.compile(r"\b(?:each\s+other|one\s+another)\b", re.IGNORECASE)
+# The engine measures heavy atom to heavy atom (ring centres for stacking), so these claims are about another distance
+_OTHER_ATOMS_RE = re.compile(
+    r"\bC\s?[αβ]|\bCa\b|\bC-?(?:alpha|beta)\b|\bcent(?:er|re|roid)s?\b|\bcent(?:er|re)-to-|\bH\s*[·•⋯…]+\s*[A-Z]|\b[NO]-?H\s*[·•⋯….]+\s*[A-Zπ]|\bproton\b|\bhydrogen\s+atom",
+    re.IGNORECASE,
+)
+# "Asp1 (Oδ1)-His93 (Nε2)": the contact found may join other atoms of the same two residues
+_NAMED_ATOM_RE = re.compile(r"\b[NOCS]\s?[γδεζη]\s?\d?\b|\b(?:O[DEGH]\d?|N[DEHZ]\d?|SG|SD)\b")
+_SHORTEST_HEAVY_ATOM_HBOND = 2.4
+
+# Most decisive first: one part of a sentence that could not be checked keeps the whole sentence from being confirmed
+_VERDICT_PRIORITY = (
+    "out_of_scope", "distance_mismatch", "not_checked", "unverified", "partial", "confirmed_wide_tolerance", "confirmed_kind_only", "confirmed", "context_only",
+)
+# Every verdict has its own counter, so the counters always add up to claims_total
+_SUMMARY_FIELDS: dict[str, str] = {
+    "confirmed": "claims_confirmed_with_distance",
+    "confirmed_kind_only": "claims_confirmed_kind_only",
+    "confirmed_wide_tolerance": "claims_confirmed_wide_tolerance",
+    "distance_mismatch": "claims_mismatch",
+    "partial": "claims_partial",
+    "out_of_scope": "claims_out_of_scope",
+    "not_checked": "claims_not_checked",
+    "unverified": "claims_unverified",
+    "context_only": "claims_context_only",
+}
+
+_NO_LINK_REASON = "the contact list holds no contact between the named residues (contacts inside one partner are not computed)"
+
+_ResKey = tuple[str, int, str]
+
+
+def _contact_entry(c: Any) -> dict[str, Any]:
+    legs: list[float] = []
+    if c.kind == "WaterBridge" and isinstance(c.via_water, dict):
+        legs = [round(float(d), 2) for d in (c.via_water.get("d1"), c.via_water.get("d2")) if d is not None]
+    if not legs:
+        legs.append(round(float(c.distance), 2))
+    return {
+        "id": c.id,
+        "kind": c.kind,
+        "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq, c.partner_icode)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode)}",
+        "distance": round(float(c.distance), 2),
+        "leg_distances": legs,
+    }
+
+
+@dataclass
+class _Verdict:
+    verdict: str
+    badge: str
+    reason: str
+    check: dict[str, Any] | None = None
+    contacts: list[Any] = field(default_factory=list)
+    scope: dict[str, Any] | None = None
+    parts: list[dict[str, str]] = field(default_factory=list)  # filled for sentences whose parts have different verdicts
+
+
+def _rate(n: int, of: int) -> dict[str, Any]:
+    return {"n": n, "of": of, "rate": round(n / of, 4) if of else None}
+
+
+def _not_checked(reason: str, contacts: list[Any] | None = None) -> _Verdict:
+    return _Verdict("not_checked", "– Not checked", reason, contacts=contacts or [])
+
+
+def _all_matched(allowed: list[set[int]]) -> bool:
+    """Whether every claimed distance can be given a measured one of its own."""
+
+    def _place(i: int, used: frozenset[int]) -> bool:
+        return i == len(allowed) or any(_place(i + 1, used | {j}) for j in allowed[i] - used)
+
+    return len(allowed) <= 6 and _place(0, frozenset())
+
+
+class _ClaimJudge:
+    """Compares claim sentences with the contacts of the loaded model. Whatever is ambiguous is not checked."""
+
+    def __init__(self, grounded: dict[str, dict[str, Any]], cpx: CanonicalComplex | None, report: InteractionReport | None, rules: InteractionRuleSpec) -> None:
+        self.grounded = grounded
+        self.limits = contact_distance_limits(rules)
+        self.contacts: list[Any] = list(report.contacts) if report is not None else []
+        self.ligand = (report.partner_resname or "").upper() if report is not None and cpx is not None and cpx.partner_kind == "ligand" else ""
+
+    @staticmethod
+    def _ends(c: Any) -> tuple[_ResKey, _ResKey]:
+        return (
+            (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip()),
+            (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip()),
+        )
+
+    def _links(self, a: _ResKey, b: _ResKey | None) -> list[Any]:
+        """Contacts between residues a and b, or between a and the ligand when b is None."""
+        out = []
+        for c in self.contacts:
+            ends = self._ends(c)
+            if b is None:
+                names = (c.receptor_resname.upper(), c.partner_resname.upper())
+                if (ends[0] == a and names[1] == self.ligand) or (ends[1] == a and names[0] == self.ligand):
+                    out.append(c)
+            elif set(ends) == {a, b}:
+                out.append(c)
+        return out
+
+    def judge(self, text: str, entities: list[Entity], asides: tuple[tuple[int, int], ...], ex: Extraction) -> _Verdict:
+        blockers: list[Quantity] = [*ex.unread, *ex.ranges]
+        if blockers:
+            return _not_checked("; ".join(f"'{q.raw}': {q.reason}" for q in blockers[:3]))
+        for e in entities:
+            if any(a <= e.start < b for a, b in asides) and self.grounded.get(e.key, {}).get("structure_resname") != self.grounded.get(e.key, {}).get("resname_3"):
+                return _not_checked(f"cannot tell whether the loaded structure carries {e.key}")
+        inherited = _stated_kinds(text)
+        results = [v for a, b in split_assertions(text, ex) if (v := self._judge_part(text, a, b, entities, asides, ex, inherited)) is not None]
+        if not results:
+            return _Verdict("context_only", "○ Mapped in 3D", "no contact between named residues is stated")
+        weakest = min(results, key=lambda v: _VERDICT_PRIORITY.index(v.verdict))
+        verdicts = [v.verdict for v in results if v.verdict != "context_only"]
+        if len(set(verdicts)) > 1:
+            # Say so, or the sentence looks as if its weakest part were all the evidence there is
+            weakest.parts = [{"verdict": v.verdict, "badge": v.badge, "reason": v.reason} for v in results if v.verdict != "context_only"]
+            weakest.reason = f"mixed sentence, counted by its weakest part ({' + '.join(verdicts)}): {weakest.reason}"
+            if weakest.check is None:
+                weakest.check = next((v.check for v in results if v.check), None) if weakest.verdict == "confirmed_kind_only" else None
+        return weakest
+
+    def _out_of_scope(self, value: float, kinds: set[str]) -> _Verdict | None:
+        """A distance longer than any contact record of the claimed kind can carry cannot be compared.
+
+        The tolerance is added because a contact just inside the cutoff may still agree with a claim just outside it.
+        The widest of the stated kinds applies; only a sentence that states no kind falls back to all enabled ones.
+        """
+        stated = [k for k in self.limits if k in kinds]
+        kind = max(stated or self.limits, key=lambda k: self.limits[k] + _DIST_TOL[k])
+        cutoff, tol = self.limits[kind], _DIST_TOL[kind]
+        limit = round(cutoff + tol, 2)
+        if value <= limit + 1e-9:
+            return None
+        per_leg = " per water leg" if kind == "WaterBridge" else ""
+        return _Verdict(
+            "out_of_scope",
+            f"– Out of range: {value:.2f} Å > {limit:.2f} Å",
+            f"the claimed {value:g} Å exceeds this run's detection limit of {limit:g} Å ({kind} cutoff {cutoff:g} Å{per_leg} + {tol:g} Å tolerance); "
+            "not checked. This is a limit of the tool, not a finding about the paper",
+            scope={"claimed_a": value, "limit_a": limit, "cutoff_a": cutoff, "tolerance_a": tol, "kind": kind, "kind_stated": bool(stated)},
+        )
+
+    def _judge_part(
+        self, text: str, start: int, end: int, entities: list[Entity], asides: tuple[tuple[int, int], ...], ex: Extraction, inherited: list[str]
+    ) -> _Verdict | None:
+        part = text[start:end]
+        measured = [m for m in ex.measurements if start <= m.start < end]
+        here = [e for e in entities if start <= e.start < end and not any(a <= e.start < b for a, b in asides)]
+        # "… at 2.78 Å near Lys721": a landmark named after the distance is not one of its two ends
+        if measured:
+            here = [e for e in here if not (e.start > measured[-1].end and _LANDMARK_RE.search(text[: e.start]))]
+        residues = [e for e in here if not e.is_mutation]
+        if not residues:
+            return _not_checked("the distance is not tied to a named residue pair") if measured else None
+        kinds = set(_stated_kinds(part) or inherited)
+        if measured and (far := self._out_of_scope(max(m.value_a for m in measured), kinds)) is not None:
+            return far
+        if len(here) != len(residues):
+            return _not_checked("the statement involves a mutant, the loaded structure may differ")
+        recs = {e.key: self.grounded.get(e.key) for e in residues}
+        absent = [k for k, r in recs.items() if r is None or r.get("chain") is None or r["status"] in ("mismatch_resname", "not_in_structure")]
+        if absent:
+            return _Verdict("unverified", "? Not in active structure", f"{', '.join(absent)} not found in the loaded structure")
+        keys: list[_ResKey] = list(dict.fromkeys((r["chain"], r["auth_seq_id"], r["icode"]) for r in recs.values() if r is not None))
+
+        foreign = [m[0] for m in _NAMED_LIGAND_RE.finditer(part) if self.ligand not in _NAMED_LIGANDS[m[0].lower()]]
+        if foreign:
+            return _not_checked(f"{foreign[0]} is not the ligand of the loaded structure")
+        between_residues = _MUTUAL_RE.search(part) is not None or any(
+            re.search(r"\bbetween\s+(?:the\s+)?$", text[: a.start]) and re.fullmatch(r"\s+and\s+(?:the\s+)?", text[a.end : b.start]) for a, b in zip(residues, residues[1:], strict=False)
+        )
+        names_ligand = bool(self.ligand) and not between_residues and bool(
+            _GENERIC_LIGAND_RE.search(part) or _NAMED_LIGAND_RE.search(part) or re.search(rf"\b{re.escape(self.ligand)}\b", part)
+        )
+        if len(keys) == 1 and not names_ligand:
+            own = [c for c in self.contacts if keys[0] in self._ends(c)]
+            if own:
+                return _Verdict("partial", f"◐ {own[0].kind} {own[0].distance:.2f} Å", "the sentence does not name both partners of the contact", contacts=own)
+            return _not_checked("the sentence does not name both partners of the contact")
+        if measured:
+            if len(keys) + names_ligand != 2:
+                return _not_checked("several residue pairs are named, the distance cannot be assigned to one of them")
+            # "with Val135 at 3.4 Å and Lys85": the second residue starts something new
+            if not names_ligand and residues[-1].start >= measured[-1].end and re.match(r"\s*\)?\s*(?:,|and\b|or\b)", text[measured[-1].end :]):
+                return _not_checked("the distance stands between two residues that it does not connect")
+            return self._judge_distance(part, keys[0], None if names_ligand else keys[1], measured, kinds)
+        return self._judge_contact(keys, names_ligand, kinds)
+
+    def _judge_contact(self, keys: list[_ResKey], names_ligand: bool, kinds: set[str]) -> _Verdict | None:
+        """A contact is stated without a distance: every named residue must take part in one of the stated kind."""
+        if not kinds:
+            return _Verdict("context_only", "○ Mapped in 3D", "no kind of interaction is stated")
+        per_residue = [[c for other in ([None] if names_ligand else [k for k in keys if k != key]) for c in self._links(key, other)] for key in keys]
+        flat = list({c.id: c for cs in per_residue for c in cs}.values())
+        if not flat:
+            return _Verdict("unverified", "? No direct contact detected", _NO_LINK_REASON)
+        same_kind = [c for c in flat if c.kind in kinds]
+        if kinds <= {c.kind for c in same_kind} and all(any(c.kind in kinds for c in cs) for cs in per_residue):
+            if "Hydrophobic" in kinds:
+                # Two residues that touch nearly always share some apolar contact, so finding one says next to nothing
+                return _Verdict("partial", "◐ Hydrophobic", "a hydrophobic contact without a distance is too unspecific to be confirmed", contacts=same_kind)
+            return _Verdict(
+                "confirmed_kind_only", f"✓ {same_kind[0].kind} (kind only)", "this kind of contact was found between the named residues; the sentence quotes no distance", contacts=same_kind
+            )
+        return _Verdict("partial", f"◐ {flat[0].kind} {flat[0].distance:.2f} Å", "only part of the stated contacts was found", contacts=flat)
+
+    def _judge_distance(self, part: str, a: _ResKey, b: _ResKey | None, measured: list[Measurement], kinds: set[str]) -> _Verdict:
+        links = self._links(a, b)
+        if not links:
+            return _Verdict("unverified", "? No direct contact detected", _NO_LINK_REASON)
+        if _OTHER_ATOMS_RE.search(part) and not kinds & {"PiStacking"}:
+            return _not_checked("the paper refers to atoms other than the ones the contact is measured between", links)
+        pool = [c for c in links if not kinds or c.kind in kinds]
+        if not pool:
+            return _Verdict("partial", f"◐ {links[0].kind} {links[0].distance:.2f} Å", "the residues are in contact, but not of the stated kind", contacts=links)
+
+        legs = [(leg, _DIST_TOL.get(c.kind, 0.45), c, e) for c in pool for e in (_contact_entry(c),) for leg in e["leg_distances"]]
+        allowed: list[set[int]] = []
+        for m in measured:
+            err = m.uncertainty_a or 0.0
+            allowed.append({j for j, (leg, tol, _, _) in enumerate(legs) if abs(leg - m.value_a) <= tol + err + 1e-9})
+        # Report the worst claimed distance against its nearest measured one
+        nearest = [min(legs, key=lambda x, v=m.value_a: abs(x[0] - v)) for m in measured]  # type: ignore[misc]
+        worst = max(range(len(measured)), key=lambda i: abs(nearest[i][0] - measured[i].value_a) - (measured[i].uncertainty_a or 0.0))
+        m, (leg, tol, contact, entry) = measured[worst], nearest[worst]
+        check = {
+            "claimed_a": round(m.value_a, 2),
+            "claimed_uncertainty_a": m.uncertainty_a,
+            "measured_a": round(leg, 2),
+            "delta_a": round(leg - m.value_a, 2),
+            "tolerance_a": tol,
+            "effective_tolerance_a": round(tol + (m.uncertainty_a or 0.0), 3),
+            "within_tolerance": bool(allowed[worst]),
+            "water_legs": entry["leg_distances"] if contact.kind == "WaterBridge" and len(entry["leg_distances"]) == 2 else None,
+        }
+        if _all_matched(allowed):
+            if any((x.uncertainty_a or 0.0) > n[1] for x, n in zip(measured, nearest, strict=True)):
+                return _Verdict(
+                    "confirmed_wide_tolerance", f"≈ {contact.kind} {leg:.2f} Å (paper ± {max(x.uncertainty_a or 0.0 for x in measured):g} Å)",
+                    "the claimed error is larger than the tolerance itself, so agreement proves little", check, pool,
+                )
+            return _Verdict("confirmed", f"✓ {contact.kind} {leg:.2f} Å", "contact found at the claimed distance", check, pool)
+        if any(allowed):
+            return _not_checked("the model supports only some of the claimed distances", pool)
+        # From here on we would tell the reader that the paper disagrees with the model: only on an unambiguous statement
+        if not kinds:
+            return _not_checked("the paper does not say which atoms or which interaction the distance refers to", pool)
+        if kinds <= {"HBond", "WaterBridge"} and m.value_a < _SHORTEST_HEAVY_ATOM_HBOND:
+            return _not_checked("probably measured from the hydrogen atom, the model is measured between heavy atoms", pool)
+        if _NAMED_ATOM_RE.search(part):
+            return _not_checked("the paper names the atoms, the contact found may join other atoms of the same residues", pool)
+        if m.value_a > self.limits.get(contact.kind, 0.0) + tol + 1e-9:
+            # "a hydrogen bond or π stacking at 5.2 Å" with only the hydrogen bond in the model: that one never was the 5.2 Å
+            return _not_checked(f"{m.value_a:g} Å is out of range for the {contact.kind} contact that was found, and no other stated kind was found", pool)
+        if self._copy_agrees(a, b, m):
+            return _not_checked("another copy of the residue pair in the structure agrees with the paper", pool)
+        return _Verdict("distance_mismatch", f"≠ Dist {leg:.2f} Å (paper {m.value_a:.2f} Å)", "the model shows this contact at another distance", check, pool)
+
+    def _copy_agrees(self, a: _ResKey, b: _ResKey | None, m: Measurement) -> bool:
+        seqs = {a[1:], b[1:]} if b is not None else {a[1:]}
+        for c in self.contacts:
+            if seqs <= {e[1:] for e in self._ends(c)}:
+                tol = _DIST_TOL.get(c.kind, 0.45) + (m.uncertainty_a or 0.0)
+                if any(abs(leg - m.value_a) <= tol for leg in _contact_entry(c)["leg_distances"]):
+                    return True
+        return False
+
+
 def ground_paper_on_complex(
     *,
     pages: list[str],
@@ -1302,6 +1873,7 @@ def ground_paper_on_complex(
     doi: str | None = None,
     cpx: CanonicalComplex | None = None,
     report: InteractionReport | None = None,
+    rules: InteractionRuleSpec | None = None,
     numbering: str = "auth",
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -1378,7 +1950,7 @@ def ground_paper_on_complex(
 
     # 2. Extract residue & mutation mentions + candidate claim sentences
     res_mentions: dict[str, dict[str, Any]] = {}
-    raw_claims: list[dict[str, Any]] = []
+    raw_claims: list[_RawClaim] = []
 
     def _register_res(
         key: str,
@@ -1410,9 +1982,14 @@ def ground_paper_on_complex(
         if page_num not in rec["pages"]:
             rec["pages"].append(page_num)
 
-    for p_num, p_txt in enumerate(pages, start=1):
-        # First scan full page text so short Figure labels & Table cells (e.g. 'Met769', 'A:Thr766', 'H:Tyr100A') are NEVER skipped!
-        for m in _RES3_RE.finditer(p_txt):
+    def _find_mentions(text: str) -> list[_Mention]:
+        found: list[_Mention] = []
+
+        def _add(m: re.Match[str], **kw: Any) -> None:
+            if not _NUMBER_GOES_ON_RE.match(text, m.end()) and not any(m.start() < f.end and f.start < m.end() for f in found):
+                found.append(_Mention(start=m.start(), end=m.end(), raw=m.group(0), **kw))
+
+        for m in _RES3_RE.finditer(text):
             ch_h, aa3_raw, seq_s, trail = m.groups()
             aa3 = aa3_raw.upper()
             seq = int(seq_s)
@@ -1425,89 +2002,60 @@ def ground_paper_on_complex(
                 else:
                     ic = trail.upper()
             key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
-            _register_res(key, m.group(0), aa3, seq, ch_h, ic, False, None, p_num)
-
-        for m in _MUT1_RE.finditer(p_txt):
+            _add(m, key=key, resname_3=aa3, seq=seq, chain_hint=ch_h, icode=ic)
+        for m in _MUT1_RE.finditer(text):
             aa1_wt, seq_s, aa1_mut = m.groups()
-            after = p_txt[m.end() : m.end() + 2]
-            if after and after[0].isdigit():
-                continue
-            seq = int(seq_s)
-            aa3 = AA_1_TO_3[aa1_wt]
-            key = f"{aa1_wt}{seq}{aa1_mut}"
-            _register_res(key, m.group(0), aa3, seq, None, "", True, aa1_mut, p_num)
-
+            _add(m, key=f"{aa1_wt}{int(seq_s)}{aa1_mut}", resname_3=AA_1_TO_3[aa1_wt], seq=int(seq_s), mut_to=aa1_mut)
         if nonstd_re is not None:
-            for m in nonstd_re.finditer(p_txt):
+            for m in nonstd_re.finditer(text):
                 cc_code, seq_s = m.groups()
-                if not seq_s:
-                    continue
-                seq = int(seq_s)
-                key = f"{cc_code}{seq}"
-                _register_res(key, m.group(0), cc_code, seq, None, "", False, None, p_num)
+                if seq_s:
+                    _add(m, key=f"{cc_code}{int(seq_s)}", resname_3=cc_code, seq=int(seq_s))
+        return sorted(found, key=lambda f: f.start)
 
-        # Then extract rich multi-word claim sentences with inline clickable spans (truncate BEFORE spans so indices always match!)
-        for raw_sent in _split_sentences(p_txt):
-            sent = raw_sent[:360]
-            spans: list[dict[str, Any]] = []
-            seen_span_pos: set[tuple[int, int]] = set()
+    # Scan full page text first so short figure labels & table cells (e.g. 'Met769', 'A:Thr766', 'H:Tyr100A') are never skipped
+    for p_num, p_txt in enumerate(pages, start=1):
+        for f in _find_mentions(p_txt):
+            _register_res(f.key, f.raw, f.resname_3, f.seq, f.chain_hint, f.icode, f.mut_to is not None, f.mut_to, p_num)
 
-            for m in _RES3_RE.finditer(sent):
-                ch_h, aa3_raw, seq_s, trail = m.groups()
-                aa3 = aa3_raw.upper()
-                seq = int(seq_s)
-                ic = ""
-                if trail:
-                    if cpx is not None and (aa3, seq, trail.upper()) in auth_index:
-                        ic = trail.upper()
-                    elif not ch_h and cpx is not None and any(c.auth_asym_id == trail.upper() for c in cpx.chains):
-                        ch_h = trail.upper()
-                    else:
-                        ic = trail.upper()
-                key = f"{ch_h}:{aa3.capitalize()}{seq}{ic}" if ch_h else f"{aa3.capitalize()}{seq}{ic}"
-                spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                seen_span_pos.add((m.start(), m.end()))
-
-            for m in _MUT1_RE.finditer(sent):
-                if any(not (m.end() <= a or m.start() >= b) for a, b in seen_span_pos):
-                    continue
-                aa1_wt, seq_s, aa1_mut = m.groups()
-                after = sent[m.end() : m.end() + 2]
-                if after and after[0].isdigit():
-                    continue
-                seq = int(seq_s)
-                key = f"{aa1_wt}{seq}{aa1_mut}"
-                spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                seen_span_pos.add((m.start(), m.end()))
-
-            if nonstd_re is not None:
-                for m in nonstd_re.finditer(sent):
-                    if any(not (m.end() <= a or m.start() >= b) for a, b in seen_span_pos):
-                        continue
-                    cc_code, seq_s = m.groups()
-                    if not seq_s:
-                        continue
-                    seq = int(seq_s)
-                    key = f"{cc_code}{seq}"
-                    spans.append({"start": m.start(), "end": m.end(), "raw": m.group(0), "residue_key": key})
-                    seen_span_pos.add((m.start(), m.end()))
-
-            if not spans:
-                continue
-            cues = [k for k, pat in _INTERACTION_CUES if pat.search(sent)]
-            dists = [float(d) for d in _DIST_RE.findall(sent)]
-            if cues or dists or len(spans) >= 2:
-                spans.sort(key=lambda s: s["start"])
-                raw_claims.append(
-                    {
-                        "page": p_num,
-                        "sentence": sent,
-                        "claimed_kinds": cues,
-                        "claimed_distances": dists,
-                        "inline_spans": spans,
-                        "residue_keys": list(dict.fromkeys(s["residue_key"] for s in spans)),
-                    }
-                )
+    excluded_sentences: list[dict[str, Any]] = []
+    for st in segment_pages(pages):
+        mentions = _find_mentions(st.text)
+        if not mentions:
+            continue
+        entities = [Entity(f.start, f.end, f.key, f.mut_to is not None) for f in mentions]
+        cls = classify_sentence(st, entities)
+        shown = st.text[:MAX_SHOWN_CHARS]
+        if cls.kind == "definition":
+            excluded_sentences.append({"page": st.page, "section": st.section, "sentence": shown, "class_evidence": list(cls.evidence)})
+            continue
+        cues = _stated_kinds(st.text) or [k for k, pat in _CONTEXT_CUES if pat.search(st.text)]
+        if not (cues or has_length_sign(st.text) or mentions_contact(st.text) or len(mentions) >= 2):
+            continue
+        ex = extract_quantities(st.text, entities, active_stem, cls.asides) if cls.kind == "claim" else Extraction()
+        raw_claims.append(
+            _RawClaim(
+                entities=entities,
+                full_text=st.text,
+                asides=cls.asides,
+                extraction=ex,
+                stated=bool(_stated_kinds(st.text) or has_length_sign(st.text)),
+                card={
+                    "page": st.page,
+                    "section": st.section,
+                    "sentence": shown,
+                    "sentence_class": cls.kind,
+                    "class_evidence": list(cls.evidence),
+                    "claimed_kinds": cues,
+                    "claimed_distances": [m.value_a for m in ex.measurements],
+                    "claimed_uncertainties": [m.uncertainty_a for m in ex.measurements],
+                    "unread_quantities": [f"{q.raw}: {q.reason}" for q in [*ex.unread, *ex.ranges]],
+                    "extraction_warnings": ex.warnings,
+                    "inline_spans": [{"start": f.start, "end": f.end, "raw": f.raw, "residue_key": f.key} for f in mentions if f.end <= len(shown)],
+                    "residue_keys": list(dict.fromkeys(f.key for f in mentions)),
+                },
+            )
+        )
 
     # 3. Consensus Precursor/Signal-Peptide Offset Detection (e.g. EGFR T790M/L858R -> 1M17 Thr766/Leu834 Δ=-24!)
     # Vote strictly by unique (chain, delta) -> set of distinct paper residue keys so duplicated homodimer chains
@@ -1665,141 +2213,32 @@ def ground_paper_on_complex(
                 "note": None,
             }
 
-    # 5. Fact-check every extracted claim sentence against live contacts with strict pairwise & distance gating
-    _DIST_TOL: dict[str, float] = {
-        "HBond": 0.55,
-        "SaltBridge": 0.55,
-        "WaterBridge": 0.55,
-        "Metal": 0.55,
-        "Halogen": 0.55,
-        "CovalentBridge": 0.45,
-        "PiStacking": 0.85,
-        "CationPi": 0.85,
-        "CHPi": 0.85,
-        "SPi": 0.85,
-        "AmidePi": 0.85,
-        "Hydrophobic": 0.85,
-    }
-    _MUTUAL_PAIR_RE = re.compile(r"\b(?:to|with)\s+each\s+other\b|\bbetween\s+[A-Za-z0-9:]+\s+and\s+[A-Za-z0-9:]+\b", re.IGNORECASE)
-    lig_words = {"ligand", "inhibitor", "drug", "compound", "substrate", "cofactor", "quinazoline", "erlotinib", "gefitinib", "osimertinib", "atp", "adp", "amp", "gtp", "gdp", "heme", "warhead", "n1", "n3"}
-    if report is not None and report.partner_resname:
-        lig_words.add(report.partner_resname.lower())
-    is_ligand_complex = bool(cpx is not None and cpx.partner_kind == "ligand")
-
-    def _contact_entry(c: Any) -> dict[str, Any]:
-        legs: list[float] = []
-        if c.kind == "WaterBridge" and isinstance(c.via_water, dict):
-            d1 = c.via_water.get("d1")
-            d2 = c.via_water.get("d2")
-            if d1 is not None:
-                legs.append(round(float(d1), 2))
-            if d2 is not None:
-                legs.append(round(float(d2), 2))
-        if not legs:
-            legs.append(round(float(c.distance), 2))
-        return {
-            "id": c.id,
-            "kind": c.kind,
-            "pair_label": f"{c.partner_chain}:{format_res_label(c.partner_resname, c.partner_auth_seq, c.partner_icode)} ↔ {c.receptor_chain}:{format_res_label(c.receptor_resname, c.receptor_auth_seq, c.receptor_icode)}",
-            "distance": round(float(c.distance), 2),
-            "leg_distances": legs,
-        }
-
+    # 5. Compare every claim sentence with the live contacts
+    judge = _ClaimJudge(grounded_by_key, cpx, report, rules or InteractionRuleSpec())
     verified_claims: list[dict[str, Any]] = []
-    for idx, cl in enumerate(raw_claims[:36], start=1):
-        r_objs = [grounded_by_key[k] for k in cl["residue_keys"] if k in grounded_by_key]
-        matched_r_keys = {
-            (r["chain"], r["auth_seq_id"], r["icode"]) for r in r_objs if r.get("chain") and r.get("auth_seq_id") is not None
-        }
-        sent_low = cl["sentence"].lower()
-        mentions_ligand = is_ligand_complex and any(re.search(rf"\b{re.escape(w)}\b", sent_low) for w in lig_words)
-        explicit_mutual = bool(_MUTUAL_PAIR_RE.search(cl["sentence"]))
-
-        pair_hits_raw: list[Any] = []
-        single_hits_raw: list[Any] = []
-        if report is not None and matched_r_keys:
-            for c in report.contacts:
-                rk = (c.receptor_chain, c.receptor_auth_seq, c.receptor_icode.strip())
-                pk = (c.partner_chain, c.partner_auth_seq, c.partner_icode.strip())
-                if rk in matched_r_keys and pk in matched_r_keys:
-                    pair_hits_raw.append(c)
-                elif rk in matched_r_keys or pk in matched_r_keys:
-                    single_hits_raw.append(c)
-
-        # Strict pairwise gating: when a claim names >= 2 grounded residues, NEVER let unrelated single-residue
-        # contacts certify a claimed interaction between those two residues unless it's explicitly a ligand-complex
-        # sentence referencing the ligand/drug (and NOT a mutual "to each other" residue-residue claim)!
-        multi_residue_pair_required = len(matched_r_keys) >= 2 and (not mentions_ligand or explicit_mutual)
-        eligible_raw = pair_hits_raw if multi_residue_pair_required else (pair_hits_raw + single_hits_raw)
-        matched_contacts = [_contact_entry(c) for c in eligible_raw[:6]]
-        fallback_single = [_contact_entry(c) for c in single_hits_raw[:4]] if (multi_residue_pair_required and not pair_hits_raw) else []
-
-        claim_cues = set(cl["claimed_kinds"])
-        exact_kind_hits = [
-            mc
-            for mc in matched_contacts
-            if not claim_cues
-            or mc["kind"] in claim_cues
-            or ("PiStacking" in claim_cues and mc["kind"] in ("PiStacking", "CHPi", "CationPi"))
-        ]
-        exact_kind_hit = exact_kind_hits[0] if exact_kind_hits else None
-
-        # Evaluate claimed distance(s) against nearest arm (supports both WaterBridge legs d1 & d2!)
-        dist_check = None
-        distance_ok = True
-        if cl["claimed_distances"] and matched_contacts:
-            pool_for_dist = exact_kind_hits if exact_kind_hits else matched_contacts
-            best_dist_match: tuple[float, float, float, dict[str, Any]] | None = None
-            for claimed_d in cl["claimed_distances"]:
-                for mc in pool_for_dist:
-                    for leg_d in mc["leg_distances"]:
-                        err = abs(leg_d - claimed_d)
-                        if best_dist_match is None or err < best_dist_match[0]:
-                            best_dist_match = (err, claimed_d, leg_d, mc)
-            if best_dist_match is not None:
-                err_a, claimed_d, meas_d, best_mc = best_dist_match
-                tol = _DIST_TOL.get(best_mc["kind"], 0.65)
-                distance_ok = err_a <= tol
-                dist_check = {
-                    "claimed_a": round(claimed_d, 2),
-                    "measured_a": round(meas_d, 2),
-                    "delta_a": round(meas_d - claimed_d, 2),
-                    "tolerance_a": tol,
-                    "within_tolerance": distance_ok,
-                    "water_legs": best_mc["leg_distances"] if best_mc["kind"] == "WaterBridge" and len(best_mc["leg_distances"]) == 2 else None,
-                }
-
-        if exact_kind_hit is not None and not distance_ok and dist_check is not None:
-            verdict = "distance_mismatch"
-            verdict_badge = f"≠ Dist {dist_check['measured_a']:.2f} Å (paper {dist_check['claimed_a']:.2f} Å)"
-        elif exact_kind_hit is not None:
-            verdict = "confirmed"
-            disp_d = dist_check["measured_a"] if dist_check is not None else exact_kind_hit["distance"]
-            verdict_badge = f"✓ {exact_kind_hit['kind']} {disp_d:.2f} Å"
-        elif matched_contacts:
-            verdict = "partial"
-            verdict_badge = f"◐ {matched_contacts[0]['kind']} {matched_contacts[0]['distance']:.2f} Å"
-        elif multi_residue_pair_required and (claim_cues or cl["claimed_distances"]):
-            verdict = "unverified"
-            verdict_badge = "✕ No direct pairwise contact"
-        elif any(r["status"] == "in_interface" for r in r_objs) and not multi_residue_pair_required:
-            verdict = "partial"
-            verdict_badge = "◐ Interface residue"
-        elif matched_r_keys:
-            verdict = "context_only"
-            verdict_badge = "○ Mapped in 3D"
+    for idx, rc in enumerate(raw_claims[:MAX_CLAIMS], start=1):
+        kind = rc.card["sentence_class"]
+        if kind == "claim":
+            v = judge.judge(rc.full_text, rc.entities, rc.asides, rc.extraction)
+        elif kind == "negation":
+            v = _Verdict("not_checked", "– Negated statement", f"the sentence contains a negation ({rc.card['class_evidence'][0]})")
+        elif rc.stated:
+            v = _not_checked(f"not read as a measured claim ({rc.card['class_evidence'][0]})")
+        elif any(grounded_by_key[k].get("chain") for k in rc.card["residue_keys"] if k in grounded_by_key):
+            v = _Verdict("context_only", "○ Mapped in 3D", "no contact or distance is stated")
         else:
-            verdict = "unverified"
-            verdict_badge = "? Not in active structure"
-
+            v = _Verdict("unverified", "? Not in active structure", "none of the named residues was found in the loaded structure")
         verified_claims.append(
             {
                 "id": f"claim_{idx}",
-                **cl,
-                "verdict": verdict,
-                "verdict_badge": verdict_badge,
-                "distance_check": dist_check,
-                "matched_contacts": matched_contacts if matched_contacts else fallback_single,
+                **rc.card,
+                "verdict": v.verdict,
+                "verdict_badge": v.badge,
+                "verdict_reason": v.reason,
+                "distance_check": v.check,
+                "scope_check": v.scope,
+                "mixed_parts": v.parts,
+                "matched_contacts": [_contact_entry(c) for c in v.contacts[:6]],
             }
         )
 
@@ -1808,10 +2247,16 @@ def ground_paper_on_complex(
         grounded_by_key.values(),
         key=lambda r: (status_rank.get(r["status"], 9), -r["mention_count"], r["seq_num"]),
     )
-    verdict_rank = {"confirmed": 0, "distance_mismatch": 1, "partial": 2, "context_only": 3, "unverified": 4}
+    verdict_rank = {
+        "confirmed": 0, "distance_mismatch": 1, "confirmed_kind_only": 2, "confirmed_wide_tolerance": 3, "partial": 4, "out_of_scope": 5, "not_checked": 6, "context_only": 7, "unverified": 8,
+    }
     verified_claims.sort(key=lambda c: (verdict_rank.get(c["verdict"], 9), c["page"]))
 
     words = sum(len(p.split()) for p in pages)
+    claim_counts = dict.fromkeys(_SUMMARY_FIELDS.values(), 0)
+    for card in verified_claims:
+        claim_counts[_SUMMARY_FIELDS[card["verdict"]]] += 1
+    with_distance, kind_only = claim_counts["claims_confirmed_with_distance"], claim_counts["claims_confirmed_kind_only"]
     summary = {
         "total_residues": len(sorted_residues),
         "verified_contact": sum(1 for r in sorted_residues if r["status"] == "verified_contact"),
@@ -1820,9 +2265,11 @@ def ground_paper_on_complex(
         "mismatch_resname": sum(1 for r in sorted_residues if r["status"] == "mismatch_resname"),
         "not_in_structure": sum(1 for r in sorted_residues if r["status"] == "not_in_structure"),
         "claims_total": len(verified_claims),
-        "claims_confirmed": sum(1 for c in verified_claims if c["verdict"] == "confirmed"),
-        "claims_mismatch": sum(1 for c in verified_claims if c["verdict"] == "distance_mismatch"),
-        "claims_partial": sum(1 for c in verified_claims if c["verdict"] == "partial"),
+        **claim_counts,
+        "confirmed_rate": _rate(with_distance, len(verified_claims)),  # headline: a distance was there to compare
+        "confirmed_rate_including_kind_only": _rate(with_distance + kind_only, len(verified_claims)),
+        "claims_beyond_limit": max(0, len(raw_claims) - MAX_CLAIMS),
+        "definition_sentences_excluded": len(excluded_sentences),
     }
 
     return {
@@ -1842,7 +2289,8 @@ def ground_paper_on_complex(
         "pdb_ids": sorted(pdb_hits.values(), key=lambda x: (-int(x["is_active"]), -int(x["is_bundled"]), -x["mentions"], x["pdb_id"])),
         "summary": summary,
         "residues": sorted_residues[:60],
-        "claims": verified_claims[:28],
+        "claims": verified_claims,
+        "excluded_sentences": excluded_sentences[:20],
     }
 
 
