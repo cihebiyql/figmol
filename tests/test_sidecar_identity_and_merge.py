@@ -264,12 +264,23 @@ def test_replicate_interval_entirely_on_one_side_still_yields_a_conclusion(tmp_p
     assert fb["kd_nm_range"] == [10.0, 18.0]
     assert fb["wet_strength_call"] == "strong", fb["wet_strength_call"]
 
+    # Under the default 10x soft zone (100..1000 nM), [400, 700] sits inside the grey band -> unknown,
+    # while [1200, 2000] sits cleanly above the soft zone -> weak (and narrowing the band to 3x makes
+    # [400, 700] weak as well).
     tdir2 = tmp_path / "straddle_no_weak"
     _one_candidate(tdir2)
-    _write_overlay(tdir2 / "a" / "a_wetlab_overlay.json", "pose", kd_nm=400.0)
-    _write_base(tdir2 / "a" / "assay_link.json", "pose", kd_nm=700.0)
+    _write_overlay(tdir2 / "a" / "a_wetlab_overlay.json", "pose", kd_nm=1200.0)
+    _write_base(tdir2 / "a" / "assay_link.json", "pose", kd_nm=2000.0)
     fb2 = _feedback(tdir2)
     assert fb2["wet_strength_call"] == "weak", fb2["wet_strength_call"]
+
+    tdir3 = tmp_path / "straddle_grey_band"
+    _one_candidate(tdir3)
+    _write_overlay(tdir3 / "a" / "a_wetlab_overlay.json", "pose", kd_nm=400.0)
+    _write_base(tdir3 / "a" / "assay_link.json", "pose", kd_nm=700.0)
+    assert _feedback(tdir3)["wet_strength_call"] == "unknown"
+    res3 = triage_folder(tdir3, ambiguous_band_factor=3.0)
+    assert res3["candidates"][0]["assay_feedback"]["wet_strength_call"] == "weak"
 
 
 def test_beyond_the_replicate_window_is_still_an_identity_conflict(tmp_path: Path):

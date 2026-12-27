@@ -495,7 +495,8 @@ export function BatchTriageDrawer({
                     data-testid="triage-sidecar-warning-badge"
                     title={[
                       ...(triageData.sidecar_warnings ?? []).map((w) => `${w.file}: ${w.error}`),
-                      ...(triageData.sidecar_warnings_truncated
+                      ...(triageData.sidecar_warnings_truncated &&
+                      !(triageData.sidecar_warnings ?? []).some((w) => w.file === '(sidecar warning cap)')
                         ? [
                             lang === 'zh'
                               ? `（仅显示前 ${triageData.sidecar_warnings?.length ?? 0} 条，共 ${triageData.sidecar_warning_total} 条）`

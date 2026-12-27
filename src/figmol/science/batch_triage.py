@@ -1863,9 +1863,6 @@ _REPLICATE_FOLD_FIELDS = frozenset({
     "kd_nm", "ki_nm", "ic50_nm", "ec50_nm", "xc50_nm", "kd_nm_upper_bound",
 })
 _REPLICATE_TOLERANCE_FOLD = 2.0
-# The potency cut the dry/wet concordance label turns on. Named, not duplicated, so "do the two
-# replicates fall on opposite sides of a decision?" is asked against the real decision boundary.
-_WET_STRONG_AFFINITY_NM = 100.0
 
 ASSAY_IDENTITY_AMBIGUOUS = "ambiguous_assay_identity"
 ASSAY_REPLICATE_DISAGREEMENT = "replicate_disagreement"
@@ -1944,11 +1941,6 @@ WET_STRENGTH_STRONG_CENSORED = "strong_censored"
 WET_STRENGTH_WEAK = "weak"
 WET_STRENGTH_UNKNOWN = "unknown"
 
-# Grey band around the potency cut, as a multiplicative half-width. The general rule is that the band
-# is applied to the whole published INTERVAL, not to a point; 1.0 means "no soft zone beyond the cut
-# itself". The width proper belongs to the affinity-threshold branch -- this only provides the hook.
-_WET_STRONG_SOFT_FOLD = 1.0
-
 
 def _normalize_enum_token(raw: Any, synonyms: dict[str, str]) -> str | None:
     """Map a free-text sidecar token onto a controlled vocabulary (case/separator insensitive)."""
@@ -1965,10 +1957,23 @@ def _normalize_enum_token(raw: Any, synonyms: dict[str, str]) -> str | None:
 _ASSAY_CANONICAL_PREFERRED: tuple[str, ...] = (
     "kd_nm", "kd_nm_upper_bound", "ic50_nm", "ec50_nm", "ki_nm", "xc50_nm", "xc50_metric",
     "substrate_conc_uM", "km_uM", "tracer_conc_nM", "tracer_kd_nM",
-    "ci_low_nm", "ci_high_nm", "value_ci_low_nm", "value_ci_high_nm",
-    "inhibition_mode", "inhibition_type",
-    "tm_c", "monomer_pct", "spr_model", "spr_recommended_model", "qc_alarms", "assay_note", "note",
+    "ci_low_nm", "ci_high_nm",
+    "inhibition_mode",
+    "kd_method", "k_off_status",
+    "tm_c", "monomer_pct", "spr_model", "qc_alarms", "assay_note", "note",
 )
+# Cross-root value/context synonyms that must collapse onto ONE canonical key before layer merge so
+# a weaker/base layer can never leave a stale sibling spelling behind to shadow a stronger/overlay
+# correction (e.g. `kd_method` vs `kd_determination`, `ci_high_nm` vs `value_ci_high_nm`).
+_ASSAY_CROSS_ROOT_SYNONYMS: dict[str, str] = {
+    "kd_determination": "kd_method",
+    "koff_status": "k_off_status",
+    "k_off_identifiability": "k_off_status",
+    "value_ci_low_nm": "ci_low_nm",
+    "value_ci_high_nm": "ci_high_nm",
+    "spr_recommended_model": "spr_model",
+    "inhibition_type": "inhibition_mode",
+}
 _ASSAY_KNOWN_FIELDS: frozenset[str] = frozenset(
     {
         *_GATE_QC_ALIASES,
@@ -1978,8 +1983,8 @@ _ASSAY_KNOWN_FIELDS: frozenset[str] = frozenset(
         *_IDENTITY_ASSAY_FIELDS,
         *_REPLICATE_FOLD_FIELDS,
         *_ASSAY_CANONICAL_PREFERRED,
+        *_ASSAY_CROSS_ROOT_SYNONYMS.keys(),
         # Off-rate / Kd provenance.
-        "k_off_status", "koff_status", "k_off_identifiability", "kd_method", "kd_determination",
         "k_off_1_per_s", "k_on_1_per_ms",
         "sequence",
     }
@@ -1998,10 +2003,13 @@ def _squash_key(key: Any) -> str:
 
 
 # squashed spelling -> the canonical name the rest of the module reads. Register preferred canonical
-# spellings (e.g. `km_uM`, `kd_nm`, `ci_low_nm`) first so standard fields never emit alias alarms.
+# spellings (e.g. `km_uM`, `kd_nm`, `ci_low_nm`) and cross-root synonyms first so standard fields
+# never emit spurious alias alarms and cross-root aliases always fold onto one canonical key.
 _ASSAY_KEY_REGISTRY: dict[str, str] = {}
 for _name in _ASSAY_CANONICAL_PREFERRED:
     _ASSAY_KEY_REGISTRY.setdefault(_squash_key(_name), _name)
+for _alias, _target in _ASSAY_CROSS_ROOT_SYNONYMS.items():
+    _ASSAY_KEY_REGISTRY[_squash_key(_alias)] = _target
 for _name in sorted(_ASSAY_KNOWN_FIELDS):
     _ASSAY_KEY_REGISTRY.setdefault(_squash_key(_name), _name)
 # Derived keys the merge writes back onto a canonicalised record.
@@ -2213,68 +2221,6 @@ def _geometric_mean(values: Sequence[float]) -> float | None:
     return float(math.exp(sum(math.log(v) for v in pos) / len(pos)))
 
 
-def _classify_wet_strength(
-    *,
-    point_nm: float | None,
-    low_nm: float | None,
-    high_nm: float | None,
-    censored_bound_nm: float | None,
-    threshold_nm: float = _WET_STRONG_AFFINITY_NM,
-) -> str:
-    """THE general potency call: the grey band is applied to the whole interval, never to a bare point.
-
-    `strong` requires the entire published interval to sit on the potent side of the cut; `weak`
-    requires all of it on the other side; anything that crosses the cut (or reaches into the soft band
-    around it) is `unknown`. The old "a replicate pair straddling 100 nM publishes nothing" rule was a
-    hard-coded special case of this; with the general rule, the data is published and only the
-    CONCLUSION collapses to unknown.
-    """
-    strong_edge = threshold_nm / _WET_STRONG_SOFT_FOLD
-    weak_edge = threshold_nm * _WET_STRONG_SOFT_FOLD
-    if low_nm is not None and high_nm is not None:
-        if high_nm <= strong_edge:
-            return WET_STRENGTH_STRONG
-        if low_nm > weak_edge:
-            return WET_STRENGTH_WEAK
-        return WET_STRENGTH_UNKNOWN
-    if point_nm is not None:
-        if point_nm <= strong_edge:
-            return WET_STRENGTH_STRONG
-        if point_nm > weak_edge:
-            return WET_STRENGTH_WEAK
-        return WET_STRENGTH_UNKNOWN
-    if censored_bound_nm is not None:
-        # `Kd <= 50` with a cut at 100 genuinely carries information: at least this tight, maybe
-        # tighter. A bound ABOVE the cut says nothing either way, so it stays unknown.
-        if censored_bound_nm <= strong_edge:
-            return WET_STRENGTH_STRONG_CENSORED
-        return WET_STRENGTH_UNKNOWN
-    return WET_STRENGTH_UNKNOWN
-
-
-def _final_wet_strength_call(raw_call: str, gate: _AssayGate, wet_aff: _WetAffinity) -> str:
-    """THE one place a potency call can be withheld. Evidence is untouched; only the conclusion moves.
-
-    Keeping the measured number on a QC-failed row is right -- deleting it makes "a measurement we
-    declined to use" indistinguishable from "an experiment never run". But the tool must not go on to
-    conclude *strong binder* from a row the lab failed. Those are two different fields and two
-    different disciplines, and this function is the single seam between them: it keys on the gate's
-    aggregate verdict, so no field, alias or value type needs its own patch here.
-    """
-    if gate.qc_pass is False:
-        return WET_STRENGTH_UNKNOWN
-    if gate.unreadable_status_tokens:
-        # The lab passed a judgement the tool cannot read; we will not conclude over the top of it.
-        return WET_STRENGTH_UNKNOWN
-    if ASSAY_IDENTITY_AMBIGUOUS in gate.alarms:
-        return WET_STRENGTH_UNKNOWN
-    if wet_aff.self_contradiction is not None:
-        return WET_STRENGTH_UNKNOWN
-    if wet_aff.affinity_unavailable_kinetic and raw_call == WET_STRENGTH_STRONG:
-        return WET_STRENGTH_UNKNOWN
-    return raw_call
-
-
 def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
     """Classify two present values of one field as `same`, `replicate` or `conflict` (scientific, not byte-wise)."""
     if ov_v == bs_v:
@@ -2297,9 +2243,9 @@ def _classify_assay_disagreement(key: str, ov_v: Any, bs_v: Any) -> str:
             and max(f_ov, f_bs) / min(f_ov, f_bs) <= _REPLICATE_TOLERANCE_FOLD
         ):
             # Within reproducibility. Whether the pair straddles the potency cut is NOT decided here:
-            # the published interval carries both values and `_classify_wet_strength` applies the grey
-            # band to that interval. Withholding the data for a conclusion we cannot draw renders as
-            # "never assayed", which is the very failure this line of work started from.
+            # the published interval carries both values and `_wet_potency_readout` applies the
+            # policy's grey band to that interval. Withholding the data for a conclusion we cannot
+            # draw renders as "never assayed", which is the failure this line of work started from.
             return "replicate"
     return "conflict"
 
@@ -2820,6 +2766,7 @@ ASSAY_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "qc_pass": ("qc_pass",),
     "fdr_pass": ("fdr_pass",),
     "k_off_identifiable": ("k_off_identifiable",),
+    "k_off_status": ("k_off_status", "koff_status", "k_off_identifiability"),
     "inhibition_mode": ("inhibition_mode", "inhibition_type"),
     # --- Accumulated, never replaced ---
     "qc_alarms": ("qc_alarms",),
@@ -2827,6 +2774,7 @@ ASSAY_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     # --- Measurements and context (overlay corrects base) ---
     "kd_nm": ("kd_nm", "Kd_nM"),
     "kd_nm_upper_bound": ("kd_nm_upper_bound",),
+    "kd_method": ("kd_method", "kd_determination"),
     "ic50_nm": ("ic50_nm", "IC50_nM"),
     "ec50_nm": ("ec50_nm", "EC50_nM"),
     "ki_nm": ("ki_nm", "Ki_nM"),
@@ -2863,7 +2811,7 @@ def canonical_assay_field(name: Any) -> str:
 # picking a layer.
 OVERLAY_STRICTEST_WINS_IDENTITIES: frozenset[str] = frozenset({
     "assay_status", "overall_qc", "qc_status", "qc_pass",
-    "fdr_pass", "k_off_identifiable",
+    "fdr_pass", "k_off_identifiable", "k_off_status",
     # The inhibition-mode gate is only as strong as this field: letting an overlay flip
     # `non_competitive` back to `competitive` would re-open the affinity channel it exists to close.
     "inhibition_mode",
@@ -2985,19 +2933,6 @@ def _pick_layer_strictest(layer: dict[str, Any] | None, identity: str) -> tuple[
     return True, best_val, best_rank
 
 
-def _pick_layer_data(layer: dict[str, Any] | None, identity: str) -> tuple[bool, Any]:
-    """Pick a data value for a correctable identity in one layer, preferring non-empty entries."""
-    if not isinstance(layer, dict):
-        return False, None
-    items = _layer_matching_items(layer, identity)
-    if not items:
-        return False, None
-    for _, val in items:
-        if val is not None and val != "" and val != []:
-            return True, val
-    return True, items[0][1]
-
-
 def _pop_identity(merged: dict[str, Any], identity: str) -> None:
     """Remove every key in `merged` whose canonical identity is `identity`."""
     for key in [k for k in merged if canonical_assay_field(k) == identity]:
@@ -3014,86 +2949,6 @@ def _write_identity(merged: dict[str, Any], identity: str, value: Any) -> None:
     for key in [k for k in merged if k != canonical_key and canonical_assay_field(k) == identity]:
         merged.pop(key, None)
     merged[canonical_key] = value
-
-
-def _apply_overlay_corrections(
-    merged: dict[str, Any] | None,
-    overlay: dict[str, Any] | None,
-    base_rec: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Canonicalize and resolve layer precedence by field IDENTITY after `_merge_assay_layers`.
-
-    Runs for single-layer records (base-only or overlay-only) as well as two-layer merges so
-    non-canonical spellings (`FDR_PASS`, `fdr-pass`, `QC_ALARMS`, `ASSAY_NOTE`, `NOTE`, ...) are
-    never skipped just because one layer is absent.
-
-    Three rules, chosen per canonical identity rather than per spelling:
-
-    * `OVERLAY_CORRECTABLE_IDENTITIES` -- the overlay wins when non-empty; otherwise base.
-    * `OVERLAY_STRICTEST_WINS_IDENTITIES` -- the stricter value wins in BOTH directions, with
-      unrecognized non-empty tokens outranking PASS so PASS can never erase an `unrecognized_*`
-      alarm while an explicit FAIL still tightens.
-    * `OVERLAY_UNIONED_IDENTITIES` -- unioned (`qc_alarms`) / concatenated (`assay_note`) across
-      every spelling of the field in both layers and written under the canonical key.
-    """
-    if merged is None:
-        return None
-    ov = overlay if isinstance(overlay, dict) else None
-    ba = base_rec if isinstance(base_rec, dict) else None
-    if ov is None and ba is None:
-        return merged
-
-    for identity in sorted(OVERLAY_CORRECTABLE_IDENTITIES):
-        ov_present, ov_val = _pick_layer_data(ov, identity)
-        if ov_present and ov_val is not None and ov_val != "" and ov_val != []:
-            _write_identity(merged, identity, ov_val)
-            continue
-        ba_present, ba_val = _pick_layer_data(ba, identity)
-        if ba_present:
-            _write_identity(merged, identity, ba_val)
-        elif ov_present:
-            _write_identity(merged, identity, ov_val)
-
-    for identity in sorted(OVERLAY_STRICTEST_WINS_IDENTITIES):
-        ov_present, ov_val, ov_rank = _pick_layer_strictest(ov, identity)
-        ba_present, ba_val, ba_rank = _pick_layer_strictest(ba, identity)
-        if not ov_present and not ba_present:
-            continue
-        # Ties keep the base value, so an equally strict overlay changes nothing.
-        if ov_present and (not ba_present or ov_rank > ba_rank):
-            _write_identity(merged, identity, ov_val)
-        else:
-            _write_identity(merged, identity, ba_val)
-
-    # Unioned identities: collect across ALL spellings in both layers so an empty canonical key
-    # cannot shadow a non-canonical alias (e.g. `qc_alarms: []` beside `QC_ALARMS: ['high_chi2']`).
-    alarm_items = (
-        (_layer_matching_items(ba, "qc_alarms") if ba is not None else [])
-        + (_layer_matching_items(ov, "qc_alarms") if ov is not None else [])
-    )
-    if alarm_items:
-        unioned_alarms = sorted({a for _, raw in alarm_items for a in _safe_str_list(raw)})
-        if unioned_alarms:
-            _write_identity(merged, "qc_alarms", unioned_alarms)
-        else:
-            _pop_identity(merged, "qc_alarms")
-
-    note_items = (
-        (_layer_matching_items(ba, "assay_note") if ba is not None else [])
-        + (_layer_matching_items(ov, "assay_note") if ov is not None else [])
-    )
-    if note_items:
-        unioned_notes = list(
-            dict.fromkeys(
-                raw.strip() for _, raw in note_items if isinstance(raw, str) and raw.strip()
-            )
-        )
-        if unioned_notes:
-            _write_identity(merged, "assay_note", " | ".join(unioned_notes))
-        else:
-            _pop_identity(merged, "assay_note")
-
-    return merged
 
 
 def _inhibition_mode_raw(meta: dict[str, Any]) -> tuple[str | None, bool]:
@@ -3900,12 +3755,41 @@ def triage_folder(
             qc_pass = gate.qc_pass
             a_status = gate.status_token
 
-            # Keys arrive canonicalised by `_canonicalize_assay_record`, so `Kd_nM`-style aliases are
-            # already folded (and a cross-alias collision already reported) -- no alias fallback here.
+            # Keys arrive canonicalised by `_canonicalize_assay_record`, so `Kd_nM` and cross-root
+            # aliases (`kd_determination`, `value_ci_*`, `spr_recommended_model`) are already folded.
             raw_kd = _safe_float(a_meta.get("kd_nm"))
             kd_ub_in = _safe_float(a_meta.get("kd_nm_upper_bound"))
             if kd_ub_in is not None and kd_ub_in <= 0:
                 kd_ub_in = None
+            raw_ic50 = _safe_float(a_meta.get("ic50_nm"))
+            raw_ec50 = _safe_float(a_meta.get("ec50_nm"))
+            raw_ki = _safe_float(a_meta.get("ki_nm"))
+
+            # Route `xc50_nm` + `xc50_metric` BEFORE `_resolve_wet_affinity` so `xc50_metric="KD"`
+            # obeys the exact same `k_off_status x kd_method` ruling table and self-contradiction
+            # gate as a directly reported `kd_nm`.
+            xc50_routed_metric: str | None = None
+            if a_meta.get("xc50_nm") is not None:
+                xc_val = _safe_float(a_meta.get("xc50_nm"))
+                if xc_val is not None and xc_val > 0:
+                    xm_raw = str(a_meta.get("xc50_metric") or "").strip().upper()
+                    if xm_raw == "IC50" and raw_ic50 is None:
+                        raw_ic50 = xc_val
+                        xc50_routed_metric = "IC50"
+                    elif xm_raw == "EC50" and raw_ec50 is None:
+                        raw_ec50 = xc_val
+                        xc50_routed_metric = "EC50"
+                    elif xm_raw == "KD" and (raw_kd is None or raw_kd <= 0):
+                        raw_kd = xc_val
+                        xc50_routed_metric = "Kd"
+                    elif xm_raw == "KI" and raw_ki is None:
+                        raw_ki = xc_val
+                        xc50_routed_metric = "Ki"
+                    elif xm_raw and xm_raw not in ("IC50", "EC50", "KD", "KI"):
+                        alarms.append(f"unknown_xc50_metric:{xm_raw[:24]}")
+                    elif not xm_raw and raw_ic50 is None:
+                        alarms.append("unspecified_xc50_metric")
+
             kd_method = (
                 _normalize_enum_token(a_meta.get("kd_method"), _KD_METHOD_SYNONYMS)
                 or _normalize_enum_token(a_meta.get("kd_determination"), _KD_METHOD_SYNONYMS)
@@ -3936,29 +3820,6 @@ def triage_folder(
                         "base_match_tier": None,
                     },
                 ]
-            raw_ic50 = _safe_float(a_meta.get("ic50_nm"))
-            raw_ec50 = _safe_float(a_meta.get("ec50_nm"))
-            raw_ki = _safe_float(a_meta.get("ki_nm"))
-
-            if a_meta.get("xc50_nm") is not None:
-                xc_val = _safe_float(a_meta.get("xc50_nm"))
-                if xc_val is not None and xc_val > 0:
-                    xm_raw = str(a_meta.get("xc50_metric") or "").strip().upper()
-                    if xm_raw == "IC50" and raw_ic50 is None:
-                        raw_ic50 = xc_val
-                    elif xm_raw == "EC50" and raw_ec50 is None:
-                        raw_ec50 = xc_val
-                    elif xm_raw == "KD" and kd_nm is None:
-                        if gate.k_off_status in (None, K_OFF_RESOLVED):
-                            kd_nm = xc_val
-                        elif "k_off_unidentifiable_kd_suppressed" not in alarms:
-                            alarms.append("k_off_unidentifiable_kd_suppressed")
-                    elif xm_raw == "KI" and raw_ki is None:
-                        raw_ki = xc_val
-                    elif xm_raw and xm_raw not in ("IC50", "EC50", "KD", "KI"):
-                        alarms.append(f"unknown_xc50_metric:{xm_raw[:24]}")
-                    elif not xm_raw and raw_ic50 is None:
-                        alarms.append("unspecified_xc50_metric")
 
             # ONE potency gate, keyed on the single resolved QC verdict rather than on any individual
             # field. Suppresses active potency fields (`kd_nm`, etc.) so a QC FAIL never leaks into a
@@ -4039,16 +3900,26 @@ def triage_folder(
                 affinity_censored = True
 
             # Replicate intervals, published rather than collapsed into a pick.
-            kd_range = _replicate_range_of(a_meta, "kd_nm")
-            ic50_range = _replicate_range_of(a_meta, "ic50_nm")
-            ec50_range = _replicate_range_of(a_meta, "ec50_nm")
-            ki_range = _replicate_range_of(a_meta, "ki_nm")
+            xc50_range = _replicate_range_of(a_meta, "xc50_nm")
+            kd_range = _replicate_range_of(a_meta, "kd_nm") or (
+                xc50_range if xc50_routed_metric == "Kd" else None
+            )
+            kd_ub_range = _replicate_range_of(a_meta, "kd_nm_upper_bound")
+            ic50_range = _replicate_range_of(a_meta, "ic50_nm") or (
+                xc50_range if xc50_routed_metric == "IC50" else None
+            )
+            ec50_range = _replicate_range_of(a_meta, "ec50_nm") or (
+                xc50_range if xc50_routed_metric == "EC50" else None
+            )
+            ki_range = _replicate_range_of(a_meta, "ki_nm") or (
+                xc50_range if xc50_routed_metric == "Ki" else None
+            )
             replicate_n = max(
                 (
                     int(x)
                     for x in (
                         _safe_float(a_meta.get(f"{f}_replicate_n"))
-                        for f in ("kd_nm", "ic50_nm", "ec50_nm", "ki_nm")
+                        for f in ("kd_nm", "kd_nm_upper_bound", "ic50_nm", "ec50_nm", "ki_nm", "xc50_nm")
                     )
                     if x is not None
                 ),
@@ -4057,27 +3928,17 @@ def triage_folder(
             replicate_disagreement = any(
                 str(c.get("kind")) == ASSAY_REPLICATE_DISAGREEMENT for c in a_conflicts
             )
-            affinity_range = {
-                "Kd": kd_range, "IC50": ic50_range, "EC50": ec50_range, "Ki": ki_range,
-            }.get(affinity_metric or "")
+            if affinity_metric == "Kd" and affinity_censored:
+                # Preserve replicate range for both direct `kd_nm_upper_bound` replicates and
+                # kinetic `below_limit`-censored `kd_nm` replicates so a crossing upper-bound
+                # interval never collapses to a geometric mean below threshold.
+                affinity_range = kd_ub_range or kd_range
+            else:
+                affinity_range = {
+                    "Kd": kd_range, "IC50": ic50_range, "EC50": ec50_range, "Ki": ki_range,
+                }.get(affinity_metric or "")
             if fdr_ok is False or qc_pass is False:
-                kd_range = ic50_range = ec50_range = ki_range = affinity_range = None
-
-            # ---- THE conclusion. Four-valued on purpose: `unknown` is an answer, not a fallback to
-            # `weak`. The grey band is applied to the published interval, not to a bare point.
-            chosen_point = {
-                "Kd": kd_nm, "Ki": ki_nm, "IC50": ic50_nm, "EC50": ec50_nm,
-            }.get(affinity_metric or "")
-            wet_strength_call = _final_wet_strength_call(
-                _classify_wet_strength(
-                    point_nm=chosen_point,
-                    low_nm=affinity_range[0] if affinity_range else None,
-                    high_nm=affinity_range[1] if affinity_range else None,
-                    censored_bound_nm=kd_ub if chosen_point is None else None,
-                ),
-                gate,
-                wet_aff,
-            )
+                kd_range = kd_ub_range = ic50_range = ec50_range = ki_range = affinity_range = None
 
             alarms = sorted(dict.fromkeys(alarms))
             note_parts = [
@@ -4104,7 +3965,9 @@ def triage_folder(
                     "affinity_metric": affinity_metric,
                     "affinity_censored": affinity_censored,
                     **cp_ctx,
-                    "censor_reason": wet_aff.censor_reason,
+                    "censor_reason": (
+                        wet_aff.censor_reason if (affinity_metric == "Kd" and affinity_censored) else None
+                    ),
                     # Provenance of the Kd and of the off-rate fit. An unresolvable off-rate invalidates
                     # the kinetic route only; a steady-state Kd never passes through k_off.
                     "kd_method": kd_method,
@@ -4116,14 +3979,16 @@ def triage_folder(
                     "affinity_self_contradiction": wet_aff.self_contradiction,
                     # Replicate intervals: both measurements, no selection.
                     "kd_nm_range": kd_range,
+                    "kd_nm_upper_bound_range": kd_ub_range,
                     "ic50_nm_range": ic50_range,
                     "ec50_nm_range": ec50_range,
                     "ki_nm_range": ki_range,
                     "affinity_range_nm": affinity_range,
                     "replicate_n": replicate_n,
                     "replicate_disagreement": replicate_disagreement,
-                    # The tool's own conclusion, kept separate from the lab's verdict.
-                    "wet_strength_call": wet_strength_call,
+                    # Settled strictly from `WetPotencyPolicy` readout + gate below so it can never
+                    # contradict `wet_potency_call` or `dry_wet_concordance` on the same row.
+                    "wet_strength_call": WET_STRENGTH_UNKNOWN,
                     "unreadable_status_tokens": list(gate.unreadable_status_tokens),
                     "tm_c": tm_c,
                     "monomer_pct": monomer_pct,
@@ -4398,12 +4263,37 @@ def triage_folder(
                 concordance = None
                 assessment_status = wet_readout["status"]
                 assessment_detail = wet_readout["detail"]
+        # Derive `wet_strength_call` strictly from the settled `WetPotencyPolicy` readout + wet-lab
+        # gate (never a second hard-coded 100 nM cut), so `wet_strength_call`, `wet_potency_call`,
+        # `dry_wet_concordance` and CSV `assay_wet_strength_call` never contradict each other.
+        settled_strength_call: str | None = None
+        if assay_summary is not None:
+            qc_pass_f = assay_summary.get("qc_pass")
+            fdr_pass_f = assay_summary.get("fdr_pass")
+            if (
+                qc_pass_f is False
+                or fdr_pass_f is False
+                or assay_summary.get("assay_identity_status") == ASSAY_IDENTITY_AMBIGUOUS
+                or assay_summary.get("unreadable_status_tokens")
+                or assay_summary.get("affinity_self_contradiction")
+                or wet_readout is None
+                or wet_readout["is_functional"]
+            ):
+                settled_strength_call = WET_STRENGTH_UNKNOWN
+            elif wet_readout["call"] == "strong":
+                settled_strength_call = (
+                    WET_STRENGTH_STRONG_CENSORED if wet_readout["censored"] else WET_STRENGTH_STRONG
+                )
+            elif wet_readout["call"] == "weak":
+                settled_strength_call = WET_STRENGTH_WEAK
+            else:
+                settled_strength_call = WET_STRENGTH_UNKNOWN
+            assay_summary["wet_strength_call"] = settled_strength_call
+
         row["dry_wet_concordance"] = concordance
         row["wet_assessment_status"] = assessment_status
         row["wet_assessment_detail"] = assessment_detail
-        row["wet_strength_call"] = (
-            str(assay_summary.get("wet_strength_call")) if assay_summary is not None else None
-        )
+        row["wet_strength_call"] = settled_strength_call
         rows.append(row)
 
     # Deterministic multi-key sort with filename + path tie-breakers (100% invariant across PYTHONHASHSEED!)
@@ -4794,7 +4684,7 @@ def export_triage_csv(triage_result: dict[str, Any]) -> str:
             # declined number indistinguishable from an experiment that was never run.
             out_r["assay_reported_kinetic_kd_nm"] = af.get("reported_kinetic_kd_nm")
             out_r["assay_affinity_unavailable_kinetic"] = af.get("affinity_unavailable_kinetic")
-            rng = af.get("kd_nm_range")
+            rng = af.get("kd_nm_range") or af.get("kd_nm_upper_bound_range")
             out_r["assay_kd_range_nm"] = (
                 f"{rng[0]}-{rng[1]}" if isinstance(rng, list) and len(rng) == 2 else None
             )
