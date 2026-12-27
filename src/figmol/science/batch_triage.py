@@ -12,7 +12,7 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -428,12 +428,26 @@ class _ScannedStructures:
 
     @staticmethod
     def _build(keys: list[str]) -> dict[str, Any]:
-        idx: dict[str, Any] = {"keys": set(keys), "by_dir_name": {}, "by_name": {}}
+        """Four lookup tables: {folder-wide, within-one-directory} x {by stem, by full filename}.
+
+        Two independent questions need two independent axes. SCOPE (which directories may answer)
+        is set by whether the identifier contains a path separator; STRICTNESS (whether the
+        extension must match too) is set by whether the identifier carries one.
+        """
+        idx: dict[str, Any] = {
+            "keys": set(keys),
+            "dir_by_stem": {},
+            "dir_by_filename": {},
+            "any_by_stem": {},
+            "any_by_filename": {},
+        }
         for k in sorted(set(keys)):
             pp = PurePosixPath(k)
             parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
-            idx["by_dir_name"].setdefault((parent, pp.stem), []).append(k)
-            idx["by_name"].setdefault(pp.stem, []).append(k)
+            idx["dir_by_stem"].setdefault((parent, pp.stem), []).append(k)
+            idx["dir_by_filename"].setdefault((parent, pp.name), []).append(k)
+            idx["any_by_stem"].setdefault(pp.stem, []).append(k)
+            idx["any_by_filename"].setdefault(pp.name, []).append(k)
         return idx
 
     def __init__(
@@ -450,8 +464,6 @@ class _ScannedStructures:
         # The FULL discovered list, before `max_files` cut it down. Ambiguity is judged against this
         # so that truncating the scan can only ever lower certainty, never raise it.
         self._full = _ScannedStructures._build(list(all_keys) if all_keys is not None else list(keys))
-        self.by_dir_name: dict[tuple[str, str], list[str]] = self._scanned["by_dir_name"]
-        self.by_name: dict[str, list[str]] = self._scanned["by_name"]
         # (warning entry to amend or None if the cap dropped it, candidate keys)
         self.ambiguous_verdicts: list[tuple[dict[str, str] | None, list[str]]] = []
 
@@ -472,24 +484,47 @@ class _ScannedStructures:
         return fpath.name
 
     @staticmethod
-    def _candidates(idx: dict[str, Any], scoped_rel: str, declared_dir: bool) -> list[str]:
-        """Structures an identifier could denote inside `idx`.
+    def match_rule(scoped_rel: str, declared_dir: bool) -> tuple[str, str]:
+        """The explicit (scope, strictness) decision for an identifier.
 
-        An identifier that declares a directory is resolved ONLY within that directory; the
-        folder-wide completion is reserved for a bare name. Falling back across directories when
-        the declared one does not exist is the same "guess something when the identity is not
-        trustworthy" mistake as substituting an alias for a broken path.
+        These two are ORTHOGONAL -- the extension never changes WHERE we look, only HOW we match:
+
+          * scope      - `directory` when the identifier contains a path separator: it named a
+                         directory, so only that directory may answer (round 6). Otherwise
+                         `directory+folder`: the identifier is first read as naming something in the
+                         sidecar's own directory, and failing that may be completed folder-wide.
+          * strictness - `filename` when the identifier carries an extension (the extension must
+                         match too); otherwise `stem` (any extension may answer). Applied
+                         identically at both scope tiers.
+
+        Conflating them made `cyc57.cif` searchable only in its own directory while plain `cyc57`
+        searched the whole folder, so the same file matched or not depending on four extra
+        characters -- and the failure was then blamed on an extension that did in fact match.
+        """
+        pp = PurePosixPath(scoped_rel)
+        return (
+            "directory" if declared_dir else "directory+folder",
+            "filename" if pp.suffix else "stem",
+        )
+
+    @staticmethod
+    def _candidates(idx: dict[str, Any], scoped_rel: str, declared_dir: bool) -> list[str]:
+        """Structures an identifier could denote inside `idx`, per `match_rule`.
+
+        `scoped_rel` already carries the sidecar's own directory (see `_normalize_safe_sidecar_id`),
+        which is what lets per-directory sidecars -- `a/assay_link.json` naming `pose.cif` -- bind to
+        `a/pose.cif` rather than competing with `b/pose.cif`.
         """
         pp = PurePosixPath(scoped_rel)
         parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
-        if scoped_rel in idx["keys"]:
-            return [scoped_rel]
-        same_dir: list[str] = idx["by_dir_name"].get((parent, pp.name), [])
-        if same_dir:
-            return same_dir
-        if not declared_dir and not pp.suffix:
-            return list(idx["by_name"].get(pp.name, []))
-        return []
+        scope, strictness = _ScannedStructures.match_rule(scoped_rel, declared_dir)
+        needle = pp.name if strictness == "filename" else PurePosixPath(pp.name).stem
+        # Tier 1: the directory the identifier names (the sidecar's own, or the declared one).
+        local = list(idx["dir_by_filename" if strictness == "filename" else "dir_by_stem"].get((parent, needle), []))
+        if local or scope == "directory":
+            return local
+        # Tier 2: folder-wide completion, available only to an identifier with no separator.
+        return list(idx["any_by_filename" if strictness == "filename" else "any_by_stem"].get(needle, []))
 
     def resolve(self, scoped_rel: str, declared_dir: bool = False) -> tuple[str, list[str], str]:
         """Resolve an identifier to exactly one scanned structure.
@@ -554,7 +589,10 @@ class _ScannedStructures:
                 )
             return "none", [], f"matches no scanned structure inside the declared directory '{parent}'"
         if pp.suffix:
-            other_ext = self._scanned["by_name"].get(pp.stem, [])
+            # Only blame the extension for files that really DO share the stem but not the
+            # filename. Blaming an extension that in fact matches sends people to the wrong place.
+            same_stem = self._scanned["any_by_stem"].get(PurePosixPath(pp.name).stem, [])
+            other_ext = [k for k in same_stem if PurePosixPath(k).name != pp.name]
             if other_ext:
                 return (
                     "none",
@@ -609,10 +647,10 @@ class _SidecarLayerIndex:
         # unused, so they must collapse into one entry instead of manufacturing a false warning.
         self._registry: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def _register(self, rec: dict[str, Any], src_label: str, id_desc: str) -> None:
+    def _register(self, rec: dict[str, Any], src_label: str, id_desc: str, key: str = "") -> None:
         self._registry.setdefault(
             (src_label, _canonical_rec_signature(rec)),
-            {"src_label": src_label, "id_desc": id_desc, "matched": False},
+            {"src_label": src_label, "id_desc": id_desc, "matched": False, "key": key},
         )
 
     def _mark_matched(self, rec: dict[str, Any] | None) -> None:
@@ -623,7 +661,9 @@ class _SidecarLayerIndex:
             if entry_sig == sig:
                 entry["matched"] = True
 
-    def report_unmatched(self, truncation: str | None = None) -> None:
+    def report_unmatched(
+        self, truncation: str | None = None, unparsable: frozenset[str] = frozenset()
+    ) -> None:
         """Warn for every accepted record that no structure in the folder ever claimed.
 
         When the file scan was cut short by `max_files`, an unmatched row does NOT mean the row has
@@ -647,6 +687,17 @@ class _SidecarLayerIndex:
                 )
             return
         for entry in unmatched:
+            if entry.get("key") and entry["key"] in unparsable:
+                # The file IS there; it could not be read. "Matched no structure" would send the
+                # reader looking for a missing file instead of a broken one. This is the
+                # single-candidate half of the note already given for ambiguous candidates.
+                self._warn(
+                    entry["src_label"],
+                    f"{self.layer_name}: record {entry['id_desc']} resolved to '{entry['key']}', which "
+                    f"could not be parsed as a structure, so the record has nothing to attach to "
+                    f"(the file exists; it is unreadable, not missing)",
+                )
+                continue
             self._warn(
                 entry["src_label"],
                 f"{self.layer_name}: record {entry['id_desc']} matched no structure in the scanned folder (data unused)",
@@ -689,7 +740,7 @@ class _SidecarLayerIndex:
         src_label: str,
         *,
         id_key: str = "id",
-        alias_id: str | None = None,
+        aliases: Sequence[tuple[str, str]] = (),
         record_label: str = "record",
     ) -> bool:
         """Index `rec` against the ONE structure `raw_id` denotes, or report an undecided identity.
@@ -713,18 +764,36 @@ class _SidecarLayerIndex:
         # the sidecar's own folder produced one.
         declared_dir = "/" in raw_id.strip().replace("\\", "/").strip("/")
         status, candidates, detail = self.scan.resolve(scoped_rel, declared_dir)
-        alias_note = "; no alternative identifier on this record"
-        alias_rel: str | None = None
-        if alias_id and alias_id != raw_id:
-            a_scoped, _ap, _as_, a_err = _normalize_safe_sidecar_id(alias_id, src_parent, base)
-            if a_scoped and not a_err:
-                a_declared_dir = "/" in alias_id.strip().replace("\\", "/").strip("/")
-                a_status, a_cands, _a_detail = self.scan.resolve(a_scoped, a_declared_dir)
-                alias_rel = a_cands[0] if a_status == "unique" else None
-                alias_note = (
-                    f"; ligand_id='{alias_id[:48]}' points at {alias_rel or 'nothing'}"
-                    f" ({a_status}) and was NOT used as a substitute"
-                )
+        # EVERY other identifier field is inspected, not just `ligand_id`: saying "no alternative
+        # identifier on this record" while a perfectly good `candidate_id` sits there is simply
+        # untrue, and the whole point of this note is to tell the reader what else was available.
+        resolved_aliases: list[str] = []
+        unresolved_aliases: list[str] = []
+        for a_key, a_val in aliases:
+            if not a_val or a_val == raw_id:
+                continue
+            a_scoped, _ap, _as_, a_err = _normalize_safe_sidecar_id(a_val, src_parent, base)
+            if not a_scoped or a_err:
+                unresolved_aliases.append(f"{a_key}='{a_val[:32]}'")
+                continue
+            a_declared_dir = "/" in a_val.strip().replace("\\", "/").strip("/")
+            a_status, a_cands, _a_detail = self.scan.resolve(a_scoped, a_declared_dir)
+            if a_status == "unique":
+                resolved_aliases.append(f"{a_key}='{a_val[:32]}' -> {a_cands[0]}")
+            else:
+                unresolved_aliases.append(f"{a_key}='{a_val[:32]}' ({a_status})")
+        if resolved_aliases:
+            alias_note = (
+                f"; other identifiers on this record resolve ({'; '.join(resolved_aliases[:3])})"
+                f" and were NOT used as substitutes"
+            )
+        elif unresolved_aliases:
+            alias_note = (
+                f"; other identifiers on this record resolve to nothing either"
+                f" ({'; '.join(unresolved_aliases[:3])})"
+            )
+        else:
+            alias_note = "; no alternative identifier on this record"
         if status != "unique":
             entry = self._warn(
                 src_label,
@@ -741,7 +810,7 @@ class _SidecarLayerIndex:
         # ignored. Treating a differing alias as a conflict here was wrong: a FigDock pose's
         # `ligand_id` names a LIGAND, and a folder may legitimately hold a structure stem-named
         # after it, so flagging that coincidence withheld correctly-paired docking scores.
-        self._register(rec, src_label, f"'{candidates[0]}'")
+        self._register(rec, src_label, f"'{candidates[0]}'", candidates[0])
         self._put_rel(candidates[0], rec, src_label)
         return True
 
@@ -1026,7 +1095,15 @@ def _load_bundle_and_assay_sidecars(
                 )
             # The identity decision (including the alias) belongs to the one uniqueness gate in
             # `_SidecarLayerIndex.add_record`; there is no second place that can produce a value.
-            alias_id, _alias_reason = _coerce_sidecar_raw_id(item.get("ligand_id"))
+            record_aliases: list[tuple[str, str]] = []
+            for a_key in _SIDECAR_ID_KEYS:
+                if a_key == raw_id_key or a_key not in item:
+                    continue
+                a_coerced, _a_reason = _coerce_sidecar_raw_id(
+                    item[a_key], path_like=a_key in _SIDECAR_PATH_ID_KEYS
+                )
+                if a_coerced:
+                    record_aliases.append((a_key, a_coerced))
             target_idx.add_record(
                 raw_id,
                 item,
@@ -1034,7 +1111,7 @@ def _load_bundle_and_assay_sidecars(
                 base,
                 src_label,
                 id_key=raw_id_key or "id",
-                alias_id=alias_id,
+                aliases=record_aliases,
                 record_label=f"record #{pos}",
             )
 
@@ -1763,7 +1840,7 @@ def triage_folder(
     # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.
     # Reporting it here covers EVERY ingest path at once (invariant 1), including ones added later.
     for _layer in (bindcraft_index, bundle_index, assay_overlay_index, assay_base_index):
-        _layer.report_unmatched(scan_truncation)
+        _layer.report_unmatched(scan_truncation, frozenset(unparsable_keys))
 
     # Sequence clustering (MMseqs2 MIT if present, else deterministic k-mer identity)
     seq_clusters = cluster_sequences(

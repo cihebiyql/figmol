@@ -299,7 +299,8 @@ def test_unresolvable_path_id_yields_no_value_and_names_both_sides(tmp_path: Pat
     msg = undecided[0]["error"]
     assert "erlotinib_v2.cif" in msg, "the declared path is missing from the warning"
     assert "cyc57" in msg, "the alias target is missing from the warning"
-    assert "NOT used as a substitute" in msg
+    assert "ligand_id='cyc57' -> cyc57.cif" in msg, "the warning must say where the alias points"
+    assert "NOT used as substitutes" in msg
 
 
 def test_stem_only_id_with_several_extension_candidates_is_undecided(tmp_path: Path):
@@ -935,3 +936,115 @@ def test_total_stays_truthful_when_the_cap_drops_an_ambiguity_verdict(tmp_path: 
     assert res["sidecar_warnings_suppressed"] >= 1
     notice = res["sidecar_warnings"][-1]
     assert "more sidecar warning(s) not shown" in notice["error"] and "61 total" in notice["error"]
+
+
+# --- Round-9 -----------------------------------------------------------------------------
+# Scope (where we look) is set by the path separator; strictness (whether the extension must
+# match) is set by the extension. They are orthogonal.
+
+
+def test_match_rule_separates_scope_from_strictness(tmp_path: Path):
+    """The decision itself is explicit, so the two axes cannot be conflated again by accident."""
+    assert _ScannedStructures.match_rule("cyc57", False) == ("directory+folder", "stem")
+    assert _ScannedStructures.match_rule("cyc57.cif", False) == ("directory+folder", "filename")
+    assert _ScannedStructures.match_rule("sub/cyc57", True) == ("directory", "stem")
+    assert _ScannedStructures.match_rule("sub/cyc57.cif", True) == ("directory", "filename")
+
+
+def test_all_four_separator_by_extension_combinations(tmp_path: Path):
+    """The same target file must be reachable whether or not the identifier spells the extension.
+
+    separator x extension, all four:
+      no sep  + no ext  -> folder-wide, stem match
+      no sep  + ext     -> folder-wide, filename match   (the case that used to fail)
+      sep     + no ext  -> that directory only, stem match
+      sep     + ext     -> that directory only, filename match
+    """
+    files = {"sub/deep/cyc57.cif": "5O45.cif"}
+    cases = {
+        "bare_no_ext": "cyc57",
+        "bare_with_ext": "cyc57.cif",
+        "path_no_ext": "sub/deep/cyc57",
+        "path_with_ext": "sub/deep/cyc57.cif",
+    }
+    for label, ident in cases.items():
+        tdir = _single_record_folder(tmp_path, f"combo_{label}", files, {"candidate_id": ident, "kd_nm": 5.0})
+        res = triage_folder(tdir)
+        assert _value_carriers(res, tdir) == ["sub/deep/cyc57.cif"], (
+            f"{label} ({ident!r}) did not reach the file: {res['sidecar_warnings']}"
+        )
+
+
+def test_extension_blame_only_when_the_extension_really_differs(tmp_path: Path):
+    """A failure must never be blamed on an extension that in fact matches."""
+    # Genuinely different extension -> blame is correct.
+    tdir = _single_record_folder(
+        tmp_path, "real_ext_mismatch", {"x.mmcif": "5O45.cif"}, {"rel_path": "x.cif", "kd_nm": 5.0}
+    )
+    res = triage_folder(tdir)
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1
+    assert "declared extension '.cif' does not match" in undecided[0]["error"]
+
+    # Matching extension in a nested directory -> must resolve, so there is nothing to blame.
+    tdir2 = _single_record_folder(
+        tmp_path, "ext_actually_matches", {"sub/deep/cyc57.cif": "5O45.cif"}, {"candidate_id": "cyc57.cif", "kd_nm": 5.0}
+    )
+    res2 = triage_folder(tdir2)
+    assert _value_carriers(res2, tdir2) == ["sub/deep/cyc57.cif"]
+    assert not any("declared extension" in w["error"] for w in res2["sidecar_warnings"]), (
+        "an extension that matches was blamed anyway"
+    )
+
+
+def test_per_directory_sidecars_still_bind_to_their_own_directory(tmp_path: Path):
+    """Folder-wide completion must not make `a/`'s sidecar compete with `b/`'s same-named file."""
+    tdir = tmp_path / "per_dir"
+    for sub in ("a", "b"):
+        (tdir / sub).mkdir(parents=True)
+        shutil.copy(BENCH / "1M17.cif", tdir / sub / "pose.cif")
+        (tdir / sub / "assay_link.json").write_text(
+            json.dumps({"name": "pose.cif", "kd_nm": 5.5 if sub == "a" else 99.0}), encoding="utf-8"
+        )
+    res = triage_folder(tdir)
+    by_dir = {Path(c["path"]).parent.name: c for c in res["candidates"]}
+    assert by_dir["a"]["assay_feedback"]["kd_nm"] == 5.5
+    assert by_dir["b"]["assay_feedback"]["kd_nm"] == 99.0
+
+
+def test_alias_note_inspects_every_identifier_field_not_only_ligand_id(tmp_path: Path):
+    """Saying "no alternative identifier" while a usable `candidate_id` sits there is simply false."""
+    tdir = _single_record_folder(
+        tmp_path,
+        "alias_all_fields",
+        {"cyc57.cif": "5O45.cif"},
+        {"rel_path": "nope/missing.cif", "candidate_id": "cyc57", "kd_nm": 5.0},
+    )
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == []
+    undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+    assert len(undecided) == 1
+    msg = undecided[0]["error"]
+    assert "no alternative identifier on this record" not in msg, "the note denied an identifier that exists"
+    assert "candidate_id='cyc57' -> cyc57.cif" in msg
+    assert "NOT used as substitutes" in msg
+
+
+def test_sole_candidate_that_cannot_be_parsed_says_so(tmp_path: Path):
+    """The single-candidate half of the unreadable-file note: the file exists, it just will not read."""
+    tdir = tmp_path / "sole_unparsable"
+    tdir.mkdir()
+    (tdir / "x.cif").write_bytes(b"")
+    shutil.copy(BENCH / "1M17.cif", tdir / "other.cif")
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": [{"candidate_id": "x", "kd_nm": 5.0}]}),
+        encoding="utf-8",
+    )
+    res = triage_folder(tdir)
+    notes = [w for w in res["sidecar_warnings"] if "could not be parsed as a structure" in w["error"]]
+    assert len(notes) == 1, f"the unreadable sole candidate was not named: {res['sidecar_warnings']}"
+    assert "x.cif" in notes[0]["error"]
+    assert "unreadable, not missing" in notes[0]["error"]
+    assert not any("matched no structure in the scanned folder" in w["error"] for w in res["sidecar_warnings"]), (
+        "reported as a missing file instead of an unreadable one"
+    )
