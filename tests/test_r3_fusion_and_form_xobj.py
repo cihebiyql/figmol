@@ -26,6 +26,7 @@ from figmol.science.batch_triage import (
     _safe_bool,
     _ScannedStructures,
     _SidecarLayerIndex,
+    _SidecarWarnings,
     export_triage_csv,
     sanitize_csv_cell,
     triage_folder,
@@ -277,7 +278,7 @@ def test_adversarial_sidecar_collisions_overlay_merge_qc_fdr_and_csv_exporters(t
     assert c_dup["assay_feedback"] is None
 
     # Claude Final Sign-Off P1-A: identical sidecar rows carrying NaN floats MUST NOT trigger false ambiguity drops!
-    nan_warnings: list[dict[str, str]] = []
+    nan_warnings = _SidecarWarnings()
     # `_SidecarLayerIndex` requires the scanned-structure set: identifier uniqueness is resolved
     # against it, so there is no construction that skips the uniqueness gate.
     nan_dir = tmp_path / "nan_layer"
@@ -289,8 +290,11 @@ def test_adversarial_sidecar_collisions_overlay_merge_qc_fdr_and_csv_exporters(t
     nan_rec_2 = {"candidate_id": "nan_hit", "kd_nm": float("nan"), "ic50_nm": 14.2}
     nan_idx.add_record("nan_hit", nan_rec_1, nan_dir, nan_dir, "a.json")
     nan_idx.add_record("nan_hit", nan_rec_2, nan_dir, nan_dir, "b.json")
-    assert nan_idx.ambiguous_rel == set() and nan_idx.ambiguous_dir == set() and nan_idx.ambiguous_stem == set()
-    assert not nan_warnings
+    # `dir_map`/`stem_map` and their ambiguity sets are deleted outright, so `rel_map` is the whole
+    # index now; identical NaN-carrying rows must still not be treated as a conflict.
+    assert nan_idx.ambiguous_rel == set()
+    assert not hasattr(nan_idx, "dir_map") and not hasattr(nan_idx, "stem_map")
+    assert len(nan_warnings) == 0 and nan_warnings.total == 0
     assert nan_idx.rel_map["nan_hit.cif"]["ic50_nm"] == 14.2
 
     # Finite-safe scoring & boolean coercion (Codex #13)

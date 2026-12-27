@@ -12,6 +12,7 @@ import json
 import math
 import re
 import unicodedata
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -212,54 +213,83 @@ def _classify_qc_token(raw: Any) -> str | None:
 _SIDECAR_WARNING_LIMIT = 24
 
 
-class _SidecarWarnings(list[dict[str, str]]):
-    """Bounded sidecar warning buffer that still reports the *true* number of problems.
+class _SidecarWarnings:
+    """Bounded sidecar warning sink with exactly two ways in.
+
+    Deliberately NOT a list. The retained entries are private and there is no `append`, so the
+    mistake this class exists to prevent cannot be written: adding an explanation of an existing
+    finding as a SEPARATE warning, which the retention cap can then drop on its own, leaving the
+    finding stated but unexplained. The only operations are `warn()` (state a new finding) and
+    `amend()` (say more about a finding already stated, via the handle `warn` returned), so a
+    caller wanting to elaborate has nothing else to reach for.
 
     Capping the retained entries keeps the payload (and the UI tooltip) from being flooded, but a
-    cap that silently discards the overflow makes a user believe `sidecar_warning_count` problems
-    are all the problems there are. `total` therefore keeps counting past the cap so callers can
-    report "N more not shown".
+    cap that silently discarded the overflow would make a user believe `total` problems are all the
+    problems there are. `total` keeps counting past the cap, and stays truthful even when the entry
+    the cap drops is an important one.
     """
 
     def __init__(self) -> None:
-        super().__init__()
+        self._items: list[dict[str, str]] = []
         self.total = 0
 
-    def append(self, item: dict[str, str]) -> None:
+    def warn(self, file: str, error: str) -> dict[str, str] | None:
+        """State a finding. Returns the retained entry, or None if the cap dropped it.
+
+        The return value is the ONLY handle for saying more about this finding later.
+        """
         self.total += 1
         # One slot is RESERVED for the "N more not shown" notice, so the notice lives inside the
-        # cap and can never be the thing a consumer's own cap cuts off. Without the reservation the
-        # notice sat at index 24 of a 24-item budget and any re-capping consumer dropped it -- the
-        # one line that must always survive.
-        if len(self) < _SIDECAR_WARNING_LIMIT - 1:
-            super().append(item)
+        # cap and can never be the thing a consumer's own cap cuts off.
+        if len(self._items) < _SIDECAR_WARNING_LIMIT - 1:
+            item = {"file": file, "error": error}
+            self._items.append(item)
+            return item
+        return None
+
+    @staticmethod
+    def amend(entry: dict[str, str] | None, extra: str) -> None:
+        """Say more about a finding already stated, so the cap cannot separate the two.
+
+        A None handle means the cap dropped the finding; its explanation goes with it, which is
+        correct -- there is nothing left for the explanation to attach to, and `total` still counts
+        the finding so the user knows something is hidden.
+        """
+        if entry is not None:
+            entry["error"] += extra
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Iterator[dict[str, str]]:
+        return iter(self._items)
 
     @property
     def suppressed(self) -> int:
-        return max(0, self.total - len(self))
+        return max(0, self.total - len(self._items))
 
     def entries(self) -> list[dict[str, str]]:
         """Retained warnings, with the truncation notice as the guaranteed last entry.
 
         Never longer than `_SIDECAR_WARNING_LIMIT`, so applying that cap again is a no-op.
         """
-        out = list(self)
+        out = list(self._items)
         if self.suppressed:
             out.append(
                 {
                     "file": "(sidecar warning cap)",
                     "error": (
                         f"{self.suppressed} more sidecar warning(s) not shown "
-                        f"({self.total} total, showing first {len(self)})"
+                        f"({self.total} total, showing first {len(self._items)})"
                     ),
                 }
             )
         return out
 
 
-def _warning_total(warnings_out: list[dict[str, str]]) -> int:
+def _warning_total(warnings_out: _SidecarWarnings) -> int:
     """True problem count, including entries dropped by the retention cap."""
-    return getattr(warnings_out, "total", len(warnings_out))
+    return warnings_out.total
 
 
 # Identifier fields, highest precedence first. `rel_path` / `complex_cif` / `filename` are *path-like*
@@ -470,11 +500,13 @@ class _ScannedStructures:
         """
         pp = PurePosixPath(scoped_rel)
         parent = "" if pp.parent.as_posix() == "." else pp.parent.as_posix()
-        scanned = self._candidates(self._scanned, scoped_rel, declared_dir)
+        # WHICH structure an identifier denotes is decided on the full discovered list ALONE, so the
+        # answer cannot depend on `max_files`. The scanned set is consulted for one thing only:
+        # whether that structure was actually read. Truncation can therefore turn `unique` into
+        # `unscanned`, but it can never point the same identifier at a DIFFERENT structure.
         full = self._candidates(self._full, scoped_rel, declared_dir)
+        scanned = [c for c in full if c in self.keys]
 
-        # Judged on the full discovered list first: if the identifier was ambiguous before
-        # truncation, truncation must not promote it to a confident single match.
         if len(full) > 1:
             if len(scanned) <= 1 and self.truncation:
                 return (
@@ -485,8 +517,16 @@ class _ScannedStructures:
                     f"ambiguity cannot be resolved",
                 )
             return "ambiguous", full, f"matches {len(full)} scanned structures ({', '.join(full[:4])})"
-        if len(scanned) == 1:
-            return "unique", scanned, ""
+        if len(full) == 1:
+            if scanned:
+                return "unique", scanned, ""
+            why = self.truncation or "it is outside the scanned set"
+            return (
+                "unscanned",
+                [],
+                f"resolves to '{full[0]}', which exists but was never scanned ({why}); a different "
+                f"same-named structure is NOT substituted for it",
+            )
 
         # Nothing matched. Say which of the several possible reasons it actually was.
         if _resolve_sidecar_path(scoped_rel, self.base, self.base)[0] == "unique":
@@ -548,22 +588,18 @@ class _SidecarLayerIndex:
     def __init__(
         self,
         layer_name: str,
-        warnings_out: list[dict[str, str]],
+        warnings_out: _SidecarWarnings,
         scan: _ScannedStructures,
     ) -> None:
         self.layer_name = layer_name
         self.warnings_out = warnings_out
         self.scan = scan
-        # One map, keyed by the resolved structure. `dir_map`/`stem_map` are gone: resolving a
-        # bare name at INGEST time (against the scanned set, uniqueness-checked) replaces matching
-        # it loosely at LOOKUP time, which is what let one record attach to several structures.
+        # ONE map, keyed by the resolved structure. The former `dir_map`/`stem_map` are DELETED,
+        # not merely unused: resolving a bare name at INGEST time (against the full file list,
+        # uniqueness-checked) replaces matching it loosely at LOOKUP time, which is what let one
+        # record attach to several structures.
         self.rel_map: dict[str, dict[str, Any]] = {}
         self.ambiguous_rel: set[str] = set()
-        # Retained so callers inspecting the old shape still see an (always empty) collection.
-        self.dir_map: dict[tuple[str, str], dict[str, Any]] = {}
-        self.stem_map: dict[str, dict[str, Any]] = {}
-        self.ambiguous_dir: set[tuple[str, str]] = set()
-        self.ambiguous_stem: set[str] = set()
         # Invariant 1 is enforced here, once, for every ingest path: each accepted record is
         # registered, `lookup` marks the ones it hands out, and `report_unmatched` warns about the
         # rest. Reporting the *fact* of a non-match centrally is what keeps a newly added ingest
@@ -617,14 +653,12 @@ class _SidecarLayerIndex:
             )
 
     def _warn(self, src_label: str, msg: str) -> dict[str, str] | None:
-        """Append a warning and return the retained entry, or None if the cap dropped it.
+        """State a finding and return the retained entry, or None if the cap dropped it.
 
-        Returning the entry lets a caller amend that SAME warning later instead of appending a
-        second one that the cap could separate from it.
+        The handle is how a caller says MORE about this same finding later
+        (`_SidecarWarnings.amend`), instead of a second warning the cap could separate from it.
         """
-        item = {"file": src_label, "error": msg}
-        self.warnings_out.append(item)
-        return item if self.warnings_out and self.warnings_out[-1] is item else None
+        return self.warnings_out.warn(src_label, msg)
 
     def _put_rel(self, key: str, rec: dict[str, Any], src_label: str) -> None:
         if key in self.ambiguous_rel:
@@ -645,27 +679,6 @@ class _SidecarLayerIndex:
                     entry["matched"] = True
             return
         self.rel_map[key] = rec
-
-    def _put_dir(self, key: tuple[str, str], rec: dict[str, Any], src_label: str) -> None:
-        if key in self.ambiguous_dir:
-            return
-        prev = self.dir_map.get(key)
-        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
-            self.ambiguous_dir.add(key)
-            self.dir_map.pop(key, None)
-            self._warn(src_label, f"{self.layer_name}: ambiguous duplicate stem '{key[1]}' in '{key[0] or '.'}' (skipped)")
-            return
-        self.dir_map[key] = rec
-
-    def _put_stem(self, stem: str, rec: dict[str, Any]) -> None:
-        if stem in self.ambiguous_stem:
-            return
-        prev = self.stem_map.get(stem)
-        if prev is not None and _canonical_rec_signature(prev) != _canonical_rec_signature(rec):
-            self.ambiguous_stem.add(stem)
-            self.stem_map.pop(stem, None)
-            return
-        self.stem_map[stem] = rec
 
     def add_record(
         self,
@@ -804,7 +817,7 @@ def _merge_assay_layers(overlay: dict[str, Any] | None, base_rec: dict[str, Any]
 
 def _load_bundle_and_assay_sidecars(
     base: Path,
-    sidecar_warnings: list[dict[str, str]],
+    sidecar_warnings: _SidecarWarnings,
     scan: _ScannedStructures,
 ) -> tuple[_SidecarLayerIndex, _SidecarLayerIndex, _SidecarLayerIndex]:
     """Resiliently load FigDock bundles & AssayLink base/overlay sidecars with collision & traversal protection."""
@@ -859,7 +872,7 @@ def _load_bundle_and_assay_sidecars(
                     nested_skips.append(f"complexes[{cx_pos}] ('{cif}') has no usable pose objects")
             if nested_found:
                 for msg in nested_skips:
-                    sidecar_warnings.append({"file": src_label, "error": f"figdock: {msg}"})
+                    sidecar_warnings.warn(src_label, f"figdock: {msg}")
                 return out_items
 
             # Shape B: top-level `ranked_poses` paired with `complexes` by UNIQUE `ligand_id` (NO unsafe positional fallback!)
@@ -867,19 +880,15 @@ def _load_bundle_and_assay_sidecars(
                 cpx_by_lid: dict[str, list[str]] = {}
                 for cx_pos, cx in enumerate(complexes):
                     if not isinstance(cx, dict):
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: complexes[{cx_pos}] is {type(cx).__name__}, not an object (skipped)"}
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: complexes[{cx_pos}] is {type(cx).__name__}, not an object (skipped)"
                         )
                         continue
                     if not isinstance(cx.get("complex_cif"), str) or not cx["complex_cif"].strip():
-                        sidecar_warnings.append(
-                            {
-                                "file": src_label,
-                                "error": (
-                                    f"figdock: complexes[{cx_pos}] (ligand_id={cx.get('ligand_id')!r}) has unusable "
-                                    f"complex_cif {cx.get('complex_cif')!r} (no structure pairing available)"
-                                ),
-                            }
+                        sidecar_warnings.warn(
+                            src_label,
+                            f"figdock: complexes[{cx_pos}] (ligand_id={cx.get('ligand_id')!r}) has unusable "
+                            f"complex_cif {cx.get('complex_cif')!r} (no structure pairing available)",
                         )
                         continue
                     # An integral `ligand_id` must take part in pairing AND in the duplicate guard
@@ -890,20 +899,20 @@ def _load_bundle_and_assay_sidecars(
                         # Absent and malformed are both "this complex cannot be paired"; neither may
                         # pass unreported just because one of them leaves `reason` empty.
                         detail = cx_lid_reason or f"missing ligand_id (got {cx.get('ligand_id')!r})"
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: complex '{cx['complex_cif']}' cannot be paired: {detail}"}
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: complex '{cx['complex_cif']}' cannot be paired: {detail}"
                         )
                         continue
                     cpx_by_lid.setdefault(cx_lid, []).append(cx["complex_cif"])
                 dup_lids = {lid for lid, cifs in cpx_by_lid.items() if len(set(cifs)) > 1}
                 for dl in sorted(dup_lids):
-                    sidecar_warnings.append(
-                        {"file": src_label, "error": f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"}
+                    sidecar_warnings.warn(
+                        src_label, f"figdock: duplicate ligand_id '{dl}' across multiple complex_cif entries (skipped)"
                     )
                 for pose_pos, pose in enumerate(raw["ranked_poses"]):
                     if not isinstance(pose, dict):
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: ranked_poses[{pose_pos}] is {type(pose).__name__}, not an object (skipped)"}
+                        sidecar_warnings.warn(
+                            src_label, f"figdock: ranked_poses[{pose_pos}] is {type(pose).__name__}, not an object (skipped)"
                         )
                         continue
                     rec = dict(pose)
@@ -933,20 +942,19 @@ def _load_bundle_and_assay_sidecars(
                                 None,
                             )
                             if not own_path:
-                                sidecar_warnings.append(
-                                    {"file": src_label, "error": f"figdock: pose ligand_id '{lid}' matches no complex_cif entry (no structure pairing)"}
+                                sidecar_warnings.warn(
+                                    src_label,
+                                    f"figdock: pose ligand_id '{lid}' matches no complex_cif entry (no structure pairing)",
                                 )
                     elif lid_reason:
-                        sidecar_warnings.append(
-                            {"file": src_label, "error": f"figdock: pose has unusable ligand_id ({lid_reason})"}
-                        )
+                        sidecar_warnings.warn(src_label, f"figdock: pose has unusable ligand_id ({lid_reason})")
                     out_items.append(rec)
                 return out_items
 
             # Declared a FigDock bundle but neither shape produced anything: report the Shape A
             # skips we held back, so a bundle can never evaporate between the two shapes.
             for msg in nested_skips:
-                sidecar_warnings.append({"file": src_label, "error": f"figdock: {msg}"})
+                sidecar_warnings.warn(src_label, f"figdock: {msg}")
 
         matched_list = False
         for lk in list_keys:
@@ -954,9 +962,7 @@ def _load_bundle_and_assay_sidecars(
                 out_items = [x for x in raw[lk] if isinstance(x, dict)]
                 dropped = len(raw[lk]) - len(out_items)
                 if dropped:
-                    sidecar_warnings.append(
-                        {"file": src_label, "error": f"{dropped} non-object entr(ies) in '{lk}' (skipped)"}
-                    )
+                    sidecar_warnings.warn(src_label, f"{dropped} non-object entr(ies) in '{lk}' (skipped)")
                 matched_list = True
                 break
         if not matched_list:
@@ -978,7 +984,7 @@ def _load_bundle_and_assay_sidecars(
         try:
             raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
-            sidecar_warnings.append({"file": src_label, "error": f"malformed sidecar JSON: {exc}"})
+            sidecar_warnings.warn(src_label, f"malformed sidecar JSON: {exc}")
             return
         for pos, item in enumerate(_extract_items(raw, list_keys, src_label)):
             # Take the first *usable* identifier; a present-but-unusable one is reported, never
@@ -1009,19 +1015,14 @@ def _load_bundle_and_assay_sidecars(
                     detail = f"{', '.join(empty_keys)} present but empty"
                 else:
                     detail = "no candidate id field present"
-                sidecar_warnings.append(
-                    {"file": src_label, "error": f"skipped record #{pos} with unusable identifier ({detail})"}
-                )
+                sidecar_warnings.warn(src_label, f"skipped record #{pos} with unusable identifier ({detail})")
                 continue
             if id_rejections or empty_keys:
                 # The record was usable via some key, but another identifier field was junk or
                 # empty -- say so rather than papering over it.
                 parts = list(id_rejections) + ([f"{', '.join(empty_keys)} present but empty"] if empty_keys else [])
-                sidecar_warnings.append(
-                    {
-                        "file": src_label,
-                        "error": f"record #{pos} identified by {raw_id_key}='{raw_id[:48]}' ({'; '.join(parts)})",
-                    }
+                sidecar_warnings.warn(
+                    src_label, f"record #{pos} identified by {raw_id_key}='{raw_id[:48]}' ({'; '.join(parts)})"
                 )
             # The identity decision (including the alias) belongs to the one uniqueness gate in
             # `_SidecarLayerIndex.add_record`; there is no second place that can produce a value.
@@ -1067,7 +1068,7 @@ def _pick_first_float(*vals: Any) -> float | None:
 
 def _load_bindcraft_tables(
     base: Path,
-    sidecar_warnings: list[dict[str, str]],
+    sidecar_warnings: _SidecarWarnings,
     scan: _ScannedStructures,
 ) -> _SidecarLayerIndex:
     """Deterministically index BindCraft CSV design stats with sorted traversal and collision protection."""
@@ -1099,7 +1100,7 @@ def _load_bindcraft_tables(
                         }
                         idx.add_record(design_key, rec, csv_path.parent, base, src_label, id_key="Design")
             except Exception as exc:
-                sidecar_warnings.append({"file": src_label, "error": f"malformed BindCraft CSV: {exc}"})
+                sidecar_warnings.warn(src_label, f"malformed BindCraft CSV: {exc}")
     return idx
 
 
@@ -1752,10 +1753,11 @@ def triage_folder(
             continue
         broken = [c for c in amb_cands if c in unparsable_keys]
         if broken:
-            amb_entry["error"] += (
+            sidecar_warnings.amend(
+                amb_entry,
                 f" [{len(broken)} of the candidates could not be parsed as structures "
                 f"({', '.join(broken[:4])}); the ambiguity stands because an unreadable file is "
-                f"still a file]"
+                f"still a file]",
             )
 
     # Every lookup has now happened, so any sidecar record still unclaimed is genuinely unused data.

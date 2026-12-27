@@ -16,7 +16,9 @@ from pathlib import Path
 from figmol.science.batch_triage import (
     _SIDECAR_WARNING_LIMIT,
     _resolve_sidecar_path,
+    _ScannedStructures,
     _SidecarLayerIndex,
+    _SidecarWarnings,
     detect_model_provenance_and_metrics,
     triage_folder,
 )
@@ -832,3 +834,104 @@ def test_every_truncation_caused_undecided_verdict_names_the_truncation(tmp_path
         assert "max_files=1" in undecided[0]["error"], (
             f"{label}: truncation is the cause but is not named: {undecided[0]['error']}"
         )
+
+
+# --- Round-8 -----------------------------------------------------------------------------
+# Identity is a function of the FULL file list alone. `max_files` may withhold a value, never
+# redirect it to a different structure.
+
+
+def test_a_bare_name_lands_on_the_same_structure_whatever_max_files_is(tmp_path: Path):
+    """The silent swap: `x` meant root `x.cif`, but truncation made it mean `a/x.cif` instead.
+
+    The property pinned here is stronger than "it no longer swaps": whatever max_files is, the set
+    of structures carrying the value must be a SUBSET of what an untruncated run produced. Values
+    may be withheld; they may never move.
+    """
+    files = {"a/x.cif": "1M17.cif", "x.cif": "5O45.cif"}
+    baseline_dir = _single_record_folder(tmp_path, "bare_baseline", files, {"candidate_id": "x", "kd_nm": 5.0})
+    baseline = _value_carriers(triage_folder(baseline_dir), baseline_dir)
+    assert baseline == ["x.cif"], f"unexpected baseline landing: {baseline}"
+
+    for cap in (1, 2, 3):
+        tdir = _single_record_folder(tmp_path, f"bare_cap_{cap}", files, {"candidate_id": "x", "kd_nm": 5.0})
+        res = triage_folder(tdir, max_files=cap)
+        carriers = _value_carriers(res, tdir)
+        assert set(carriers) <= set(baseline), (
+            f"max_files={cap} moved the value to a different structure: {carriers} vs baseline {baseline}"
+        )
+        if carriers != baseline:
+            # Withholding is allowed, but only with an explanation naming the truncation.
+            undecided = [w for w in res["sidecar_warnings"] if "identity undecided" in w["error"]]
+            assert len(undecided) == 1, f"max_files={cap} withheld silently: {res['sidecar_warnings']}"
+            assert "never scanned" in undecided[0]["error"]
+            assert "NOT substituted" in undecided[0]["error"]
+
+
+def test_identity_is_decided_on_the_full_list_for_every_identifier_shape(tmp_path: Path):
+    """Same subset property across identifier shapes, so no single shape keeps a private rule."""
+    files = {"a/x.cif": "1M17.cif", "x.cif": "5O45.cif"}
+    for key in ("candidate_id", "rel_path", "name", "stem", "ligand_id", "pose_id"):
+        base_dir = _single_record_folder(tmp_path, f"shape_base_{key}", files, {key: "x", "kd_nm": 5.0})
+        baseline = set(_value_carriers(triage_folder(base_dir), base_dir))
+        tdir = _single_record_folder(tmp_path, f"shape_cap_{key}", files, {key: "x", "kd_nm": 5.0})
+        carriers = set(_value_carriers(triage_folder(tdir, max_files=1), tdir))
+        assert carriers <= baseline, f"{key}: truncation redirected the value {carriers} vs {baseline}"
+
+
+def test_the_dead_lookup_maps_are_really_gone(tmp_path: Path):
+    """Dead code kept "just in case" is read as usable by the next person."""
+    scan = _ScannedStructures(tmp_path, [], None)
+    idx = _SidecarLayerIndex("assay_base", _SidecarWarnings(), scan)
+    for attr in ("dir_map", "stem_map", "ambiguous_dir", "ambiguous_stem", "_put_dir", "_put_stem"):
+        assert not hasattr(idx, attr), f"{attr} still exists as dead code"
+
+
+def test_warning_sink_offers_no_way_to_append_an_unattached_note():
+    """Structural guard: the mistake must be unwriteable, not merely caught by a test.
+
+    An explanation appended as its own warning can be dropped by the cap while the finding it
+    explains survives. There is therefore no `append`: a caller can only state a finding or amend
+    one it holds a handle to.
+    """
+    sink = _SidecarWarnings()
+    assert not isinstance(sink, list), "a list subclass would expose append/extend/insert again"
+    for forbidden in ("append", "extend", "insert", "__setitem__"):
+        assert not hasattr(sink, forbidden), f"{forbidden} re-opens out-of-band appending"
+    assert sorted(m for m in dir(sink) if not m.startswith("_")) == [
+        "amend",
+        "entries",
+        "suppressed",
+        "total",
+        "warn",
+    ]
+    # A dropped handle makes amend a no-op rather than a second, detached warning.
+    for i in range(_SIDECAR_WARNING_LIMIT + 5):
+        handle = sink.warn("f.json", f"finding {i}")
+        if handle is None:
+            sink.amend(handle, " [extra]")  # must not raise, must not add an entry
+    assert len(sink) == _SIDECAR_WARNING_LIMIT - 1
+    assert sink.total == _SIDECAR_WARNING_LIMIT + 5
+
+
+def test_total_stays_truthful_when_the_cap_drops_an_ambiguity_verdict(tmp_path: Path):
+    """If the cap hides the verdict, the count must still tell the user something is hidden."""
+    tdir = tmp_path / "verdict_dropped"
+    tdir.mkdir()
+    shutil.copy(BENCH / "1M17.cif", tdir / "x.cif")
+    (tdir / "x.mmcif").write_bytes(b"")
+    # 60 junk records FIRST, so the ambiguity verdict lands past the retention cap.
+    records = [{"candidate_id": {"junk": i}, "kd_nm": 1.0} for i in range(60)]
+    records.append({"candidate_id": "x", "kd_nm": 5.0})
+    (tdir / "assay_results.json").write_text(
+        json.dumps({"schema": "assaylink.figmol_sidecar.v1", "assays": records}), encoding="utf-8"
+    )
+
+    res = triage_folder(tdir)
+    assert _value_carriers(res, tdir) == [], "the ambiguous record still produced a value"
+    # The verdict itself was dropped by the cap -- by design -- but the accounting must not lie.
+    assert not any("identity undecided" in w["error"] for w in res["sidecar_warnings"])
+    assert res["sidecar_warning_count"] == 61
+    assert res["sidecar_warnings_suppressed"] >= 1
+    notice = res["sidecar_warnings"][-1]
+    assert "more sidecar warning(s) not shown" in notice["error"] and "61 total" in notice["error"]
