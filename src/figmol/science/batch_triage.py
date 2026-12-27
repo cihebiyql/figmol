@@ -1005,6 +1005,60 @@ class _AssayGate(NamedTuple):
     unreadable_status_tokens: tuple[str, ...] = ()
 
 
+# Display labels and verdicts share ONE total order of favourability, so "the label may never be more
+# favourable than the verdict behind it" is a single comparison rather than a rule per situation.
+# `INDETERMINATE` sits strictly below WARN: "we cannot tell" must never look like "passed with a caveat".
+QC_LABEL_INDETERMINATE = "INDETERMINATE"
+_QC_LABEL_FAVOURABILITY: dict[str, int] = {"FAIL": 0, QC_LABEL_INDETERMINATE: 1, "WARN": 2, "PASS": 3}
+
+
+def _label_favourability(label: Any) -> int:
+    """How favourable a human-readable status label LOOKS to a reader.
+
+    A word the tool cannot classify claims nothing, so it reads as indeterminate -- never as a pass.
+    """
+    tok = _classify_qc_token(label)
+    if tok is not None:
+        return _QC_LABEL_FAVOURABILITY[tok]
+    return _QC_LABEL_FAVOURABILITY[QC_LABEL_INDETERMINATE]
+
+
+def _verdict_favourability(qc_pass: bool | None, qc_status: str | None) -> int:
+    """How favourable the VERDICT actually is. `qc_pass is None` means unknown: strictly below WARN."""
+    if qc_pass is False:
+        return _QC_LABEL_FAVOURABILITY["FAIL"]
+    if qc_pass is None:
+        return _QC_LABEL_FAVOURABILITY[QC_LABEL_INDETERMINATE]
+    return _QC_LABEL_FAVOURABILITY.get(qc_status or "PASS", _QC_LABEL_FAVOURABILITY["PASS"])
+
+
+def _cap_status_label(
+    label: Any,
+    qc_pass: bool | None,
+    qc_status: str | None,
+    unreadable_texts: Sequence[str] = (),
+) -> str | None:
+    """THE rule: a displayed label is never more favourable than the verdict it is displaying.
+
+    Twice now the label has drifted above the verdict -- first chosen before an FDR failure settled the
+    verdict, then chosen from only the word the tool could read while the word it could not read was
+    what forced the verdict to unknown. Both were the same defect, so this is a ceiling rather than
+    another patch: whatever produced the label, it is clamped to what the verdict supports, and an
+    indeterminate verdict says so in words, carrying the text that made it indeterminate.
+    """
+    ceiling = _verdict_favourability(qc_pass, qc_status)
+    if _label_favourability(label) <= ceiling:
+        return str(label)[:48] if label is not None else None
+    if ceiling == _QC_LABEL_FAVOURABILITY["FAIL"]:
+        return "FAIL"
+    if ceiling == _QC_LABEL_FAVOURABILITY[QC_LABEL_INDETERMINATE]:
+        unique = list(dict.fromkeys(t for t in unreadable_texts if t))
+        if unique:
+            return f"{QC_LABEL_INDETERMINATE} ({'; '.join(unique)})"[:48]
+        return QC_LABEL_INDETERMINATE
+    return "WARN"
+
+
 def _gate_verdict_tokens(value: Any) -> str | None:
     """Read a QC verdict out of a field whatever its type: token string, boolean, or 0/1."""
     tok = _classify_qc_token(value)
@@ -1135,6 +1189,11 @@ def _resolve_assay_gate(layers: Sequence[dict[str, Any] | None], *, extra_alarms
         token_s = unreadable[0][1]
     if token_s is None:
         token_s = qc_status
+    # Same verbatim text repeated by a colliding record and its survivor is ONE problem, not three.
+    # Values are deliberately not deduplicated (that would cancel a FAIL); this display list is.
+    unreadable_display = tuple(dict.fromkeys(f"{field}={text}" for field, text in unreadable))
+    # Clamp the label to the verdict. This is the only place `status_token` is produced.
+    token_s = _cap_status_label(token_s, qc_pass, qc_status, [text for _f, text in unreadable])
 
     return _AssayGate(
         qc_status=qc_status,
@@ -1145,7 +1204,7 @@ def _resolve_assay_gate(layers: Sequence[dict[str, Any] | None], *, extra_alarms
         k_off_status=k_off_status,
         alarms=tuple(alarms),
         floor_sources=tuple(sorted(set(floor_sources))),
-        unreadable_status_tokens=tuple(f"{field}={text}" for field, text in unreadable),
+        unreadable_status_tokens=unreadable_display,
     )
 
 

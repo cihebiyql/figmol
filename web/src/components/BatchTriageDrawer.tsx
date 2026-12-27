@@ -172,6 +172,9 @@ function assayQcTone(status?: string | null): 'ok' | 'warn' | 'danger' | 'muted'
   if (s === 'PASS' || s === 'CONFIRMED_HIT' || s === 'HIT') return 'ok';
   if (s === 'WARN' || s === 'WEAK' || s === 'BORDERLINE') return 'warn';
   if (s === 'FAIL' || s === 'REJECT' || s === 'INACTIVE') return 'danger';
+  // `INDETERMINATE (...)` comes from the backend label ceiling: the verdict is unknown, so the badge
+  // must stay neutral. It already falls through to 'muted'; named here so the intent is visible.
+  if (s.startsWith('INDETERMINATE')) return 'muted';
   return 'muted';
 }
 

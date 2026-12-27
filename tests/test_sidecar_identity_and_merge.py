@@ -35,11 +35,14 @@ from figmol.science.batch_triage import (
     ASSAY_KEY_UNRECOGNIZED,
     ASSAY_REPLICATE_DISAGREEMENT,
     ASSAY_WEAK_MATCH_SUPPRESSED,
+    _cap_status_label,
     _classify_qc_token,
+    _label_favourability,
     _resolve_assay_gate,
     _SidecarLayerIndex,
     _SidecarWarningLog,
     _squash_key,
+    _verdict_favourability,
     export_triage_csv,
     triage_folder,
 )
@@ -1215,3 +1218,123 @@ def test_intra_record_alias_collision_does_not_destroy_a_fail(tmp_path: Path):
     assert c["dry_wet_concordance"] == "assay_qc_fail"
     # The VALUE side still refuses to pick between the two spellings, and says so.
     assert any(n.get("collision") for n in fb["assay_key_normalizations"]), fb["assay_key_normalizations"]
+
+
+# ----------------------------------------------------------------------------------------------
+# 15. A displayed label is never more favourable than the verdict behind it.
+# ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("qc_pass", [True, False, None])
+@pytest.mark.parametrize("qc_status", ["PASS", "WARN", "FAIL", None])
+@pytest.mark.parametrize(
+    "label_source",
+    [
+        # Classifiable verdict words, in each favourability band, plus aliases and casing.
+        "PASS", "PASSED", "OK", "CONFIRMED_HIT", "pass",
+        "WARN", "BORDERLINE", "WEAK", "CENSORED",
+        "FAIL", "REJECT", "INVALID",
+        # Words the tool cannot classify: they claim nothing and must read as indeterminate.
+        "OOS", "INACTIVE", "NO BINDING", "TOXIC", "INCONCLUSIVE",
+        # Degenerate inputs.
+        "", None, "INDETERMINATE",
+    ],
+)
+def test_display_label_is_never_more_favourable_than_the_verdict(qc_pass, qc_status, label_source):
+    """The whole rule as one ordered comparison, over every verdict x label-source combination.
+
+    Twice the label drifted above the verdict: once chosen before an FDR failure settled it, once
+    chosen from only the word the tool could read while the unreadable word was what forced the
+    verdict to unknown. Hence a ceiling, not another per-situation patch.
+    """
+    unreadable = [label_source] if (label_source and _classify_qc_token(label_source) is None) else []
+    capped = _cap_status_label(label_source, qc_pass, qc_status, unreadable)
+    assert _label_favourability(capped) <= _verdict_favourability(qc_pass, qc_status), (
+        f"label {capped!r} (favourability {_label_favourability(capped)}) reads better than verdict "
+        f"qc_pass={qc_pass!r}/qc_status={qc_status!r} (favourability "
+        f"{_verdict_favourability(qc_pass, qc_status)})"
+    )
+    # The specific prohibitions the reviewer named, restated directly against the output.
+    if qc_pass is None:
+        assert _classify_qc_token(capped) not in ("PASS", "WARN"), capped
+    if qc_pass is False:
+        assert _classify_qc_token(capped) not in ("PASS", "WARN"), capped
+
+
+def test_favourability_order_is_total_and_places_unknown_below_warn():
+    """`INDETERMINATE` must sit strictly below WARN: "cannot tell" is not "passed with a caveat"."""
+    fav = _label_favourability
+    assert fav("FAIL") < fav("INDETERMINATE") < fav("WARN") < fav("PASS")
+    # Anything unclassifiable lands on the indeterminate rung, never higher.
+    for unknown in ("OOS", "INACTIVE", "NO BINDING", "TOXIC", "???", "INDETERMINATE (OOS)"):
+        assert fav(unknown) == fav("INDETERMINATE"), unknown
+    # Verdict side of the same scale.
+    assert _verdict_favourability(False, "FAIL") < _verdict_favourability(None, "PASS")
+    assert _verdict_favourability(None, "PASS") < _verdict_favourability(True, "WARN")
+    assert _verdict_favourability(True, "WARN") < _verdict_favourability(True, "PASS")
+
+
+@pytest.mark.parametrize("readable,expected_status", [("PASS", "PASS"), ("BORDERLINE", "WARN")])
+def test_a_readable_pass_beside_an_unreadable_word_does_not_show_a_passing_badge(
+    tmp_path: Path, readable, expected_status
+):
+    """`assay_status=PASS` + `qc_status=OOS` used to render a green QC PASS badge over a None verdict."""
+    tdir = tmp_path / f"label_cap_{readable.lower()}"
+    _one_candidate(tdir)
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 5.0, "assay_status": readable, "qc_status": "OOS"}
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    # The verdict is unknown...
+    assert fb["qc_status"] == expected_status  # the readable word still sets the classified status
+    assert fb["qc_pass"] is None
+    assert fb["wet_strength_call"] == "unknown"
+    # ...so the label may not read as passing, and says why instead.
+    assert _classify_qc_token(fb["assay_status"]) not in ("PASS", "WARN"), (
+        f"a {expected_status} badge was shown over an unknown verdict: {fb['assay_status']!r}"
+    )
+    assert "OOS" in fb["assay_status"], f"the unreadable word was dropped from the label: {fb['assay_status']!r}"
+    # Evidence untouched.
+    assert fb["kd_nm"] == 5.0
+    assert any("OOS" in a for a in fb["qc_alarms"])
+
+
+def test_label_capping_holds_across_two_clean_layers(tmp_path: Path):
+    """Not a collision artefact: one clean layer saying PASS and another saying OOS does it too."""
+    tdir = tmp_path / "label_cap_two_layers"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "w_wetlab_overlay.json", "pose", kd_nm=5.0, assay_status="PASS")
+    _write_base(tdir / "a" / "assay_link.json", "pose", qc_status="OOS")
+    fb = _feedback(tdir)
+    assert fb["qc_pass"] is None
+    assert _classify_qc_token(fb["assay_status"]) not in ("PASS", "WARN"), fb["assay_status"]
+
+
+def test_unreadable_token_list_is_deduplicated_for_display(tmp_path: Path):
+    """The same verbatim word repeated by a colliding record and its survivor is ONE problem.
+
+    Values are deliberately NOT deduplicated -- that is what stops an alias cancelling a FAIL -- but
+    the display list showing `OOS` three times reads as three distinct findings.
+    """
+    tdir = tmp_path / "unreadable_dedup"
+    _one_candidate(tdir)
+    _write_overlay(tdir / "a" / "w_wetlab_overlay.json", "pose", assay_status="OOS")
+    (tdir / "a" / "assay_link.json").write_text(
+        json.dumps({"schema": _BS_SCHEMA, "assays": [
+            {"candidate_id": "pose", "kd_nm": 2.0, "assay_status": "OOS"},
+            {"candidate_id": "pose", "kd_nm": 888.0, "assay_status": "OOS"},
+        ]}),
+        encoding="utf-8",
+    )
+    fb = _feedback(tdir)
+    tokens = fb["unreadable_status_tokens"]
+    assert tokens == ["assay_status=OOS"], f"the same word was listed {len(tokens)} times: {tokens}"
+    # Distinct fields still produce distinct entries -- dedup is per (field, text), not global.
+    tdir2 = tmp_path / "unreadable_distinct"
+    _one_candidate(tdir2)
+    _write_base(tdir2 / "a" / "assay_link.json", "pose", assay_status="OOS", overall_qc="TOXIC")
+    fb2 = _feedback(tdir2)
+    assert sorted(fb2["unreadable_status_tokens"]) == ["assay_status=OOS", "overall_qc=TOXIC"]
