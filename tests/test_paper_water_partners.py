@@ -317,3 +317,43 @@ def test_passive_water_agent_stability_verbs_never_confirm_direct_hbond(
     assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
     for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
         assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}
+
+
+@pytest.mark.parametrize(("distance", "expected"), TIERS)
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, with water absent from the adjacent cavity",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, while ordered water is missing from the neighboring pocket",
+        "Met769 and erlotinib form a direct hydrogen bond{d} with water absent from the adjacent cavity",
+        "Met769 and erlotinib form a direct hydrogen bond{d} with water missing from the neighboring pocket",
+    ],
+)
+def test_adjacent_cavity_water_absence_preserves_direct_pair_in_pdf_and_text(
+    egfr: StudioEngine, phrase: str, distance: str, expected: str,
+):
+    card, _ = _both_inputs(egfr, phrase.format(d=distance) + ".", "Met769")
+    assert card["sentence_class"] == "claim"
+    assert card["verdict"] == expected
+    (contact,) = card["matched_contacts"]
+    assert contact["kind"] == "HBond" and contact["distance"] == 2.7
+
+
+@pytest.mark.parametrize("distance", [d for d, _ in TIERS])
+@pytest.mark.parametrize(
+    ("phrase", "residue"),
+    [
+        ("Met769 and erlotinib each form a direct hydrogen bond with water absent from the adjacent cavity{d}", "Met769"),
+        ("Met769 and erlotinib form a direct hydrogen bond{d} with water absent from the binding pocket", "Met769"),
+        ("Thr766 forms a water-mediated hydrogen bond with erlotinib{d}, with water absent from the adjacent cavity", "Thr766"),
+        ("The bridging water between Thr766 and erlotinib is absent in the adjacent cavity{d}", "Thr766"),
+    ],
+)
+def test_adjacent_water_absence_preserves_water_partner_and_bridge_guards(
+    egfr: StudioEngine, phrase: str, residue: str, distance: str,
+):
+    card, summary = _both_inputs(egfr, phrase.format(d=distance) + ".", residue)
+    assert card["verdict"] == "not_checked"
+    assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+    for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
+        assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}

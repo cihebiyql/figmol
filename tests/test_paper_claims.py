@@ -1955,6 +1955,165 @@ def test_water_subject_invariants_preserved_for_stability_verbs(egfr: StudioEngi
         assert card["verdict"] == "not_checked" and not card["matched_contacts"] and card["distance_check"] is None
 
 
+@pytest.mark.parametrize(("distance", "expected"), _CONTACT_TIERS)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, with water absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, with water missing from the neighboring pocket.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, while water is absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, while ordered water is absent in the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, whereas crystallographic water is missing from the nearby channel.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, despite water being absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, despite water being missing from the adjacent cleft.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, although water is missing from the neighbouring groove.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d} although water is absent from the adjacent region.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d} despite water being absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d} (water absent from the adjacent cavity).",
+        "Met769 forms a direct hydrogen bond with erlotinib{d} (with water missing from the nearby pocket).",
+        "Met769 forms a direct hydrogen bond with erlotinib{d} (ordered water is absent in the adjacent cavity).",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}; water is absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, and water is absent from the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, despite the absence of water in the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, with no water in the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, without water in the adjacent cavity.",
+        "Met769 forms a direct hydrogen bond with erlotinib{d}, while the adjacent cavity is devoid of water.",
+        "With water absent from the adjacent cavity, Met769 forms a direct hydrogen bond with erlotinib{d}.",
+        "Although water is absent from the adjacent cavity, Met769 forms a direct hydrogen bond with erlotinib{d}.",
+        "Despite water being missing from the neighboring pocket, Met769 forms a direct hydrogen bond with erlotinib{d}.",
+        "While ordered water is absent in the adjacent cavity, Met769 forms a direct hydrogen bond with erlotinib{d}.",
+        "Water is absent from the adjacent cavity, and Met769 forms a direct hydrogen bond with erlotinib{d}.",
+        "Erlotinib forms a direct hydrogen bond with Met769{d}, with water absent from the adjacent cavity.",
+        "Met769 and erlotinib form a direct hydrogen bond{d}, with water absent from the adjacent cavity.",
+        "Met769 and erlotinib form a direct hydrogen bond{d} with water missing from the neighboring pocket.",
+    ],
+)
+def test_adjacent_cavity_water_absence_preserves_direct_hbond_and_mismatches(
+    egfr: StudioEngine, template: str, distance: str, expected: str,
+):
+    text = template.format(d=distance)
+    card = _claim(egfr, text)
+    assert card["sentence_class"] == "claim", (text, card["class_evidence"])
+    assert card["verdict"] == expected, (text, card["verdict_reason"])
+    assert card["claimed_kinds"] == ["HBond"]
+    assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == "HBond"
+    assert card["matched_contacts"][0]["distance"] == 2.7
+    (span,) = card["inline_spans"]
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Met769"
+    if expected == "confirmed":
+        assert card["claimed_distances"] == [2.7]
+        assert card["distance_check"]["measured_a"] == 2.7 and card["distance_check"]["within_tolerance"] is True
+    elif expected == "distance_mismatch":
+        assert card["claimed_distances"] == [3.8]
+        assert card["distance_check"]["claimed_a"] == 3.8 and card["distance_check"]["measured_a"] == 2.7
+        assert card["distance_check"]["within_tolerance"] is False
+    elif expected == "confirmed_kind_only":
+        assert card["claimed_distances"] == [] and card["distance_check"] is None
+
+
+def test_adjacent_cavity_water_absence_preserves_salt_bridge_hydrophobic_and_pi_stacking(
+    egfr: StudioEngine, ace2: StudioEngine,
+):
+    # Salt bridge on 6M0J (Lys417–Asp30 at 2.90 Å)
+    for text, expected, dists in (
+        ("Lys417 forms a direct salt bridge with Asp30 at 2.90 Å, with water absent from the adjacent cavity.", "confirmed", [2.9]),
+        ("Lys417 forms a direct salt bridge with Asp30 at 3.90 Å, with water missing from the neighboring pocket.", "distance_mismatch", [3.9]),
+        ("Lys417 forms a salt bridge with Asp30, while ordered water is absent in the adjacent cavity.", "confirmed_kind_only", []),
+        ("Lys417 and Asp30 form a direct salt bridge (2.90 Å) with water absent from the adjacent cavity.", "confirmed", [2.9]),
+    ):
+        card = _claim(ace2, text)
+        assert card["sentence_class"] == "claim" and card["verdict"] == expected, (text, card["verdict_reason"])
+        assert card["claimed_distances"] == dists and card["claimed_kinds"] == ["SaltBridge"]
+        assert [text[s["start"]:s["end"]] for s in card["inline_spans"]] == ["Lys417", "Asp30"]
+
+    # Hydrophobic contacts on 1M17 (Leu764–erlotinib 3.43 Å) and 6M0J (Phe486–Met82 3.58 Å)
+    for engine, text, expected, dists, keys in (
+        (egfr, "Leu764 forms a hydrophobic contact with erlotinib at 3.43 Å, with water absent from the adjacent cavity.", "confirmed", [3.43], ["Leu764"]),
+        (egfr, "Leu764 forms a hydrophobic contact with erlotinib at 4.60 Å, with water missing from the adjacent cavity.", "distance_mismatch", [4.6], ["Leu764"]),
+        (ace2, "Phe486 forms a hydrophobic contact with Met82 at 3.58 Å, while ordered water is absent in the adjacent cavity.", "confirmed", [3.58], ["Phe486", "Met82"]),
+    ):
+        card = _claim(engine, text)
+        assert card["sentence_class"] == "claim" and card["verdict"] == expected, (text, card["verdict_reason"])
+        assert card["claimed_distances"] == dists and card["claimed_kinds"] == ["Hydrophobic"]
+        assert [text[s["start"]:s["end"]] for s in card["inline_spans"]] == keys
+
+    # π–π stacking classification & quantity extraction preserve exact offsets
+    pi_text = "Phe486 forms π-π stacking with Tyr83 at 3.70 Å, with water absent from the adjacent cavity."
+    entities = [Entity(0, 6, "Phe486"), Entity(31, 36, "Tyr83")]
+    (pi_sent,) = segment_pages([pi_text])
+    cls = classify_sentence(pi_sent, entities)
+    ex = extract_quantities(pi_text, entities)
+    assert cls.kind == "claim"
+    assert [m.value_a for m in ex.measurements] == [3.7]
+    assert pi_text[ex.measurements[0].start : ex.measurements[0].end] == "3.70 Å"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_class"),
+    [
+        # Direct contact itself negated (must never be exempted even if adjacent cavity is mentioned)
+        ("The direct hydrogen bond between Met769 and erlotinib is absent.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib is missing.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib is absent in the adjacent cavity.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib is missing from the adjacent cavity.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib ismissing at 2.70 Å.", "negation"),
+        ("The contact between Met769 and erlotinib is absent at 2.70 Å.", "negation"),
+        ("Met769 forms no hydrogen bond with erlotinib at 2.70 Å.", "negation"),
+        ("Met769 lacks a hydrogen bond with erlotinib at 2.70 Å.", "negation"),
+        # Water-bridge / bridging-water / interfacial-water negations (zero false confirmations)
+        ("The water bridge between Thr766 and erlotinib is absent at 2.78 Å.", "negation"),
+        ("The water bridge between Thr766 and erlotinib is missing at 2.78 Å.", "negation"),
+        ("The water bridge between Thr766 and erlotinib is absent in the adjacent cavity.", "negation"),
+        ("The waterbridge between Thr766 and erlotinib ismissing from the adjacent cavity.", "negation"),
+        ("A water-mediated hydrogen bond between Thr766 and erlotinib is absent at 2.78 Å.", "negation"),
+        ("A water-mediated hydrogen bond between Thr766 and erlotinib is missing from the adjacent cavity.", "negation"),
+        ("The bridging water between Thr766 and erlotinib is absent at 2.78 Å.", "negation"),
+        ("The bridging water between Thr766 and erlotinib is missing from the adjacent cavity.", "negation"),
+        ("No bridging water connects Thr766 and erlotinib in the adjacent cavity.", "negation"),
+        ("Water mediating the contact between Thr766 and erlotinib is absent at 2.78 Å.", "negation"),
+        ("Water mediating the contact between Thr766 and erlotinib is missing from the adjacent cavity.", "negation"),
+        ("The interfacial water between Thr766 and erlotinib is absent at 2.78 Å.", "negation"),
+        ("The interfacial water between Thr766 and erlotinib is missing from the adjacent cavity at 2.78 Å.", "negation"),
+        # WaterBridge claim accompanied by adjacent-water-absent aside must still be rejected
+        ("Thr766 forms a water bridge with erlotinib at 2.78 Å, with water absent from the adjacent cavity.", "negation"),
+        ("Thr766 forms a water-mediated hydrogen bond with erlotinib at 2.78 Å, with water absent from the adjacent cavity.", "negation"),
+        ("Thr766 forms a water-mediated hydrogen bond with erlotinib at 2.78 Å, while ordered water is missing from the neighboring pocket.", "negation"),
+        ("Thr766 forms a water-mediated hydrogen bond with erlotinib at 2.78 Å, withwaterabsentfromtheadjacentcavity.", "negation"),
+        ("Thr766 forms a hydrogen bond via water with erlotinib at 2.78 Å, with water absent from the adjacent cavity.", "negation"),
+        # Non-adjacent cavity, bare water absence, interfacial/bridging modifiers, or structural syntax traps
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water absent.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water absent from the binding pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water missing from the active site.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with interfacial water absent from the adjacent cavity.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with bridging water missing from the adjacent cavity.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, withwaterabsent from the binding pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, withorderedwaterabsent from the binding pocket.", "negation"),
+        ("The hydrogen bond with water is absent from the adjacent cavity between Met769 and erlotinib at 2.70 Å.", "negation"),
+        ("The hydrogen bond between Met769, erlotinib, and water is absent from the adjacent cavity at 2.70 Å.", "negation"),
+        # Compound true negation or other-structure/hedging cues must still win
+        ("Met769 does not form a hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "negation"),
+        ("Met769 fails to form a hydrogen bond with erlotinib at 2.70 Å, with water missing from the neighboring pocket.", "negation"),
+        ("Met769 forms no hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "negation"),
+        ("In the T790M mutant, Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "other"),
+        ("In the apo structure, Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "other"),
+        ("As previously reported, Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "other"),
+        ("Met769 may form a direct hydrogen bond with erlotinib at 2.70 Å, with water absent from the adjacent cavity.", "other"),
+        ("Met769 forms a direct hydrogen bond with erlotinib only with water absent from the adjacent cavity.", "other"),
+        ("Met769 forms a direct hydrogen bond with erlotinib at 2.70 Å, while water is absent from the adjacent cavity in the T790M mutant.", "other"),
+    ],
+)
+def test_adjacent_water_absence_never_exempts_true_negation_water_bridge_or_other_scope(
+    egfr: StudioEngine, text: str, expected_class: str,
+):
+    card = _claim(egfr, text)
+    assert card["sentence_class"] == expected_class, (text, card["class_evidence"])
+    assert card["verdict"] == "not_checked", (text, card["verdict_reason"])
+    assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+    assert not card["claimed_distances"] and not card["claimed_uncertainties"]
+    for span in card["inline_spans"]:
+        assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
 def test_copy_agrees_ignores_ligand_seq_id_collision(egfr: StudioEngine):
     """When judging a ligand contact mismatch, _copy_agrees must check only the non-ligand endpoint."""
     from types import SimpleNamespace

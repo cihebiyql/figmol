@@ -34,6 +34,7 @@ from figmol.science.paper_claims import (
     is_contact_object,
     is_endpoint_modifier,
     ligand_mentions,
+    mask_adjacent_water_absence,
     mentions_contact,
     method_at_gap,
     modifies_bond_with_water,
@@ -2317,7 +2318,8 @@ def ground_paper_on_complex(
         if cls.kind == "definition":
             excluded_sentences.append({"page": st.page, "section": st.section, "sentence": shown, "class_evidence": list(cls.evidence)})
             return
-        cues = _stated_kinds(st.text) or [k for k, pat in _CONTEXT_CUES if pat.search(st.text)]
+        context_text = mask_adjacent_water_absence(st.text)
+        cues = _stated_kinds(st.text) or [k for k, pat in _CONTEXT_CUES if pat.search(context_text)]
         if not (cues or has_length_sign(st.text) or mentions_contact(st.text) or len(mentions) >= 2):
             return
         ex = extract_quantities(st.text, entities, active_stem, cls.asides) if cls.kind == "claim" else Extraction()

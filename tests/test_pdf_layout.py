@@ -2183,3 +2183,112 @@ def test_pdf_ligand_first_protein_modifiers_and_role_phrases(
     assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == expected_kind
     (span,) = card["inline_spans"]
     assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == residue
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{contact}{d}, with|water|absent|from|the|adjacent|cavity.",
+        "{contact}{d}, with|water|missing|from|the|neighboring|pocket.",
+        "{contact}{d}, while|ordered|water|is|absent|in|the|adjacent|cavity.",
+        "{contact}{d}, despite|water|being|absent|from|the|adjacent|cavity.",
+        "{contact}{d}, despite|water|being|missing|from|the|nearby|cleft.",
+        "{contact}{d} (water|missing|from|the|adjacent|groove).",
+    ],
+)
+def test_pdf_glued_adjacent_water_absence_preserves_direct_contact_and_mismatches(
+    confirmation_engine: tuple[str, StudioEngine], template: str, tier: int,
+):
+    """Adjacent-cavity water absence must preserve direct-contact confirmation, kind-only, wide tolerance,
+    and true distance mismatches across ordinary spaces and PDF TJ-glued word seams with exact offsets."""
+    pdb, engine = confirmation_engine
+    if pdb == "1M17":
+        contact, keys, kind, value = "Met769 forms a direct hydrogen bond with erlotinib", ["Met769"], "HBond", 2.7
+    else:
+        contact, keys, kind, value = "Lys417 forms a direct salt bridge with Asp30", ["Lys417", "Asp30"], "SaltBridge", 2.9
+    distance = ("", f" at {value} angstrom", " at 3.80 angstrom", f" at {value} +/- 0.7 angstrom")[tier]
+    expected_verdict = ("confirmed_kind_only", "confirmed", "distance_mismatch", "confirmed_wide_tolerance")[tier]
+    parts = template.format(contact=contact, d=distance).split("|")
+    n_gaps = len(parts) - 1
+    gap_vectors = [
+        (" ",) * n_gaps,
+        ("|",) * n_gaps,
+        *(tuple("|" if j == i else " " for j in range(n_gaps)) for i in range(n_gaps)),
+    ]
+    for gaps in gap_vectors:
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("(", r"\(").replace(")", r"\)").replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_txt = engine.analyze_paper_text(sentence)
+        res_pdf = engine.analyze_paper_pdf(pdf)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        assert engine.reground_active_paper() == res_pdf
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence
+        assert card["sentence_class"] == "claim"
+        assert card["verdict"] == expected_verdict, (sentence, card["verdict_reason"])
+        assert card["claimed_kinds"] == [kind]
+        assert card["residue_keys"] == keys
+        assert [sentence[s["start"]:s["end"]] for s in card["inline_spans"]] == keys
+        assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == kind
+        if tier == 1:
+            assert card["claimed_distances"] == [value]
+            assert card["distance_check"]["measured_a"] == value and card["distance_check"]["within_tolerance"] is True
+        elif tier == 2:
+            assert card["claimed_distances"] == [3.8]
+            assert card["distance_check"]["claimed_a"] == 3.8 and card["distance_check"]["within_tolerance"] is False
+            assert res_pdf["summary"]["claims_mismatch"] == 1
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize(
+    ("template", "expected_class"),
+    [
+        ("The direct hydrogen bond between Met769 and erlotinib is|absent{d}.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib is|missing{d}.", "negation"),
+        ("The direct hydrogen bond between Met769 and erlotinib is|absent|from|the|adjacent|cavity{d}.", "negation"),
+        ("The water|bridge between Thr766 and erlotinib is|absent{d}.", "negation"),
+        ("The water|bridge between Thr766 and erlotinib is|missing|from|the|adjacent|cavity{d}.", "negation"),
+        ("The bridging|water between Thr766 and erlotinib is|missing|from|the|adjacent|cavity{d}.", "negation"),
+        ("Thr766 forms a water-mediated hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|ordered|water|absent|from|the|active|site.", "negation"),
+        ("Met769 does|not form a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
+        ("In|the|T790M|mutant, Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "other"),
+        ("As|previously|reported, Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "other"),
+        ("In|the|apo|form, Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "other"),
+    ],
+)
+def test_pdf_glued_adjacent_water_absence_adversarial_controls(
+    egfr: StudioEngine, template: str, expected_class: str, tier: int,
+):
+    value = 2.70 if "Met769" in template else 2.78
+    distance = ("", f" at {value} angstrom", " at 3.80 angstrom", f" at {value} +/- 0.7 angstrom")[tier]
+    parts = template.format(d=distance).split("|")
+    n_gaps = len(parts) - 1
+    for gaps in ((" ",) * n_gaps, ("|",) * n_gaps):
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_pdf = egfr.analyze_paper_pdf(pdf)
+        res_txt = egfr.analyze_paper_text(sentence)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence
+        assert card["sentence_class"] == expected_class, (sentence, card["class_evidence"])
+        assert card["verdict"] == "not_checked", (sentence, card["verdict_reason"])
+        assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+        assert not card["claimed_distances"] and not card["claimed_uncertainties"]
+        for span in card["inline_spans"]:
+            assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
