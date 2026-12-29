@@ -5811,20 +5811,20 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 | Package | Specifier | License | Project URL |
 | :--- | :--- | :--- | :--- |
-| `fastapi` | `>=0.115.0` | MIT | https://github.com/fastapi/fastapi |
-| `gemmi` | `>=0.7.0` | MPL-2.0 (unmodified external wheel dependency) | https://github.com/project-gemmi/gemmi |
-| `httpx` | `>=0.27.0` | BSD-3-Clause | https://github.com/encode/httpx/blob/master/CHANGELOG.md |
-| `mcp` | `>=1.26.0` | MIT | https://modelcontextprotocol.io |
-| `numpy` | `>=1.26.0` | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://numpy.org |
-| `pillow` | `>=10.3.0` | MIT-CMU | https://pillow.readthedocs.io/en/stable/releasenotes/index.html |
-| `playwright` | `>=1.45.0` | Apache-2.0 | https://github.com/Microsoft/playwright-python |
-| `pydantic` | `>=2.7.0` | MIT | https://github.com/pydantic/pydantic |
-| `pyyaml` | `>=6.0.1` | MIT | https://pyyaml.org/ |
-| `rdkit` | `>=2024.9.1` | BSD-3-Clause | https://github.com/kuelumbus/rdkit-pypi |
-| `rich` | `>=13.7.0` | MIT | https://rich.readthedocs.io/en/latest/ |
-| `scipy` | `>=1.12.0` | BSD-3-Clause | https://scipy.org/ |
-| `typer` | `>=0.12.0` | MIT | https://github.com/fastapi/typer |
-| `uvicorn` | `>=0.30.0` | BSD-3-Clause | https://github.com/Kludex/uvicorn/releases |
+| `fastapi` | `>=0.115.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/fastapi/ |
+| `gemmi` | `>=0.7.0` | MPL-2.0 (unmodified wheel) | https://pypi.org/project/gemmi/ |
+| `httpx` | `>=0.27.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/httpx/ |
+| `mcp` | `>=1.26.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/mcp/ |
+| `numpy` | `>=1.26.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/numpy/ |
+| `pillow` | `>=10.3.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/pillow/ |
+| `playwright` | `>=1.45.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/playwright/ |
+| `pydantic` | `>=2.7.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/pydantic/ |
+| `pyyaml` | `>=6.0.1` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/pyyaml/ |
+| `rdkit` | `>=2024.9.1` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/rdkit/ |
+| `rich` | `>=13.7.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/rich/ |
+| `scipy` | `>=1.12.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/scipy/ |
+| `typer` | `>=0.12.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/typer/ |
+| `uvicorn` | `>=0.30.0` | Permissive (OSI-approved; CI-verified) | https://pypi.org/project/uvicorn/ |
 
 > **License & IP Compatibility Note**: All bundled frontend assets and Python dependencies use permissive OSI-approved licenses (MIT, BSD, Apache-2.0, ISC, 0BSD, MIT-CMU, PSF-2.0, CC0-1.0, CC-BY-4.0) or policy-approved unmodified weak-copyleft wheels (`gemmi` MPL-2.0; optional `mdanalysis>=2.8.0` LGPL-3.0+, `propka` LGPL-2.1, `mdtraj` LGPL-2.1+, `openmm` MIT/LGPL). No GPL/AGPL/non-commercial dependencies are required or permitted.
 

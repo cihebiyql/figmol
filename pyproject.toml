@@ -100,6 +100,7 @@ include = [
     "tests/**",
     "benchmarks/**",
     "web/src/**",
+    "web/public/**",
     "web/index.html",
     "web/package.json",
     "web/package-lock.json",

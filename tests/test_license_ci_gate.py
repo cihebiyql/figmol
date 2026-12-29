@@ -227,3 +227,125 @@ def test_source_ip_guards_block_dynamic_imports_blanket_escape_and_frontend_tsx(
     assert "DATA-UNIMOD-COPYLEFT" in codes
     assert "PATENT-SAP-US9922164B2" in codes
     assert "WEIGHTS-PROTENIX-V2" in codes
+
+
+def test_python_runtime_notices_are_deterministic_across_upstream_pypi_metadata_drift():
+    """Upstream PyPI minor/patch metadata changes (e.g. numpy 2.5.5 -> 2.6.0 dropping Zlib or reordering Project-URLs)
+    must NOT cause cross-platform/CI THIRD_PARTY_NOTICES.md drift while still auditing live metadata strictly."""
+    mod = _load_gate_module()
+    policy = mod.load_policy(POLICY_PATH)
+    reqs = ["numpy>=1.26.0", "gemmi>=0.7.0", "httpx>=0.27.0"]
+
+    rep_old = mod.AuditReport()
+    summary_old = mod.audit_python_dependencies(
+        policy=policy,
+        report=rep_old,
+        synthetic_requirements=reqs,
+        synthetic_dists=[
+            {
+                "name": "numpy",
+                "version": "2.5.5",
+                "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+                "url": "https://numpy.org",
+            },
+            {
+                "name": "gemmi",
+                "version": "0.7.5",
+                "license": "MPL-2.0",
+                "url": "https://github.com/project-gemmi/gemmi",
+            },
+            {
+                "name": "httpx",
+                "version": "0.29.0",
+                "license": "BSD-3-Clause",
+                "url": "https://github.com/encode/httpx/blob/master/CHANGELOG.md",
+            },
+        ],
+    )
+
+    rep_new = mod.AuditReport()
+    summary_new = mod.audit_python_dependencies(
+        policy=policy,
+        report=rep_new,
+        synthetic_requirements=reqs,
+        synthetic_dists=[
+            {
+                "name": "numpy",
+                "version": "2.6.0",
+                "license": "BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0",
+                "url": "https://github.com/numpy/numpy/tree/main/doc/changelog",
+            },
+            {
+                "name": "gemmi",
+                "version": "0.7.6",
+                "license": "MPL-2.0",
+                "url": "https://project-gemmi.github.io/",
+            },
+            {
+                "name": "httpx",
+                "version": "0.30.0",
+                "license": "BSD-3-Clause AND MIT",
+                "url": "https://www.python-httpx.org",
+            },
+        ],
+    )
+
+    assert rep_old.ok and rep_new.ok
+    assert summary_old == summary_new
+    by_pkg = {name: (spec, lic, url) for name, spec, lic, url in summary_new}
+    assert by_pkg["numpy"] == (">=1.26.0", "Permissive (OSI-approved; CI-verified)", "https://pypi.org/project/numpy/")
+    assert by_pkg["gemmi"] == (">=0.7.0", "MPL-2.0 (unmodified wheel)", "https://pypi.org/project/gemmi/")
+    assert by_pkg["httpx"] == (">=0.27.0", "Permissive (OSI-approved; CI-verified)", "https://pypi.org/project/httpx/")
+
+
+def test_deterministic_runtime_notices_still_fail_closed_on_copyleft_unknown_or_uninstalled():
+    """Policy-normalized notices must NEVER relax fail-closed enforcement for GPL/AGPL/SSPL/unknown/unapproved-yellow,
+    and uninstalled runtime packages must never be mislabeled as CI-verified."""
+    mod = _load_gate_module()
+    policy = mod.load_policy(POLICY_PATH)
+
+    for bad_lic in ("GPL-3.0-only", "AGPL-3.0-only", "SSPL-1.0", "BSD-3-Clause AND GPL-3.0-only", "UNKNOWN", "NO-LICENSE"):
+        rep = mod.AuditReport()
+        mod.audit_python_dependencies(
+            policy=policy,
+            report=rep,
+            synthetic_requirements=["numpy>=1.26.0"],
+            synthetic_dists=[{"name": "numpy", "version": "2.6.0", "license": bad_lic}],
+        )
+        assert not rep.ok, f"Non-compliant live wheel license {bad_lic!r} bypassed gate!"
+
+    # Unapproved weak-copyleft runtime package MUST still fail closed
+    rep_yellow = mod.AuditReport()
+    mod.audit_python_dependencies(
+        policy=policy,
+        report=rep_yellow,
+        synthetic_requirements=["unapproved-lgpl>=1.0"],
+        synthetic_dists=[{"name": "unapproved-lgpl", "version": "1.0.0", "license": "LGPL-3.0-only"}],
+    )
+    assert not rep_yellow.ok
+    assert any(v.code == "UNAPPROVED-YELLOW" for v in rep_yellow.violations)
+
+    # Uninstalled runtime package must never claim CI-verified in summary
+    rep_missing = mod.AuditReport()
+    summary_missing = mod.audit_python_dependencies(
+        policy=policy,
+        report=rep_missing,
+        synthetic_requirements=["numpy>=1.26.0"],
+        synthetic_dists=[],
+    )
+    assert summary_missing == [(
+        "numpy",
+        ">=1.26.0",
+        "Not installed (unverified)",
+        "https://pypi.org/project/numpy/",
+    )]
+
+
+def test_find_license_text_exact_case_priority_is_os_independent(tmp_path: Path):
+    """Ensure LICENSE exact-case precedence does not depend on Windows vs Linux filesystem case sensitivity."""
+    mod = _load_gate_module()
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "LICENSE.md").write_text("PREFERRED-EXACT-MD", encoding="utf-8")
+    (pkg / "license_extra.txt").write_text("FALLBACK-EXTRA", encoding="utf-8")
+    assert mod._find_license_text(pkg) == "PREFERRED-EXACT-MD"

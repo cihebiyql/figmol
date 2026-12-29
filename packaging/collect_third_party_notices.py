@@ -15,6 +15,7 @@ Shared cleanly across FigMOL Studio and SeqClone.
 from __future__ import annotations
 
 import argparse
+import difflib
 import importlib.metadata as importlib_metadata
 import json
 import re
@@ -474,19 +475,25 @@ def _check_specifier_floor(spec_str: str, floor_spec: str) -> bool:
 
 
 def _find_license_text(pkg_dir: Path) -> str | None:
+    entries = {p.name: p for p in pkg_dir.iterdir() if p.is_file()}
     for fname in LICENSE_FILENAMES:
-        p = pkg_dir / fname
-        if p.exists() and p.is_file():
+        p = entries.get(fname)
+        if p is not None:
             return p.read_text(encoding="utf-8", errors="replace").strip()
-    for p in sorted(pkg_dir.iterdir()):
-        if p.is_file() and p.name.lower().startswith(("license", "licence", "copying")):
+    lower_entries = {name.lower(): p for name, p in sorted(entries.items())}
+    for fname in LICENSE_FILENAMES:
+        p = lower_entries.get(fname.lower())
+        if p is not None:
+            return p.read_text(encoding="utf-8", errors="replace").strip()
+    for p in sorted(entries.values(), key=lambda x: (x.name.lower(), x.name)):
+        if p.name.lower().startswith(("license", "licence", "copying")):
             return p.read_text(encoding="utf-8", errors="replace").strip()
     return None
 
 
 def _find_notice_text(pkg_dir: Path) -> str | None:
-    for p in sorted(pkg_dir.iterdir()):
-        if p.is_file() and p.name.lower().startswith("notice"):
+    for p in sorted((x for x in pkg_dir.iterdir() if x.is_file()), key=lambda x: (x.name.lower(), x.name)):
+        if p.name.lower().startswith("notice"):
             txt = p.read_text(encoding="utf-8", errors="replace").strip()
             if txt:
                 return txt
@@ -652,6 +659,8 @@ def audit_python_dependencies(
 
         is_dev_only = (norm in DEV_ONLY_PYTHON_TOOLS) and (norm not in runtime_closure)
         tier, norm_lic = evaluate_spdx_expression(d["license"], policy)
+        d["tier"] = tier
+        d["norm_license"] = norm_lic
         if tier == "denied":
             if not is_dev_only:
                 report.violations.append(
@@ -684,19 +693,31 @@ def audit_python_dependencies(
                     )
                 )
 
-    # Deterministic runtime table using declared PEP 508 specifiers (NOT ephemeral local patch versions!)
+    # Deterministic runtime table using declared PEP 508 specifiers, policy-audited license
+    # classifications, and canonical PyPI URLs (NOT ephemeral local wheel patch versions,
+    # License-Expression sub-clauses, or Project-URL ordering that drift across PyPI releases
+    # such as numpy 2.5.5 -> 2.6.0). Every installed wheel's LIVE metadata is strictly audited above.
+    approved_yellow_desc = {
+        normalize_pkg_name(k): str(v).strip()
+        for k, v in (yellow_policy.get("approved_yellow_packages") or {}).items()
+    }
     req_by_norm = {normalize_pkg_name(r.name): str(r.specifier) or "any" for r in runtime_reqs}
     runtime_summary: list[tuple[str, str, str, str]] = []
     for norm in sorted(req_by_norm.keys()):
         spec_str = req_by_norm[norm]
+        canonical_url = f"https://pypi.org/project/{norm}/"
         d = by_norm.get(norm)
-        if d:
-            lic = d["license"]
-            if norm in approved_yellow:
-                lic = f"{lic} (unmodified external wheel dependency)"
-            runtime_summary.append((norm, spec_str, lic, d["url"]))
+        if d is None:
+            lic = "Not installed (unverified)"
+        elif d.get("tier") in ("denied", "unknown"):
+            lic = f"Non-compliant ({d.get('norm_license') or d['license']})"
+        elif norm in approved_yellow_desc:
+            lic = approved_yellow_desc[norm]
+        elif d.get("tier") == "yellow":
+            lic = f"{d.get('norm_license') or d['license']} (unmodified external wheel dependency)"
         else:
-            runtime_summary.append((norm, spec_str, "see PyPI", f"https://pypi.org/project/{norm}/"))
+            lic = "Permissive (OSI-approved; CI-verified)"
+        runtime_summary.append((norm, spec_str, lic, canonical_url))
     return runtime_summary
 
 
@@ -1097,6 +1118,19 @@ def main() -> int:
                 f"ERROR: {OUT_FILE.name} is out of date. Run `python packaging/collect_third_party_notices.py`.",
                 file=sys.stderr,
             )
+            diff_lines = list(
+                difflib.unified_diff(
+                    current.splitlines(),
+                    rendered.splitlines(),
+                    fromfile=OUT_FILE.name,
+                    tofile=f"{OUT_FILE.name} (expected)",
+                    lineterm="",
+                )
+            )
+            for line in diff_lines[:40]:
+                print(line, file=sys.stderr)
+            if len(diff_lines) > 40:
+                print(f"... ({len(diff_lines) - 40} more diff lines omitted)", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
