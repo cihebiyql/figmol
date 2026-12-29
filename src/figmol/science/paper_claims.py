@@ -504,9 +504,9 @@ _NEGATION_RULES = _rules(
         rf"\s?{_EVIDENCE}{_VALIDATION_END}",
     ),
     ("no finding", rf"\b{_REPORT_SUBJECT}?{_REPORT_VERB}no(?:\b|(?=hydrogen|h[- ]?bond|salt|polar|water|direct|contact|interaction))"),
-    ("no", rf"\bno\b(?!\.?\s*\d)|\bnone\b|\bneither\b|\bnor\b|\b(?:{_REPORT_SUBJECT}|it)?never\b|\bno\s?longer\b|\bnothing\b"),
+    ("no", rf"\bno\b(?!\.?\s*\d)|\bnone\b|\bneither\b|\bnor\b|\b(?:{_REPORT_SUBJECT}|it|{_AUX}|(?:has|have|had)\s?been)?never\b|\bno\s?longer\b|\bnothing\b"),
     ("failed to", r"\bfail(?:s|ed|ing|ure)?\b|\bunable\b|\binability\b|\bincapable\b"),
-    ("absent", r"\babsen(?:t|ce)\b|\bmissing\b|\bdevoid\b|\bwith\s?out\b|\b(?:remain(?:s|ed|ing)?|is|are|was|were|been)?un(?:observed|detected|reported)\b"),
+    ("absent", r"\babsen(?:t|ce)\b|\bmissing\b|\bdevoid\b|\bwith\s?out\b|\b(?:remain(?:s|ed|ing)?|is|are|was|were|(?:(?:has|have|had)\s?)?been)?un(?:observed|detected|reported)\b"),
     (
         "non-contact",
         rf"\bnon{_HYPHEN}(?:existent|interacting|contacting|bonded|bonding|productive|"
@@ -518,7 +518,7 @@ _NEGATION_RULES = _rules(
     (
         "glued words",
         r"\b(?:(?:also|still|yet)?not(?:form|mak|establish|participat|engag|interact|show|exhibit|display|mediat|maintain|contact|involved|observed|detected|present|seen|report(?:s|ed|ing)?)"
-        rf"|no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer)|without\w+|(?:{_REPORT_SUBJECT}|it)?never(?!theless)\w+"
+        rf"|no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer)|without\w+|(?:{_REPORT_SUBJECT}|it|{_AUX}|(?:has|have|had)\s?been)?never(?!theless)\w+"
         r"|fail(?:s|ed)?to|unableto|absenceof|(?:is|are|was|were)absent|lackof|lacksa|devoidof|lossof)",
     ),
     ("lacks", r"\black(?:s|ed|ing)?\b"),
@@ -530,7 +530,7 @@ _NEGATION_RULES = _rules(
 # in ordinary text and PDF text with lost word gaps (e.g. "previouslyreported"),
 # without excluding affirmative present-study reporting ("We reported ...",
 # "Herein reported ...", "The reported structure shows ...").
-_PRIOR_LEAD = r"(?:as|was|were|is|are|been|the|an?|in|of|to|for|by|and|or|we|they|had|has|have|also|not)"
+_PRIOR_LEAD = r"(?:as|was|were|is|are|been|the|an?|our|their|its|in|of|to|for|by|and|or|we|they|had|has|have|also|not)"
 _PRIOR_TARGET = (
     r"(?:reported|observed|described|noted|shown|published|determined|solved|identified|found|established|characterized|known|studied"
     r"|stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|data|results?|findings?|analyses?|literature)"
@@ -540,33 +540,51 @@ _STRUCT_MOD = (
     r"|bound|unbound|unliganded|apo|mutant|wild-?\s?type|active|inactive|open|closed|alternative|alternate|homologous)\s?){0,2}"
 )
 _PRIOR_OR_OTHER_WORK = (
-    rf"(?:(?:in\s?)?(?:an?\s?|the\s?)?(?:prior|previous|earlier|other|another|separate|different|independent|related|published|distinct|former|preceding|recent)\s?"
+    rf"(?:(?:in\s?)?(?:an?\s?|the\s?|our\s?|their\s?|its\s?)?(?:prior|previous|earlier|other|another|separate|different|independent|related|published|distinct|former|preceding|recent)\s?"
     rf"{_STRUCT_MOD}(?:stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|crystals?|articles?|entries)"
     rf"|(?:{_PRIOR_LEAD})?prior\s?{_STRUCT_MOD}(?:stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|literature|analyses?|investigations?|observations?|findings?|experiments?))"
 )
+_INTERNAL_STRUCT_MOD = r"(?:(?:crystal|cryo-?\s?em|x-?\s?ray|nmr|co-?\s?crystal|refined|new(?:ly)?)\s?){0,2}"
 _INTERNAL_REPORT_SCOPE = (
     r"(?:here(?:in)?|above|below"
-    r"|in\s?(?:(?:this|our)\s?(?:study|work|paper|manuscript|article|report|structure|complex)"
+    rf"|(?:in|for)\s?(?:(?:this|our|(?:the\s?)?(?:present|current))\s?{_INTERNAL_STRUCT_MOD}"
+    r"(?:study|work|paper|manuscript|article|report|structure|complex|model)\b"
+    r"|(?:the\s?)?results\b"
     r"|(?:(?:supplementary|extended\s?data)\s?)?(?:fig(?:ure)?s?|tables?|schemes?|sections?)\b))"
+)
+_CITE_YEAR = r"(?:19|20)\d\d[a-z]?"
+_HEARSAY_ADV = r"(?:also|long|often|well|still|even|just|now|then|[a-z]{2,16}ly)"
+_REPORT_AUX_ADV = rf"(?:(?:has|have|had)\s?)?(?:{_HEARSAY_ADV}\s?){{0,2}}"
+_PASSIVE_REPORT_AUX = rf"(?:is|are|was|were|(?:has|have|had)\s?(?:{_HEARSAY_ADV}\s?){{0,2}}been)"
+_PAREN_CITATION = (
+    rf"\(\s?(?:(?:see\s?)?ref(?:erence)?s?\.?\s?\d[^()]{{0,30}}"
+    rf"|\d{{1,3}}(?:\s?[,;\-\u2010-\u2015]\s?\d{{1,3}})*"
+    rf"|(?=[^()]*[A-Za-z\u00c0-\u024f])[^()]{{1,65}}{_CITE_YEAR})\s?\)"
+)
+_AUTHOR_INLINE_CITATION = (
+    rf"(?:[A-Za-z\u00c0-\u024f'’\-]+(?:\s+(?:(?:and|&)\s+)?[A-Za-z\u00c0-\u024f'’\-]+){{0,3}}"
+    rf"(?:\s+et\s?al\.?)?\s?(?:\(\s?{_CITE_YEAR}\s?\)|\[\s?\d[^\]]*\]))"
 )
 _OTHER_REPORT_TARGET = (
     r"(?:ref(?:erence)?s?\.?\s?\d|\[\s?\d|pdb\s?(?:code\s?|entry\s?|id\s?)?[1-9][a-z0-9]{3}\b"
-    r"|(?:19|20)\d\d[a-z]?\b|[1-9](?!\d{3}\b)[a-z0-9]{3}\b"
+    rf"|{_CITE_YEAR}\b|[1-9](?!\d{{3}}\b)[a-z0-9]{{3}}\b"
+    rf"|{_PAREN_CITATION}|{_AUTHOR_INLINE_CITATION}"
     rf"|{_PRIOR_OR_OTHER_WORK}"
     r"|(?:the\s?)?literature\b"
     r"|(?:the\s?|an?\s?)?(?:apo|unliganded|unbound|mutant|variant|homolog\w*|ortholog\w*|paralog\w*)\b)"
 )
 _EXTERNAL_REPORT = (
     rf"(?:{_PRIOR_LEAD})?(?:formerly|originally|initially|historically|already|first|recently|elsewhere)\s?reported(?:\b|(?=(?:to|by|in|for|before|elsewhere)\b))"
-    r"|literature\s?[-\u2010-\u2015]?\s?reported\b"
+    r"|(?:the|an?)?literature\s?[-\u2010-\u2015]?\s?reported\b"
     rf"|(?:{_PRIOR_LEAD})?reported\s?(?:before|elsewhere|to\s?date|so\s?far|in\s?the\s?literature)\b"
-    rf"|(?:{_PRIOR_LEAD})?reported\s?by(?:\b|(?=(?-i:[A-Z])|[0-9\[]|others\b|the\b|an?\b|ref))"
-    r"|et\s?al\.?(?:\s*\((?:19|20)\d\d[a-z]?\))?\s?(?:also\s?)?reported(?:\b|(?=[a-z]))"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?by(?:\b|(?=[a-z0-9\[]))"
+    rf"|et\s?al\.?(?:\s*\[\s?\d[^\]]*\]|\s*\(\s?{_CITE_YEAR}\s?\)){{0,2}}\s?{_REPORT_AUX_ADV}report(?:s|ed)?(?:\b|(?=[a-z]))"
+    rf"|ref(?:erence)?s?\.?\s?\d{{1,3}}(?:\s?[,;\-\u2010-\u2015]\s?\d{{1,3}})*\s?{_REPORT_AUX_ADV}report(?:s|ed)?(?:\b|(?=[a-z]))"
     rf"|as\s?reported(?!\s?{_INTERNAL_REPORT_SCOPE})(?:\b|(?=\s?[\[\(,.;:]|by|in|for|from|to|elsewhere|before|previously|earlier))"
     rf"|(?:{_PRIOR_LEAD})?reported\s?(?:in|for)\s?{_OTHER_REPORT_TARGET}"
-    rf"|(?:{_PRIOR_LEAD})?reported\s?(?:\[\s?\d|\(\s?(?-i:[A-Z])[a-z]+(?:\s+et\s+al\.?)?,?\s*(?:19|20)\d\d)"
-    r"|(?:is|are|was|were|(?:has|have|had)\s?been)\s?(?:also\s?)?reported\s?to\b"
-    r"|(?:is|are|was|were|(?:has|have|had)\s?been)?reportedto\b"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?(?:\[\s?\d|{_PAREN_CITATION})"
+    rf"|{_PASSIVE_REPORT_AUX}\s?(?:{_HEARSAY_ADV}\s?){{0,2}}reported\s?(?:to(?:\b|(?=[a-z]))|as\s?[a-z]{{3,24}}ing\b)"
+    r"|reportedto(?:\b|(?=[a-z]))"
 )
 _OTHER_RULES = _rules(
     ("condition not assigned to the loaded structure", _CONDITION),
@@ -596,15 +614,16 @@ _OTHER_RULES = _rules(
     ("predicted or simulated", r"\b(?:predict\w*|simulat\w*|docked|docking|modell?ed|homology\s+model\w*|trajector\w+|MD|in\s+silico|AlphaFold\w*|on\s+average|averaged?|mean)\b"),
     (
         "another structure or state",
-        rf"\b(?:(?:[A-Z]\d{{2,4}}[A-Z])?mutants?\b"
+        rf"\b(?:(?:(?:the|an?)?(?:[A-Z]\d{{1,4}}[A-Z])?)?mutants?\b"
         rf"|(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:the|an?)?(?:unliganded|unbound)(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
         rf"|(?:homolog\w*|ortholog\w*|paralog\w*)\b"
         rf"|(?:{_PRIOR_LEAD})?previous(?:ly)?(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
         rf"|(?:{_PRIOR_LEAD})?earlier(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
         rf"|{_PRIOR_OR_OTHER_WORK}\b"
         rf"|{_EXTERNAL_REPORT}"
         r"|(?:unlike|contrast|analogous|equivalent|corresponding|counterparts?)\b)"
-        r"|\(\s?(?:19|20)\d\d[a-z]?\s?\)\s?(?:also\s?)?reported\b",
+        rf"|(?:\(\s?{_CITE_YEAR}\s?\)|\[\s?\d{{1,3}}(?:\s?[,;\-\u2010-\u2015]\s?\d{{1,3}})*\s?\])\s?{_REPORT_AUX_ADV}report(?:s|ed)?(?:\b|(?=[a-z]))",
     ),
     ("comparison", r"\b(?:compar(?:e|ed|ing|ison|able)|versus|vs|relative\s+to|than|respectively)\b"),
 )

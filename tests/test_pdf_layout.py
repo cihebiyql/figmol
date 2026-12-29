@@ -1852,6 +1852,10 @@ def test_r3_p1_horizontal_large_bt_stream_and_dense_scripts_linear_time():
         ("Herein|{verb}|structure shows that {left} forms a {bond} with {right}", "observed"),
         ("The|{verb}|complex reveals a {bond} between {left} and {right}", "observed"),
         ("As|{verb}|here, {left} forms a {bond} with {right}", "observed"),
+        ("As|{verb}|in|the|present|complex, {left} forms a {bond} with {right}", "observed"),
+        ("As|{verb}|in|our|crystal|structure, {left} forms a {bond} with {right}", "observed"),
+        ("As|{verb}|for|this|complex, {left} forms a {bond} with {right}", "observed"),
+        ("As|{verb}|in|the|Results, {left} forms a {bond} with {right}", "observed"),
     ],
 )
 def test_pdf_present_study_reported_parity_with_spaced_and_word_control(
@@ -1874,7 +1878,7 @@ def test_pdf_present_study_reported_parity_with_spaced_and_word_control(
         ctl_raw = ctl_parts[0] + "".join(g + p for g, p in zip(gaps, ctl_parts[1:], strict=True))
         rep_sentence = rep_raw.replace("|", "")
         ctl_sentence = ctl_raw.replace("|", "")
-        rep_words = rep_raw.replace("|", ") -120 (")
+        rep_words = rep_raw.replace("(", r"\(").replace(")", r"\)").replace("|", ") -120 (")
         pdf = _build_pdf([
             b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
             + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({rep_words})] TJ ET".encode("ascii")
@@ -1918,6 +1922,25 @@ def test_pdf_present_study_reported_parity_with_spaced_and_word_control(
         ("We|reported|no|{bond} between {left} and {right}", "negation"),
         ("We|reported|no|evidence|that|{left} forms a {bond} with {right}", "negation"),
         ("We|reported|insufficient|evidence|that|{left} forms a {bond} with {right}", "other"),
+        ("Smith et al. [12] reported|that|{left} forms a {bond} with {right}", "other"),
+        ("A {bond} between {left} and {right} was reported|by|the|authors", "other"),
+        ("A {bond} between {left} and {right} was reported|by|another|group", "other"),
+        ("A {bond} between {left} and {right} was reported (Smith et|al., 2021)", "other"),
+        ("{left} was|reported|to|form a {bond} with {right}", "other"),
+        ("{left} had|been|reported|to|form a {bond} with {right}", "other"),
+        ("{left} has|also|been|reported|to|form a {bond} with {right}", "other"),
+        ("{left} was|reported|as|forming a {bond} with {right}", "other"),
+        ("A {bond} between {left} and {right} was|never|reported", "negation"),
+        ("A {bond} between {left} and {right} has|never|been reported", "negation"),
+        ("The {bond} between {left} and {right} has|been|unreported", "negation"),
+        ("A {bond} between {left} and {right} was reported|in|our|previous|work", "other"),
+        ("A {bond} between {left} and {right} was reported in our|prior study", "other"),
+        ("A {bond} between {left} and {right} was reported in our|earlier work", "other"),
+        ("The|literature-reported {bond} between {left} and {right} is conserved", "other"),
+        ("In the|mutant, we reported a {bond} between {left} and {right}", "other"),
+        ("In the|T790M|mutant, we reported a {bond} between {left} and {right}", "other"),
+        ("In the R9Q|mutant, we reported a {bond} between {left} and {right}", "other"),
+        ("In the|unliganded|structure, we reported a {bond} between {left} and {right}", "other"),
     ],
 )
 def test_pdf_glued_prior_external_negated_reported_never_confirm(
@@ -1935,7 +1958,7 @@ def test_pdf_glued_prior_external_negated_reported_never_confirm(
     for gaps in product((" ", "|"), repeat=len(parts) - 1):
         raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
         sentence = raw.replace("|", "")
-        words = raw.replace("|", ") -120 (")
+        words = raw.replace("(", r"\(").replace(")", r"\)").replace("|", ") -120 (")
         pdf = _build_pdf([
             b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
             + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")

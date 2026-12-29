@@ -243,6 +243,21 @@ def test_real_pair1_6bur_present_study_reported_vs_prior_4nq3(pair1_engine: Stud
             "claim",
         ),
         (
+            "As reported in the present complex, Gly348 forms a 2.70 angstrom hydrogen bond with the substrate BR8.",
+            "confirmed",
+            "claim",
+        ),
+        (
+            "As reported in the present complex, Gly348 forms a 3.90 angstrom hydrogen bond with the substrate BR8.",
+            "distance_mismatch",
+            "claim",
+        ),
+        (
+            "Seffernick et al. [12] reported a 2.70 angstrom hydrogen bond between Gly348 and the substrate BR8.",
+            "not_checked",
+            "other",
+        ),
+        (
             "As previously reported in PDB 4NQ3, Gly348 forms a 2.70 angstrom hydrogen bond with the substrate BR8.",
             "not_checked",
             "other",
