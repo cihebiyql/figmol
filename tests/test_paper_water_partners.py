@@ -301,3 +301,19 @@ def test_water_label_cannot_hide_an_actual_length(egfr: StudioEngine):
     card, _ = _both_inputs(egfr, text, "Met769")
     assert card["verdict"] == "not_checked" and not card["matched_contacts"]
     assert any("43.5" in item for item in card["unread_quantities"])
+
+
+@pytest.mark.parametrize("distance", [d for d, _ in TIERS])
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "mediated", "shared", "bridged"])
+@pytest.mark.parametrize("order", [
+    "A hydrogen bond between erlotinib and Met769 was {verb} by a water molecule",
+    "A hydrogen bond with Met769 and erlotinib was {verb} by a water molecule",
+])
+def test_passive_water_agent_stability_verbs_never_confirm_direct_hbond(
+    egfr: StudioEngine, order: str, verb: str, distance: str,
+):
+    card, summary = _both_inputs(egfr, order.format(verb=verb) + distance + ".", "Met769")
+    assert card["verdict"] == "not_checked"
+    assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+    for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
+        assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}

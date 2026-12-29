@@ -327,20 +327,27 @@ def _bond_action_pattern(*, plural: bool = False) -> str:
         singular = verb + ("es" if verb.endswith("sh") else "s")
         past = _IRREGULAR_PAST.get(verb, verb.removesuffix("e") + "ed")
         forms.extend((verb, past) if plural else (verb, singular, past))
-    return "(?:" + "|".join(forms) + ")"
+    # Longest first so glued checks never stop on a base-verb prefix (e.g. "form" inside "formed").
+    return "(?:" + "|".join(sorted(dict.fromkeys(forms), key=len, reverse=True)) + ")"
 
 
 _BOND_ACTION = _bond_action_pattern()
-_BOND_PROGRESSIVE = "(?:" + "|".join(verb.removesuffix("e") + "ing" for verb in _CONTACT_VERBS) + ")"
+_BOND_PROGRESSIVE = "(?:" + "|".join(sorted((verb.removesuffix("e") + "ing" for verb in _CONTACT_VERBS), key=len, reverse=True)) + ")"
 _PAST_PARTICIPLE = (
     "(?:"
     + "|".join(
-        [
-            "shown",
-            *(_IRREGULAR_PAST.get(verb, verb.removesuffix("e") + "ed") for verb in _CONTACT_VERBS),
-            "engaged",
-            "participated",
-        ]
+        sorted(
+            dict.fromkeys(
+                [
+                    "shown",
+                    *(_IRREGULAR_PAST.get(verb, verb.removesuffix("e") + "ed") for verb in _CONTACT_VERBS),
+                    "engaged",
+                    "participated",
+                ]
+            ),
+            key=len,
+            reverse=True,
+        )
     )
     + ")"
 )
@@ -356,32 +363,40 @@ _SUBJECT_HBOND_VERB = r"(?:(?:is|are|was|were)\s+(?:directly\s+)?)?(?:hydrogen[-
 # Keep passive "is/was + past participle" out so "the ligand is retained in the pocket" never
 # turns an unrelated residue into its contact partner.
 CONTACT_SUBJECT_VERB = (
-    rf"(?:(?:has|have|had)\s+{_SUBJECT_ADV}{_PAST_PARTICIPLE}"
-    rf"|(?:is|are|was|were|(?:has|have|had)\s+been)\s+{_SUBJECT_ADV}{_SUBJECT_PROGRESSIVE}"
-    rf"|(?:does|did)\s+{_SUBJECT_ADV}{_SUBJECT_BASE_VERB}"
+    rf"(?:(?:has|have|had)\s?{_SUBJECT_ADV}{_PAST_PARTICIPLE}"
+    rf"|(?:is|are|was|were|(?:has|have|had)\s?been)\s?{_SUBJECT_ADV}{_SUBJECT_PROGRESSIVE}"
+    rf"|(?:does|did)\s?{_SUBJECT_ADV}{_SUBJECT_BASE_VERB}"
     rf"|{_SUBJECT_SIMPLE_VERB}|{_SUBJECT_PROGRESSIVE}|{_SUBJECT_HBOND_VERB})"
     r"(?:\b|(?=(?:an?|the)(?:\b|water|hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|bridging)|water|hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|bridging))"
 )
 # Verbs/auxiliaries that may glue directly onto a preceding residue or ligand in PDF text.
 # Exclude bare "bound" and "binding" so modifiers like "ligandbinding site" stay intact.
 _GLUED_TAIL_ACTION = "(?:" + "|".join(
-    form for verb in _CONTACT_VERBS for form in (
-        verb,
-        verb + ("es" if verb.endswith("sh") else "s"),
-        _IRREGULAR_PAST.get(verb, verb.removesuffix("e") + "ed"),
-        verb.removesuffix("e") + "ing",
+    sorted(
+        dict.fromkeys(
+            form
+            for verb in _CONTACT_VERBS
+            for form in (
+                verb,
+                verb + ("es" if verb.endswith("sh") else "s"),
+                _IRREGULAR_PAST.get(verb, verb.removesuffix("e") + "ed"),
+                verb.removesuffix("e") + "ing",
+            )
+            if form not in {"bound", "binding"}
+        ),
+        key=len,
+        reverse=True,
     )
-    if form not in {"bound", "binding"}
 ) + ")"
 _GLUED_ENDPOINT_TAIL = (
     rf"(?:{_GLUED_TAIL_ACTION}|engages?|engaged|participates?|participated"
     r"|and|was|were|is|are|has|have|had|did|does|do|failed|fails|failing"
-    r"|cannot|can|could|would|should|might|must|will|shall|never|not|lacks|lacked|lost|also|still|directly)"
+    r"|cannot|can|could|would|should|might|must|will|shall|never|not|lacks|lacked|lost|each|both|also|still|directly)"
 )
 _GLUED_TAIL_FOLLOW = (
-    rf"(?:\b|(?=(?:an?|the|no|not|to|with|from|by|in|at)\b"
-    rf"|(?:an?|the)?(?:water|hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|bridging)"
-    rf"|not|never|nowater|no|to|absent|previously|earlier|reported|{_GLUED_TAIL_ACTION}|(?-i:[A-Z][a-z]{{2}}[-‐‑ ]?\d)))"
+    rf"(?:\b|(?=(?:an?|the|its|this|that|their|no|not|to|with|from|by|in|at)\b"
+    rf"|(?:an?|the|its|this|that|their)?(?:water|hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|bridging|contact|interaction|bond|bridge)"
+    rf"|not|never|nowater|no|to|been|absent|previously|earlier|reported|{_GLUED_TAIL_ACTION}|(?-i:[A-Z][a-z]{{2}}[-‐‑ ]?\d)))"
 )
 
 _VALIDATION_NOUN = r"(?:confirmation|verification|validation|proof|evidence)"
@@ -449,7 +464,7 @@ _VALIDATION_EDGES_RE = re.compile(
     re.IGNORECASE,
 )
 _RESIDUE_RIGHT_GLUE_RE = re.compile(
-    rf"(?P<res>(?:[A-Z]:)?[A-Z][a-z]{{2}}[-‐‑ ]?\d{{1,4}})(?P<tail>(?:{_GLUED_ENDPOINT_TAIL}{_GLUED_TAIL_FOLLOW}|and(?=[a-z])))",
+    rf"(?P<res>(?:[A-Z]:)?[A-Z][a-z]{{2}}[-‐‑ ]?\d{{1,4}}[A-Z]?)(?P<tail>(?:{_GLUED_ENDPOINT_TAIL}{_GLUED_TAIL_FOLLOW}|and(?=[a-z])))",
 )
 
 
@@ -595,7 +610,8 @@ _NEGATION_RULES = _rules(
         "glued words",
         r"\b(?:(?:also|still|yet)?not(?:form|mak|establish|participat|engag|interact|show|exhibit|display|mediat|maintain|retain|preserv|sustain|keep|kept|shar|donat|accept|bind|bound|contact|involved|observed|detected|present|seen|report(?:s|ed|ing)?)"
         rf"|no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer|water{_HYPHEN}?(?:bridge|mediated)|bridging\s?water)|without\w+|(?:{_REPORT_SUBJECT}|it|{_AUX}|(?:has|have|had)\s?been)?never(?!theless)\w+"
-        r"|fail(?:s|ed|ing)?to|unableto|absenceof|(?:is|are|was|were|remains?)absent|lackof|lacksa|devoidof|lossof)",
+        rf"|fail(?:s|ed|ing)?to|unableto|absenceof|(?:is|are|was|were|remains?)absent|lackof|lacksa|devoidof|lossof"
+        rf"|lost(?:the|an?|its|this|that|all|water|hydrogen|h{_HYPHEN}bond|salt|contact|interaction)|(?:is|are|was|were|been)lost)",
     ),
     ("lacks", r"\black(?:s|ed|ing)?\b"),
     ("lost", r"\blos(?:t|s|es|ing|e)\b|\babolish\w*|\babrogat\w*|\bdisrupt\w*|\beliminat\w*|\bprevent\w*|\bpreclud\w*|\bremov(?:e|es|ed|al|ing)\b|\bbroken\b|\bbreaks?\b|\bbreaking\b|\bprohibit\w*|\bimpair\w*|\bimpossible\b"),
@@ -690,9 +706,9 @@ _OTHER_RULES = _rules(
     ("predicted or simulated", r"\b(?:predict\w*|simulat\w*|docked|docking|modell?ed|homology\s+model\w*|trajector\w+|MD|in\s+silico|AlphaFold\w*|on\s+average|averaged?|mean)\b"),
     (
         "another structure or state",
-        rf"\b(?:(?:(?:the|an?)?(?:[A-Z]\d{{1,4}}[A-Z])?)?mutants?\b"
-        rf"|(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
-        rf"|(?:the|an?)?(?:unliganded|unbound)(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"\b(?:(?:(?:in\s?)?(?:the|an?)?(?:[A-Z]\d{{1,4}}[A-Z])?)?mutants?(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:in\s?)?(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:in\s?)?(?:the|an?)?(?:unliganded|unbound)(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
         rf"|(?:homolog\w*|ortholog\w*|paralog\w*)\b"
         rf"|(?:{_PRIOR_LEAD})?previous(?:ly)?(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
         rf"|(?:{_PRIOR_LEAD})?earlier(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
@@ -846,7 +862,8 @@ _MODIFIES_ENDPOINT_RE = re.compile(
     r"\s*[-\u2010-\u2015\u2212]\s*(?:bound|[a-z]+(?:ed|ing))\b"
     r"|\s+(?:bound|associated|coordinated|linked|stabili[sz]ed|complexed)\s+"
     r"(?:(?!(?:to|in|by|near|with|at|on)\b)[\w-]+\s+){0,2}"
-    r"(?:water|solvent|protein|peptide|cofactor|residue|ion|atom|oxygen|nitrogen|molecule|side\s+chain)s?\b",
+    r"(?:water|solvent|protein|peptide|cofactor|residue|ion|atom|oxygen|nitrogen|molecule|side\s+chain"
+    r"|state|complex(?:es)?|form|conformation|structure|enzyme|kinase|receptor|domain)s?\b",
     re.IGNORECASE,
 )
 _SITE_BEFORE = re.compile(
@@ -858,8 +875,8 @@ _EXCLUSIVE_WITH = re.compile(r"\b(?:only|solely|exclusively|strictly)\s+with\b",
 # The preposition alone is not sufficient. Require the argument slot of the
 # contact itself, so "with water next to X" cannot turn X into its endpoint.
 _CONTACT_ARGUMENT = rf"(?:\b{_CONTACT_WORD}|{_WATER_BRIDGE_WORD}|hydrogen[-\u2010-\u2015\u2212 ]?bond\w*|h[-\u2010-\u2015\u2212]?bond\w*)(?:\s+{_PASSIVE_PARTICIPLE})?(?:\s*\([^()]*\))?\s*"
-_WATER_NOUN = r"(?:(?:the|an?|one|bound|ordered|structural|conserved|bridging|crystallographic)\s+){0,3}waters?\b(?![-\u2010-\u2015\u2212 ]?(?:bridge|mediated))"
-_WATER_OBJECT_RE = re.compile(rf"(?:{_CONTACT_ARGUMENT}(?:with|to|from|between)|\bby)\s+{_WATER_NOUN}", re.IGNORECASE)
+_WATER_NOUN = r"(?:(?:the|an?|one|bound|ordered|structural|conserved|bridging|crystallographic)\s*){0,3}waters?\b(?![-\u2010-\u2015\u2212 ]?(?:bridge|mediated))"
+_WATER_OBJECT_RE = re.compile(rf"(?:{_CONTACT_ARGUMENT}(?:with|to|from|between)|\bby)\s*{_WATER_NOUN}", re.IGNORECASE)
 _CHEMICAL_PART = r"(?:group|atom|substituent|nitrogen|oxygen|carbonyl|amide)\s+of"
 _LIGAND_OBJECT_RE = re.compile(
     rf"(?:{_CONTACT_ARGUMENT}(?:(?:only|solely|exclusively|strictly)\s+)?(?:with|to|from|of|by)"
@@ -937,14 +954,15 @@ def _ligand_mention_view(text: str, pattern: re.Pattern[str]) -> str:
 
 
 def _unstick_ligand_tail_for_scope(text: str, pattern: re.Pattern[str] | None) -> str:
-    """Insert a boundary after a glued ligand subject for negation/other classification only."""
+    """Insert boundaries around glued ligand mentions for negation/other classification only."""
     if pattern is None:
         return text
     pair = _ligand_edge_regexes(pattern.pattern)
     if pair is None:
         return text
-    _, right_re = pair
-    return right_re.sub(r"\g<lig> \g<right>", text)
+    left_re, right_re = pair
+    unstuck = left_re.sub(r"\g<left> ", text)
+    return right_re.sub(r"\g<lig> \g<right>", unstuck)
 
 
 def ligand_mentions(text: str, pattern: re.Pattern[str]) -> list[re.Match[str]]:
@@ -980,7 +998,16 @@ def can_head_contact(text: str, start: int, end: int) -> bool:
     return bool(_NAMED_REFERENT_RE.search(text, 0, start) and re.match(r",?\s+(?:which|that)\s+", text[end:], re.IGNORECASE))
 
 
-_WATER_NAME = r"\b(?:(?:water|solvent)\s+(?:molecules?|oxygen)|waters?(?![-\u2010-\u2015\u2212 ]?(?:bridge|mediated)))\b"
+_WATER_ACTION = rf"(?:{_BOND_ACTION}|bridges?|bridged)"
+_WATER_PROGRESSIVE = rf"(?:{_BOND_PROGRESSIVE}|bridging)"
+_GLUED_WATER_VERB_END = (
+    r"(?:\b|(?=(?:an?|the)\b|(?:an?|the)?(?:hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|water|polar|direct|single"
+    r"|separate|strong|short|intermolecular|hinge|backbone|contact|interaction|bond|bridge)))"
+)
+_WATER_NAME = (
+    rf"\b(?:(?:water|solvent)\s*(?:molecules?|oxygen)(?:\b|(?={_WATER_ACTION}|{_WATER_PROGRESSIVE}))"
+    rf"|waters?(?![-\u2010-\u2015\u2212 ]?(?:bridge|mediated))(?:\b|(?={_WATER_ACTION}|{_WATER_PROGRESSIVE})))"
+)
 # A site ID modifies the water noun on either side of a bond.
 # Require the complete ID so a quoted length in parentheses stays a measurement.
 _WATER_SITE = r"(?:(?:W(?:AT)?|HOH|H2O|OW?)[- ]?\d+|(?:WAT|HOH)[- ]?[A-Z])"
@@ -988,26 +1015,36 @@ _WATER_ID = rf"(?:\s*\(\s*{_WATER_SITE}\s*\)|\s*\[\s*{_WATER_SITE}\s*\]|\s+{_WAT
 _WATER_HEAD = rf"{_WATER_NAME}(?:{_WATER_ID})?"
 _OTHER_HEAD_RE = re.compile(rf"{_WATER_HEAD}[^,;]*$", re.IGNORECASE)
 _WATER_CONTEXT_RE = re.compile(r"\b(?:in|within|around|with|to|by|of)\s+(?:(?:the|an?|bound|ordered|conserved)\s+)*$", re.IGNORECASE)
-_BOND_VERB = rf"{_ADVERBS}\s+(?:{_BOND_ACTION}|(?:(?:is|are|was|were)\s+)?(?:hydrogen[- ]?|h-?)bond\w*)\b"
+_BOND_VERB = (
+    rf"(?:{_ADVERBS}\s+|\s?)(?:{_WATER_ACTION}"
+    rf"|(?:(?:is|are|was|were)\s+)?(?:hydrogen[-\u2010-\u2015\u2212 ]?|h[-\u2010-\u2015\u2212]?)bond\w*){_GLUED_WATER_VERB_END}"
+)
 _WATER_ASIDE_RE = re.compile(rf"({_WATER_HEAD})\s*,[^,;]+,(?=[^,;]*$)", re.IGNORECASE)
 _WATER_CLAUSE_RE = re.compile(rf"{_WATER_HEAD}\s+(?:is|are|was|were)\s+[^,;]+\band\s+(?:the\s+)?$", re.IGNORECASE)
 # Keep modifiers inside the water noun phrase, without crossing a new argument.
-_WATER_PHRASE = rf"(?:(?!(?:and|or|with|by|in|of|to|from|near)\b)[\w-]+\s+){{0,4}}?{_WATER_HEAD}"
+_WATER_PHRASE = (
+    rf"(?:(?!(?:and|or|with|by|in|of|to|from|near)\b)"
+    rf"(?:(?:the|an?|same|this|that|nearby|ordered|conserved|bound|bridging|single)\s*|[\w-]+\s+)){{0,4}}?{_WATER_HEAD}"
+)
 # A pair can be "sharing" a contact or have "formed and maintained" it.
 # Only join verbs with the same subject, never cross another argument.
 _WATER_PREDICATE = (
-    rf"{_WATER_HEAD}(?:\s+W\d+)?,?(?:(?:\s+(?:has|have|had))?{_BOND_VERB}"
-    rf"|\s+(?:is|are|was|were|(?:has|have|had)\s+been){_ADVERBS}\s+{_BOND_PROGRESSIVE}\b)"
+    rf"{_WATER_HEAD}(?:\s*{_WATER_SITE})?,?(?:(?:\s*(?:has|have|had))?{_BOND_VERB}"
+    rf"|\s*(?:is|are|was|were|(?:has|have|had)\s*been){_ADVERBS}\s*{_WATER_PROGRESSIVE}{_GLUED_WATER_VERB_END})"
 )
-_PAIR_ACTION = rf"(?:{_BOND_ACTION}|{_BOND_PROGRESSIVE})"
-_PAIR_PREDICATE = rf"(?:(?:observed|found|shown|continue[ds]?)\s+to\s+{_CONTACT_VERB}|{_PAIR_ACTION}(?:\s+and\s+(?:then\s+)?{_PAIR_ACTION})?|linked\s+by)"
+_PAIR_ACTION = rf"(?:{_WATER_ACTION}|{_WATER_PROGRESSIVE})"
+_PAIR_PREDICATE = rf"(?:(?:observed|found|shown|continue[ds]?)\s+to\s+(?:{_CONTACT_VERB}|bridge)|{_PAIR_ACTION}(?:\s+and\s+(?:then\s+)?{_PAIR_ACTION})?|linked\s+by)"
 _BOND_MODIFIERS = r"(?:(?!(?:and|or|but|with|by|in|of|to|from|between)\b)[\w\u2010-\u2015-]+\s+)*?"
+_WATER_AUX = (
+    rf"(?:(?:is|are|was|were|has|have|had|been|each|both|also|still|now)"
+    rf"(?:\s+|(?={_PASSIVE_PARTICIPLE}|bridged|{_PAIR_ACTION}))|\w+ly\s+)*"
+)
 _WATER_AFTER_PAIR_RE = re.compile(
     rf"\s*(?:,(?:[^,;]+,)?\s*)?(?:(?:(?:the|an?|ordered|conserved)\s+)*{_WATER_PREDICATE}"
-    rf"|(?P<aux>(?:(?:is|are|was|were|has|have|had|been|each|both|also|still|now|\w+ly)\s+)*)"
-    rf"(?:(?:formed|made|donated|accepted)\s+by|(?:{_PAIR_PREDICATE}\s+(?P<modifiers>{_BOND_MODIFIERS}))?"
+    rf"|(?P<aux>{_WATER_AUX})"
+    rf"(?:(?:{_PASSIVE_PARTICIPLE}|bridged)\s*by|(?:{_PAIR_PREDICATE}{_GLUED_WATER_VERB_END}\s*(?P<modifiers>{_BOND_MODIFIERS}))?"
     rf"(?P<contact>{_CONTACT_ARGUMENT})(?P<link>with|to|from))"
-    rf"\s+{_WATER_PHRASE})",
+    rf"\s*{_WATER_PHRASE})",
     re.IGNORECASE,
 )
 # A water object may itself have modifiers. Only a separate state or

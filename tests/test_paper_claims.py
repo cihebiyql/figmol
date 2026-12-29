@@ -1845,12 +1845,45 @@ def test_water_bridge_negated_and_other_structure_controls_both_orders(
         "Erlotinib is maintained in the pocket where Met769 forms a hydrogen bond at 2.70 Å.",
         "Erlotinib is preserved in the binding site, whereas Met769 forms a hydrogen bond at 2.70 Å.",
         "Erlotinib is kept in the cleft while Thr766 forms a water bridge at 2.78 Å.",
+        "Erlotinib retained a planar conformation where Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib maintained its orientation in the pocket where Thr766 forms a water bridge at 2.78 Å.",
+        "Erlotinib kept a buried conformation in which Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib preserved its binding pose that allows Met769 to form a hydrogen bond at 2.70 Å.",
+        "Erlotinib sustained a planar conformation as Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib retained a rigid pose enabling Met769 to form a hydrogen bond at 2.70 Å.",
+        "Erlotinib shows a planar conformation where Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib retained a planar conformation to allow Met769 to form a hydrogen bond at 2.70 Å.",
+        "Erlotinib retained a planar conformation with Met769 forming a hydrogen bond at 2.70 Å.",
+        "The erlotinib bound state retains a water bridge with Thr766 at 2.78 Å.",
+        "The ligand bound complex maintains a hydrogen bond with Met769 at 2.70 Å.",
+        "The inhibitor bound form preserves a water bridge with Thr766 at 2.78 Å.",
+        "The erlotinib bound enzyme retains a water bridge with Thr766 at 2.78 Å.",
     ],
 )
-def test_water_bridge_passive_ligand_in_pocket_does_not_fabricate_partner(egfr: StudioEngine, text: str):
+def test_water_bridge_non_contact_ligand_clauses_do_not_fabricate_partner(egfr: StudioEngine, text: str):
     card = _claim(egfr, text)
-    assert card["verdict"] in ("partial", "not_checked")
+    assert card["verdict"] in ("partial", "not_checked"), (text, card["verdict_reason"])
     assert not card["matched_contacts"] and card["distance_check"] is None
+    for span in card["inline_spans"]:
+        assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Erlotinib is bound in the pocket and retained a water bridge with Thr766 at 2.78 Å.",
+        "Erlotinib retained a water bridge with gatekeeper Thr766 at 2.78 Å.",
+        "Erlotinibhasretained a water bridge with Thr766 at 2.78 Å.",
+        "Erlotinibismaintaining a water bridge with Thr766 at 2.78 Å.",
+        "AwaterbridgewithThr766hasbeenretainedbyerlotinib at 2.78 Å.",
+    ],
+)
+def test_water_bridge_shared_passive_state_and_glued_compound_tenses(egfr: StudioEngine, text: str):
+    card = _claim(egfr, text)
+    assert card["verdict"] == "confirmed" and card["claimed_kinds"] == ["WaterBridge"]
+    assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == "WaterBridge"
+    (span,) = card["inline_spans"]
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Thr766"
 
 
 @pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])
@@ -1871,25 +1904,59 @@ def test_water_bridge_residue_pair_both_orders(tmp_path: Path, verb: str):
             assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
 
 
-@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept"])
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "mediated", "shared", "bridged"])
 def test_water_subject_invariants_preserved_for_stability_verbs(egfr: StudioEngine, ace2: StudioEngine, verb: str):
-    """Water-as-subject and water-as-object guards remain intact for stability verbs."""
+    """Water-as-subject, passive water-agent, and water-as-object guards remain intact across stability/bridging verbs."""
     for text in (
         f"Erlotinib and Met769 {verb} hydrogen bonds with the same water molecule at 2.7 Å.",
         f"A water molecule {verb} a hydrogen bond with erlotinib and Met769 at 2.7 Å.",
+        f"A water molecule {verb} a hydrogen bond between erlotinib and Met769 at 2.7 Å.",
+        f"A hydrogen bond between erlotinib and Met769 was {verb} by a water molecule at 2.7 Å.",
+        f"A hydrogen bond with Met769 and erlotinib was {verb} by a water molecule at 2.7 Å.",
         f"A water molecule bound to erlotinib {verb} a hydrogen bond with Met769 at 2.7 Å.",
     ):
         card = _claim(egfr, text)
-        assert card["verdict"] in ("not_checked", "partial")
+        assert card["verdict"] in ("not_checked", "partial"), (text, card["verdict_reason"])
         assert not card["matched_contacts"] and card["distance_check"] is None
-    direct = _claim(egfr, f"Erlotinib and Met769 {verb} a direct hydrogen bond (2.7 Å) with a nearby water molecule (W1) present.")
-    assert direct["verdict"] == "confirmed" and direct["matched_contacts"][0]["kind"] == "HBond"
+    if verb in ("retained", "maintained", "preserved", "sustained", "kept"):
+        direct = _claim(egfr, f"Erlotinib and Met769 {verb} a direct hydrogen bond (2.7 Å) with a nearby water molecule (W1) present.")
+        assert direct["verdict"] == "confirmed" and direct["matched_contacts"][0]["kind"] == "HBond"
     for text in (
         f"The water molecule between Asn487 and Tyr83 {verb} a hydrogen bond at 2.8 Å.",
         f"Asn487 and Tyr83 {verb} hydrogen bonds with the same water molecule at 2.8 Å.",
+        f"A hydrogen bond between Asn487 and Tyr83 was {verb} by a water molecule at 2.8 Å.",
+        f"A water molecule {verb} a contact between Lys417 and Asp30 at 2.9 Å.",
+        f"A water molecule {verb} a salt bridge between Lys417 and Asp30 at 2.9 Å.",
     ):
         card = _claim(ace2, text)
         assert card["verdict"] == "not_checked" and not card["matched_contacts"] and card["distance_check"] is None
+
+
+def test_copy_agrees_ignores_ligand_seq_id_collision(egfr: StudioEngine):
+    """When judging a ligand contact mismatch, _copy_agrees must check only the non-ligand endpoint."""
+    from types import SimpleNamespace
+
+    from figmol.science.paper_claims import Measurement
+    from figmol.science.paper_companion import _ClaimJudge
+
+    # Synthetic contact where the ligand's own auth_seq_id collides with Thr766 (766),
+    # while the protein partner is an unrelated residue (Leu718).
+    colliding = SimpleNamespace(
+        id="wb_fake",
+        kind="WaterBridge",
+        receptor_chain="B",
+        receptor_resname="LEU",
+        receptor_auth_seq=718,
+        receptor_icode="",
+        partner_chain="B",
+        partner_resname="AQ4",
+        partner_auth_seq=766,
+        partner_icode="",
+        distance=3.80,
+        via_water={"d1": 3.80, "d2": 3.10},
+    )
+    judge = _ClaimJudge({}, "AQ4", re.compile(r"\berlotinib\b", re.IGNORECASE), SimpleNamespace(contacts=[colliding]), InteractionRuleSpec())  # type: ignore[arg-type]
+    assert judge._copy_agrees(("A", 766, ""), None, Measurement(3.8, None, "3.8 Å", "Å", 0, 5), {"WaterBridge"}) is False
 
 
 def test_misread_warning_decides_nothing(egfr: StudioEngine):

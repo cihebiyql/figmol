@@ -2050,16 +2050,35 @@ def test_pdf_water_bridge_verbs_both_orders_spaced_and_glued(
         ("The|water|bridge|between|erlotinib|and|Thr766|is|absent", "negation", "not_checked"),
         ("A|water|bridge|with|Thr766|was|not|retained|by|erlotinib", "negation", "not_checked"),
         ("Thr766|did|not|preserve|a|water|bridge|with|erlotinib", "negation", "not_checked"),
+        ("The|inhibitor|did|not|retain|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("The|inhibitor|failed|to|maintain|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("The|inhibitor|never|retained|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("The|inhibitor|has|not|retained|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("Erlotinib|lost|the|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("The|inhibitor|lost|its|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("Thr766 retained a water bridge with erlotinib, although the|inhibitor|lacks|a direct bond", "negation", "not_checked"),
         ("In a|prior|structure, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
         ("As|previously|reported, erlotinib|maintained|a|water|bridge|with|Thr766", "other", "not_checked"),
-        ("In the|T790M|mutant, erlotinib|sustained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("In|the|T790M|mutant, erlotinib|sustained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("In|the|mutant|complex, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("In|the|apo|form, Thr766|retained|a|water|bridge|with|erlotinib", "other", "not_checked"),
+        ("In|the|unliganded|state, Thr766|retained|a|water|bridge|with|erlotinib", "other", "not_checked"),
         ("In|another|complex, Thr766|preserved|a|water|bridge|with|erlotinib", "other", "not_checked"),
         # Water-bridge wording on direct-HBond-only Met769 must stay partial (WaterBridge), never confirm as HBond.
         ("Erlotinib|maintained|a|water-mediated|hydrogen|bond|with|Met769", "claim", "partial"),
         ("Met769|retained|a|water|bridge|with|erlotinib", "claim", "partial"),
-        # Water-as-subject / water-as-object guards remain intact across stability verbs in PDF extraction.
-        ("Erlotinib and Met769 preserved hydrogen bonds with the same water molecule", "claim", "not_checked"),
-        ("A water molecule sustained a hydrogen bond with erlotinib and Met769", "claim", "not_checked"),
+        # Non-contact ligand clauses must never fabricate a ligand partner across subordinate clauses.
+        ("Erlotinib retained a planar conformation where Met769 forms a hydrogen bond", "claim", "partial"),
+        ("The erlotinib bound state retains a water bridge with Thr766", "claim", "partial"),
+        # Water-as-subject, passive water-agent, and water-as-object guards remain intact across glued TJ seams.
+        ("Erlotinib|and|Met769|retained|hydrogen bonds with the same water molecule", "claim", "not_checked"),
+        ("Erlotinib and Met769 preserved|hydrogen bonds with the same water molecule", "claim", "not_checked"),
+        ("Erlotinib and Met769 sustained hydrogen bonds with|the same water molecule", "claim", "not_checked"),
+        ("Water W101|retained|a hydrogen bond between erlotinib and Met769", "claim", "not_checked"),
+        ("A water molecule|mediated|a hydrogen bond between erlotinib and Met769", "claim", "not_checked"),
+        ("A water molecule|bridged|a hydrogen bond between erlotinib and Met769", "claim", "not_checked"),
+        ("A hydrogen bond between erlotinib and Met769 was|retained|by|a water molecule", "claim", "not_checked"),
+        ("A hydrogen bond between erlotinib and Met769 was|mediated|by|a water molecule", "claim", "not_checked"),
     ],
 )
 def test_pdf_glued_water_bridge_negated_other_and_direct_bond_controls(
@@ -2091,7 +2110,40 @@ def test_pdf_glued_water_bridge_negated_other_and_direct_bond_controls(
             assert not card["matched_contacts"]
             if expected_class != "claim":
                 assert not card["claimed_distances"] and not card["claimed_uncertainties"]
-        else:
+        elif "water" in template.lower() and "planar" not in template.lower():
             assert card["claimed_kinds"] == ["WaterBridge"]
+        for span in card["inline_spans"]:
+            assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "A water molecule|mediated|a contact between Lys417 and Asp30 at 2.90 angstrom.",
+        "A water molecule|bridged|a salt bridge between Lys417 and Asp30 at 2.90 angstrom.",
+        "A hydrogen bond between Asn487 and Tyr83 was|maintained|by|a water molecule at 2.80 angstrom.",
+        "Asn487 and Tyr83 retained|hydrogen bonds with the same water molecule at 2.80 angstrom.",
+        "Asn487 and Tyr83 retained hydrogen bonds with|the same water molecule at 2.80 angstrom.",
+    ],
+)
+def test_pdf_glued_water_guards_residue_pair_6m0j(tmp_path: Path, template: str):
+    """PDF-glued water-subject, passive water-agent, and water-object sentences must never confirm direct PPI contacts."""
+    engine = StudioEngine(cache_dir=tmp_path)
+    engine.open_structure(str(BENCH / "6M0J.cif"))
+    parts = template.split("|")
+    for gaps in ((" ",) * (len(parts) - 1), ("|",) * (len(parts) - 1)):
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_pdf = engine.analyze_paper_pdf(pdf)
+        res_txt = engine.analyze_paper_text(sentence)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        (card,) = res_pdf["claims"]
+        assert card["verdict"] == "not_checked" and not card["matched_contacts"] and card["distance_check"] is None
         for span in card["inline_spans"]:
             assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]

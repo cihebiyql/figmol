@@ -1720,7 +1720,7 @@ _WATER_ADJUNCT = (
 )
 _SHARED_SUBJECT_RE = re.compile(
     rf"^,?\s+(?:{_WATER_ADJUNCT},?(?:\s+and)?|binds?\s+and|occup(?:ies|ied|ying)\s+(?:the\s+)?(?:[\w-]+\s+)?(?:site|pocket|cleft|interface)(?:\s+and)?"
-    r"|bound(?:\s+and)?|located|positioned)"
+    r"|(?:(?:is|was)\s+)?bound(?:\s+and)?|located|positioned)"
     rf"(?=\s+(?:also\s+|still\s+|directly\s+)?{CONTACT_SUBJECT_VERB})", re.IGNORECASE,
 )
 _LIGAND_SUBJECT_RE = re.compile(
@@ -1733,10 +1733,27 @@ _COORDINATED_ENDS_RE = re.compile(
     re.IGNORECASE,
 )
 _PARTNER_BREAK_RE = re.compile(
-    r"[;,]|\b(?:yet|but|while|whereas|when|if|unless|once)\b"
+    r"[;,]|\b(?:yet|but|while|whereas|when|where|whereby|if|unless|once|as|that|because|since|so\s+that|in\s+which|enabling|allowing|permitting)\b"
     r"|\band\b(?!\s+(?:its|an?|the)\s+(?:[\w-]+\s+){0,2}(?:bonds?|bridges?|contacts?|interactions?)\b)",
     re.IGNORECASE,
 )
+_LIGAND_TO_RESIDUE_LINK_RE = re.compile(
+    r"(?:(?:with|to|from|against|onto|into|of|by)\s*"
+    r"(?:(?:the|an?|its|bound|conserved|hinge|gatekeeper|catalytic|active[-\u2010-\u2015\u2212 ]site|pocket|backbone"
+    r"|main[-\u2010-\u2015\u2212 ]chain|side[-\u2010-\u2015\u2212 ]chain|residue|amide|carbonyl|hydroxyl|polar|charged"
+    r"|aromatic|adjacent|key|target|receptor|protein|kinase|RBD|ACE2|PD-L1|chain\s+[A-Z])\s+){0,4}(?:(?:the|an?)\s?)?"
+    r"|\b(?:contacts?|contacted|binds?|bound|engages?|engaged)\s+(?:the\s+)?(?:(?:hinge|gatekeeper|residue)\s+){0,2})$",
+    re.IGNORECASE,
+)
+
+
+def _ligand_subject_reaches_residue(gap: str) -> bool:
+    """Require a ligand-first subject predicate to link via a contact rather than an unrelated object."""
+    if is_contact_object(gap, len(gap)):
+        return True
+    if not _LIGAND_TO_RESIDUE_LINK_RE.search(gap):
+        return False
+    return mentions_contact(gap) or bool(re.search(r"\b(?:contacts?|contacted|binds?|bound|engages?|engaged)\b", gap, re.IGNORECASE))
 
 
 def _contact_partner(part: str, mention: re.Match[str], residues: list[Entity], start: int) -> Literal["ligand", "water"] | None:
@@ -1772,7 +1789,9 @@ def _contact_partner(part: str, mention: re.Match[str], residues: list[Entity], 
             return "water" if water_takes_pair(part, first[0], second[1]) else "ligand"
         if _PARTNER_BREAK_RE.search(gap) or names_water_partner(gap):
             continue
-        if is_contact_object(part, mention.start()) or subject:
+        if is_contact_object(part, mention.start()) or (
+            subject and (first != mention.span() or _ligand_subject_reaches_residue(gap))
+        ):
             if shares_object_with_water(part, *second):
                 return "water"
             return "ligand"
@@ -2060,9 +2079,16 @@ class _ClaimJudge:
         for c in self.contacts:
             if kinds and c.kind not in kinds:
                 continue
-            if b is None and self.ligand not in (c.receptor_resname.upper(), c.partner_resname.upper()):
-                continue
-            if seqs <= {e[1:] for e in self._ends(c)}:
+            ends = self._ends(c)
+            if b is None:
+                names = (c.receptor_resname.upper(), c.partner_resname.upper())
+                if self.ligand not in names:
+                    continue
+                non_ligand_seqs = {end[1:] for end, name in zip(ends, names, strict=True) if name != self.ligand}
+                matched = a[1:] in non_ligand_seqs
+            else:
+                matched = seqs <= {e[1:] for e in ends}
+            if matched:
                 tol = _DIST_TOL.get(c.kind, 0.45) + (m.uncertainty_a or 0.0)
                 if any(abs(leg - m.value_a) <= tol for leg in _contact_entry(c)["leg_distances"]):
                     return True
