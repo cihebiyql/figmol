@@ -1719,13 +1719,18 @@ _WATER_ADJUNCT = (
     r"\s+(?:(?:an?|the|ordered|bound|structural)\s+)*water(?:\s+molecule)?"
 )
 _SHARED_SUBJECT_RE = re.compile(
-    rf"^,?\s+(?:{_WATER_ADJUNCT},?(?:\s+and)?|binds?\s+and|occup(?:ies|ied|ying)\s+(?:the\s+)?(?:[\w-]+\s+)?(?:site|pocket|cleft|interface)(?:\s+and)?"
+    rf"^,?\s+(?:{_WATER_ADJUNCT},?(?:\s+and)?|(?:binds?|bound)(?:\s+(?:the\s+)?(?:kinase|enzyme|protein|receptor|target|domain|complex))?\s+and"
+    r"|occup(?:ies|ied|ying)\s+(?:the\s+)?(?:[\w-]+\s+)?(?:site|pocket|cleft|interface)(?:\s+and)?"
     r"|(?:(?:is|was)\s+)?bound(?:\s+and)?|located|positioned)"
     rf"(?=\s+(?:also\s+|still\s+|directly\s+)?{CONTACT_SUBJECT_VERB})", re.IGNORECASE,
 )
+_LIGAND_PART_RE = re.compile(
+    r"\s+(?:in\s+question\s+)?(?:ring|plane|group|atom|oxygen|nitrogen|carbonyl|amide|N\d+|O\d+)\b",
+    re.IGNORECASE,
+)
 _LIGAND_SUBJECT_RE = re.compile(
     rf"(?:\s*(?:in\s+question\s+)?(?:not\s+only\s+)?(?:(?:\w+ly|also|still)\s+){{0,2}}{CONTACT_SUBJECT_VERB}"
-    r"|\s+(?:in\s+question\s+)?(?:ring|plane|group|atom|oxygen|nitrogen|carbonyl|amide|N\d+|O\d+)\b)",
+    rf"|{_LIGAND_PART_RE.pattern})",
     re.IGNORECASE,
 )
 _COORDINATED_ENDS_RE = re.compile(
@@ -1733,27 +1738,50 @@ _COORDINATED_ENDS_RE = re.compile(
     re.IGNORECASE,
 )
 _PARTNER_BREAK_RE = re.compile(
-    r"[;,]|\b(?:yet|but|while|whereas|when|where|whereby|if|unless|once|as|that|because|since|so\s+that|in\s+which|enabling|allowing|permitting)\b"
+    r"[;,]|\b(?:yet|but|while|whereas|when|where|whereby|if|unless|once|that|because|since"
+    r"|although|though|after|before|until|despite|so\s+that|in\s+which|near\s+which|enabling|allowing|permitting)\b"
+    r"|\bas\b(?!\s+(?:an?|the)\s+(?:[\w-]+\s+){0,2}(?:donor|acceptor|partner|bridge|ligand|inhibitor)\b|\s+well\s+as\b)"
     r"|\band\b(?!\s+(?:its|an?|the)\s+(?:[\w-]+\s+){0,2}(?:bonds?|bridges?|contacts?|interactions?)\b)",
     re.IGNORECASE,
 )
-_LIGAND_TO_RESIDUE_LINK_RE = re.compile(
-    r"(?:(?:with|to|from|against|onto|into|of|by)\s*"
-    r"(?:(?:the|an?|its|bound|conserved|hinge|gatekeeper|catalytic|active[-\u2010-\u2015\u2212 ]site|pocket|backbone"
-    r"|main[-\u2010-\u2015\u2212 ]chain|side[-\u2010-\u2015\u2212 ]chain|residue|amide|carbonyl|hydroxyl|polar|charged"
-    r"|aromatic|adjacent|key|target|receptor|protein|kinase|RBD|ACE2|PD-L1|chain\s+[A-Z])\s+){0,4}(?:(?:the|an?)\s?)?"
-    r"|\b(?:contacts?|contacted|binds?|bound|engages?|engaged)\s+(?:the\s+)?(?:(?:hinge|gatekeeper|residue)\s+){0,2})$",
+_NOMINAL_MOD_BLOCKED = (
+    r"(?:and|or|but|yet|while|whereas|when|where|whereby|if|unless|once|although|though"
+    r"|after|before|until|despite|because|since|that|which|as"
+    r"|waters?|solvents?"
+    r"|is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|may|might|will|would|should|must"
+    r"|forms?|formed|forming|makes?|made|making|retains?|retained|retaining|maintains?|maintained|maintaining"
+    r"|preserves?|preserved|preserving|sustains?|sustained|sustaining|keeps?|kept|keeping"
+    r"|establish\w*|allows?|allowing|enables?|enabling|permits?|permitting)\b"
+)
+_NOMINAL_MOD = rf"(?!{_NOMINAL_MOD_BLOCKED})[A-Za-z0-9\u2010-\u2015-]+"
+_LIGAND_PREP_TAIL_RE = re.compile(
+    rf"(?P<prep>with|to|from|against|onto|into|of|by)\s*(?:{_NOMINAL_MOD}\s+){{0,5}}(?:(?:the|an?)\s?)?$",
     re.IGNORECASE,
 )
+_DIRECT_TRANSITIVE_GAP_RE = re.compile(
+    rf"\b(?:contacts?|contacted|binds?|engages?|engaged)\s+(?:{_NOMINAL_MOD}\s+){{0,4}}$",
+    re.IGNORECASE,
+)
+_ABSOLUTE_PARTICIPLE_RE = re.compile(
+    r"^\s*(?:(?:\w+ly|also|still|directly)\s+){0,2}"
+    r"(?:forming|making|establishing|retaining|maintaining|preserving|sustaining|keeping"
+    r"|donating|accepting|sharing|mediating|contacting|interacting|binding|engaging|participating"
+    r"|(?:hydrogen[-\u2010-\u2015\u2212 ]?|h[-\u2010-\u2015\u2212]?)bonding)\b",
+    re.IGNORECASE,
+)
+_FRONTED_RESIDUE_RE = re.compile(r"(?:^|[,;:])\s*(?:with|to|from)\s+(?:the\s+)?$", re.IGNORECASE)
 
 
-def _ligand_subject_reaches_residue(gap: str) -> bool:
+def _ligand_subject_reaches_residue(gap: str, tail_after_residue: str) -> bool:
     """Require a ligand-first subject predicate to link via a contact rather than an unrelated object."""
+    prep_match = _LIGAND_PREP_TAIL_RE.search(gap)
+    if prep_match and prep_match["prep"].lower() == "with" and _ABSOLUTE_PARTICIPLE_RE.match(tail_after_residue):
+        return False
     if is_contact_object(gap, len(gap)):
         return True
-    if not _LIGAND_TO_RESIDUE_LINK_RE.search(gap):
-        return False
-    return mentions_contact(gap) or bool(re.search(r"\b(?:contacts?|contacted|binds?|bound|engages?|engaged)\b", gap, re.IGNORECASE))
+    if _DIRECT_TRANSITIVE_GAP_RE.search(gap):
+        return True
+    return bool(prep_match and mentions_contact(gap[:prep_match.start()]))
 
 
 def _contact_partner(part: str, mention: re.Match[str], residues: list[Entity], start: int) -> Literal["ligand", "water"] | None:
@@ -1790,7 +1818,15 @@ def _contact_partner(part: str, mention: re.Match[str], residues: list[Entity], 
         if _PARTNER_BREAK_RE.search(gap) or names_water_partner(gap):
             continue
         if is_contact_object(part, mention.start()) or (
-            subject and (first != mention.span() or _ligand_subject_reaches_residue(gap))
+            subject
+            and (
+                _ligand_subject_reaches_residue(gap, part[second[1]:])
+                if first == mention.span()
+                else (
+                    bool(_LIGAND_PART_RE.match(part, mention.end()))
+                    or (not gap.strip() and bool(_FRONTED_RESIDUE_RE.search(part[:first[0]])))
+                )
+            )
         ):
             if shares_object_with_water(part, *second):
                 return "water"

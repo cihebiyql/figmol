@@ -1858,6 +1858,19 @@ def test_water_bridge_negated_and_other_structure_controls_both_orders(
         "The ligand bound complex maintains a hydrogen bond with Met769 at 2.70 Å.",
         "The inhibitor bound form preserves a water bridge with Thr766 at 2.78 Å.",
         "The erlotinib bound enzyme retains a water bridge with Thr766 at 2.78 Å.",
+        "The erlotinib bound pocket retains a water bridge with Thr766 at 2.78 Å.",
+        "The erlotinib bound active site retains a water bridge with Thr766 at 2.78 Å.",
+        "Erlotinib retained a bound conformation with Met769 forming a hydrogen bond at 2.70 Å.",
+        "Erlotinib maintained a bound pose with Thr766 forming a water bridge at 2.78 Å.",
+        "Erlotinib kept a stably bound geometry with Thr766 maintaining a water bridge at 2.78 Å.",
+        "Erlotinib retained a hydrogen-bonding orientation with Met769 forming a hydrogen bond at 2.70 Å.",
+        "Met769 forms a hydrogen bond (2.70 Å) although erlotinib retains a planar conformation.",
+        "Met769 forms a hydrogen bond although erlotinib retains a planar conformation.",
+        "Thr766 forms a water bridge (2.78 Å) although erlotinib maintains a planar pose.",
+        "Met769 forms a hydrogen bond (2.70 Å) after erlotinib retains its planar pose.",
+        "Met769 forms a hydrogen bond (2.70 Å) before erlotinib retains its planar pose.",
+        "Met769 forms a hydrogen bond (2.70 Å) despite erlotinib retaining a planar pose.",
+        "Met769 forms a hydrogen bond (2.70 Å) near which erlotinib retains a planar pose.",
     ],
 )
 def test_water_bridge_non_contact_ligand_clauses_do_not_fabricate_partner(egfr: StudioEngine, text: str):
@@ -1869,21 +1882,31 @@ def test_water_bridge_non_contact_ligand_clauses_do_not_fabricate_partner(egfr: 
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "expected_kind", "residue"),
     [
-        "Erlotinib is bound in the pocket and retained a water bridge with Thr766 at 2.78 Å.",
-        "Erlotinib retained a water bridge with gatekeeper Thr766 at 2.78 Å.",
-        "Erlotinibhasretained a water bridge with Thr766 at 2.78 Å.",
-        "Erlotinibismaintaining a water bridge with Thr766 at 2.78 Å.",
-        "AwaterbridgewithThr766hasbeenretainedbyerlotinib at 2.78 Å.",
+        ("Erlotinib is bound in the pocket and retained a water bridge with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib binds the kinase and retains a water bridge with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib bound the kinase and retained a water bridge with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib retained a water bridge with gatekeeper Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib retains a water bridge with EGFR Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib retains a water bridge with human Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinib forms a hydrogen bond with EGFR Met769 at 2.70 Å.", "HBond", "Met769"),
+        ("Erlotinib forms a hydrogen bond with the kinase domain residue Met769 at 2.70 Å.", "HBond", "Met769"),
+        ("Erlotinib forms a hydrogen bond as an acceptor with Met769 at 2.70 Å.", "HBond", "Met769"),
+        ("Erlotinib retains a water bridge as a donor with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinibhasretained a water bridge with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("Erlotinibismaintaining a water bridge with Thr766 at 2.78 Å.", "WaterBridge", "Thr766"),
+        ("AwaterbridgewithThr766hasbeenretainedbyerlotinib at 2.78 Å.", "WaterBridge", "Thr766"),
     ],
 )
-def test_water_bridge_shared_passive_state_and_glued_compound_tenses(egfr: StudioEngine, text: str):
+def test_water_bridge_shared_passive_state_and_glued_compound_tenses(
+    egfr: StudioEngine, text: str, expected_kind: str, residue: str,
+):
     card = _claim(egfr, text)
-    assert card["verdict"] == "confirmed" and card["claimed_kinds"] == ["WaterBridge"]
-    assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == "WaterBridge"
+    assert card["verdict"] == "confirmed" and card["claimed_kinds"] == [expected_kind]
+    assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == expected_kind
     (span,) = card["inline_spans"]
-    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Thr766"
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == residue
 
 
 @pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])

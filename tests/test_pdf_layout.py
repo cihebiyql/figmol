@@ -2056,12 +2056,15 @@ def test_pdf_water_bridge_verbs_both_orders_spaced_and_glued(
         ("The|inhibitor|has|not|retained|a|water|bridge|with|Thr766", "negation", "not_checked"),
         ("Erlotinib|lost|the|water|bridge|with|Thr766", "negation", "not_checked"),
         ("The|inhibitor|lost|its|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("A|water|bridge|with|Thr766|was|lost|by|the|inhibitor", "negation", "not_checked"),
         ("Thr766 retained a water bridge with erlotinib, although the|inhibitor|lacks|a direct bond", "negation", "not_checked"),
         ("In a|prior|structure, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
         ("As|previously|reported, erlotinib|maintained|a|water|bridge|with|Thr766", "other", "not_checked"),
         ("In|the|T790M|mutant, erlotinib|sustained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("Of|the|T790M|mutant, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
         ("In|the|mutant|complex, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
         ("In|the|apo|form, Thr766|retained|a|water|bridge|with|erlotinib", "other", "not_checked"),
+        ("For|the|apo|form, Thr766|retained|a|water|bridge|with|erlotinib", "other", "not_checked"),
         ("In|the|unliganded|state, Thr766|retained|a|water|bridge|with|erlotinib", "other", "not_checked"),
         ("In|another|complex, Thr766|preserved|a|water|bridge|with|erlotinib", "other", "not_checked"),
         # Water-bridge wording on direct-HBond-only Met769 must stay partial (WaterBridge), never confirm as HBond.
@@ -2069,7 +2072,11 @@ def test_pdf_water_bridge_verbs_both_orders_spaced_and_glued(
         ("Met769|retained|a|water|bridge|with|erlotinib", "claim", "partial"),
         # Non-contact ligand clauses must never fabricate a ligand partner across subordinate clauses.
         ("Erlotinib retained a planar conformation where Met769 forms a hydrogen bond", "claim", "partial"),
+        ("Erlotinib retained a bound conformation with Met769 forming a hydrogen bond", "claim", "partial"),
+        ("Met769 forms a hydrogen bond although erlotinib retains a planar conformation", "claim", "partial"),
         ("The erlotinib bound state retains a water bridge with Thr766", "claim", "partial"),
+        ("The erlotinib bound pocket retains a water bridge with Thr766", "claim", "partial"),
+        ("The erlotinib bound active site retains a water bridge with Thr766", "claim", "partial"),
         # Water-as-subject, passive water-agent, and water-as-object guards remain intact across glued TJ seams.
         ("Erlotinib|and|Met769|retained|hydrogen bonds with the same water molecule", "claim", "not_checked"),
         ("Erlotinib and Met769 preserved|hydrogen bonds with the same water molecule", "claim", "not_checked"),
@@ -2147,3 +2154,32 @@ def test_pdf_glued_water_guards_residue_pair_6m0j(tmp_path: Path, template: str)
         assert card["verdict"] == "not_checked" and not card["matched_contacts"] and card["distance_check"] is None
         for span in card["inline_spans"]:
             assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize(
+    ("sentence", "expected_kind", "residue"),
+    [
+        ("Erlotinib forms a hydrogen bond with EGFR Met769 at 2.70 angstrom.", "HBond", "Met769"),
+        ("Erlotinib retains a water bridge with EGFR Thr766 at 2.78 angstrom.", "WaterBridge", "Thr766"),
+        ("Erlotinib retains a water bridge with human Thr766 at 2.78 angstrom.", "WaterBridge", "Thr766"),
+        ("Erlotinib forms a hydrogen bond with the kinase domain residue Met769 at 2.70 angstrom.", "HBond", "Met769"),
+        ("Erlotinib forms a hydrogen bond as an acceptor with Met769 at 2.70 angstrom.", "HBond", "Met769"),
+        ("Erlotinib bound the kinase and retained a water bridge with Thr766 at 2.78 angstrom.", "WaterBridge", "Thr766"),
+    ],
+)
+def test_pdf_ligand_first_protein_modifiers_and_role_phrases(
+    egfr: StudioEngine, sentence: str, expected_kind: str, residue: str,
+):
+    pdf = _build_pdf([
+        b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+        + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({sentence})] TJ ET".encode("ascii")
+    ])
+    res_txt = egfr.analyze_paper_text(sentence)
+    res_pdf = egfr.analyze_paper_pdf(pdf)
+    assert res_pdf["extraction_status"] == "ok"
+    assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+    (card,) = res_pdf["claims"]
+    assert card["verdict"] == "confirmed" and card["claimed_kinds"] == [expected_kind]
+    assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == expected_kind
+    (span,) = card["inline_spans"]
+    assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == residue

@@ -396,7 +396,7 @@ _GLUED_ENDPOINT_TAIL = (
 _GLUED_TAIL_FOLLOW = (
     rf"(?:\b|(?=(?:an?|the|its|this|that|their|no|not|to|with|from|by|in|at)\b"
     rf"|(?:an?|the|its|this|that|their)?(?:water|hydrogen|h[-\u2010-\u2015\u2212]?bond|salt|bridging|contact|interaction|bond|bridge)"
-    rf"|not|never|nowater|no|to|been|absent|previously|earlier|reported|{_GLUED_TAIL_ACTION}|(?-i:[A-Z][a-z]{{2}}[-‐‑ ]?\d)))"
+    rf"|not|never|nowater|no|to|been|absent|lost|previously|earlier|reported|{_GLUED_TAIL_ACTION}|(?-i:[A-Z][a-z]{{2}}[-‐‑ ]?\d)))"
 )
 
 _VALIDATION_NOUN = r"(?:confirmation|verification|validation|proof|evidence)"
@@ -706,9 +706,9 @@ _OTHER_RULES = _rules(
     ("predicted or simulated", r"\b(?:predict\w*|simulat\w*|docked|docking|modell?ed|homology\s+model\w*|trajector\w+|MD|in\s+silico|AlphaFold\w*|on\s+average|averaged?|mean)\b"),
     (
         "another structure or state",
-        rf"\b(?:(?:(?:in\s?)?(?:the|an?)?(?:[A-Z]\d{{1,4}}[A-Z])?)?mutants?(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
-        rf"|(?:in\s?)?(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
-        rf"|(?:in\s?)?(?:the|an?)?(?:unliganded|unbound)(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"\b(?:(?:(?:(?:in|for|of|from|with|by)\s?)?(?:the|an?)?(?:[A-Z]\d{{1,4}}[A-Z])?)?mutants?(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:(?:in|for|of|from|with|by)\s?)?(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:(?:in|for|of|from|with|by)\s?)?(?:the|an?)?(?:unliganded|unbound)(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
         rf"|(?:homolog\w*|ortholog\w*|paralog\w*)\b"
         rf"|(?:{_PRIOR_LEAD})?previous(?:ly)?(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
         rf"|(?:{_PRIOR_LEAD})?earlier(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
@@ -861,9 +861,9 @@ _MODIFIES_ENDPOINT_RE = re.compile(
     # hyphen, require an attachment and another head noun, not a finite verb.
     r"\s*[-\u2010-\u2015\u2212]\s*(?:bound|[a-z]+(?:ed|ing))\b"
     r"|\s+(?:bound|associated|coordinated|linked|stabili[sz]ed|complexed)\s+"
-    r"(?:(?!(?:to|in|by|near|with|at|on)\b)[\w-]+\s+){0,2}"
-    r"(?:water|solvent|protein|peptide|cofactor|residue|ion|atom|oxygen|nitrogen|molecule|side\s+chain"
-    r"|state|complex(?:es)?|form|conformation|structure|enzyme|kinase|receptor|domain)s?\b",
+    r"(?:(?!(?:to|in|by|near|with|at|on|the|an?|its)\b)[\w-]+\s+){0,2}"
+    rf"(?:water|solvent|protein|peptide|cofactor|residue|ion|atom|oxygen|nitrogen|molecule|side\s+chain"
+    rf"|state|complex(?:es)?|form|conformation|structure|enzyme|kinase|receptor|domain|{_SITE_NOUN})s?\b",
     re.IGNORECASE,
 )
 _SITE_BEFORE = re.compile(
