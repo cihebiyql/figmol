@@ -223,3 +223,46 @@ def test_real_pairs_cross_structure_mismatch_negative_controls(
         assert s["claims_confirmed_kind_only"] == 0, f"{label}: {res['claims']}"
         assert s["claims_confirmed_wide_tolerance"] == 0, f"{label}: {res['claims']}"
         assert s["claims_mismatch"] == 0, f"{label}: {res['claims']}"
+
+
+def test_real_pair1_6bur_present_study_reported_vs_prior_4nq3(pair1_engine: StudioEngine):
+    """Real structure PDB 6BUR (Gly348–BR8 H-bond at 2.70 Å): present-study `reported` statements
+    confirm true matches and preserve distance discrepancies in both spaced and PDF-glued paths,
+    while prior-structure (`4NQ3` / `previously reported`) references stay `not_checked`."""
+    from test_pdf_layout import _build_pdf
+
+    cases = [
+        (
+            "In the herein reported structure (PDB 6BUR), we reported a 2.70 angstrom hydrogen bond between Gly348 and the substrate BR8.",
+            "confirmed",
+            "claim",
+        ),
+        (
+            "In the herein reported structure (PDB 6BUR), we reported a 3.90 angstrom hydrogen bond between Gly348 and the substrate BR8.",
+            "distance_mismatch",
+            "claim",
+        ),
+        (
+            "As previously reported in PDB 4NQ3, Gly348 forms a 2.70 angstrom hydrogen bond with the substrate BR8.",
+            "not_checked",
+            "other",
+        ),
+        (
+            "As previouslyreported in PDB 4NQ3, Gly348 forms a 2.70 angstrom hydrogen bond with the substrate BR8.",
+            "not_checked",
+            "other",
+        ),
+    ]
+    for sentence, expected_verdict, expected_class in cases:
+        txt_res = pair1_engine.analyze_paper_text(sentence)
+        (txt_card,) = txt_res["claims"]
+        assert txt_card["verdict"] == expected_verdict and txt_card["sentence_class"] == expected_class, txt_card
+
+        pdf_body = sentence.replace("(", r"\(").replace(")", r"\)").replace("previouslyreported", "previously) -120 (reported")
+        pdf_bytes = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (Crystal structure of cyanuric acid hydrolase in complex with BR8.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({pdf_body})] TJ ET".encode("ascii")
+        ])
+        pdf_res = pair1_engine.analyze_paper_pdf(pdf_bytes, filename="6bur_reported_probe.pdf")
+        assert pdf_res["extraction_status"] == "ok"
+        assert pdf_res["claims"] == txt_res["claims"] and pdf_res["summary"] == txt_res["summary"]

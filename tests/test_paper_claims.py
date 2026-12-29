@@ -1319,6 +1319,129 @@ def test_other_sentences_are_not_checked(egfr: StudioEngine, template: str, valu
     assert (claim["sentence_class"], claim["verdict"]) == ("other", "not_checked")
 
 
+@pytest.mark.parametrize(("d", "expected"), _CONTACT_TIERS)
+@pytest.mark.parametrize(
+    ("template", "control_word"),
+    [
+        ("We {verb} confirmation of a hydrogen bond between Met769 and erlotinib{d}.", "obtained"),
+        ("We {verb} confirmation that Met769 forms a hydrogen bond with erlotinib{d}.", "obtained"),
+        ("We {verb} a hydrogen bond between Met769 and erlotinib{d}.", "observed"),
+        ("We {verb} that Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+        ("We {verb} that erlotinib forms a hydrogen bond with Met769{d}.", "observed"),
+        ("We have {verb} a hydrogen bond between Met769 and erlotinib{d}.", "observed"),
+        ("Herein {verb} structure shows that Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+        ("The herein-{verb} complex shows a hydrogen bond between Met769 and erlotinib{d}.", "observed"),
+        ("The {verb} structure shows that Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+        ("The {verb} complex reveals a hydrogen bond between Met769 and erlotinib{d}.", "observed"),
+        ("In this study, we {verb} a hydrogen bond between Met769 and erlotinib{d}.", "observed"),
+        ("As {verb} here, Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+        ("As {verb} in this study, Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+        ("As {verb} in Table 1, Met769 forms a hydrogen bond with erlotinib{d}.", "observed"),
+    ],
+)
+def test_present_study_reported_matches_word_control_and_preserves_discrepancy(
+    egfr: StudioEngine, template: str, control_word: str, d: str, expected: str,
+):
+    reported = _claim(egfr, template.format(verb="reported", d=d))
+    control = _claim(egfr, template.format(verb=control_word, d=d))
+    assert reported["sentence_class"] == control["sentence_class"] == "claim"
+    assert reported["verdict"] == control["verdict"] == expected
+    assert reported["claimed_distances"] == control["claimed_distances"]
+    assert reported["distance_check"] == control["distance_check"]
+    assert reported["matched_contacts"] == control["matched_contacts"]
+
+
+@pytest.mark.parametrize(("value", "expected"), [("2.70", "confirmed"), ("3.80", "distance_mismatch")])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "We reported a {val} Å hydrogen bond between Met769 and erlotinib.",
+        "Reported a {val} Å hydrogen bond between Met769 and erlotinib.",
+        "We re-\nported a {val} Å hydrogen bond between Met769 and erlotinib.",
+        "In PDB 1M17 reported herein, Met769 forms a {val} Å hydrogen bond with erlotinib.",
+    ],
+)
+def test_present_study_reported_pre_distance_and_hyphenation(
+    egfr: StudioEngine, template: str, value: str, expected: str,
+):
+    card = _claim(egfr, template.format(val=value))
+    assert card["sentence_class"] == "claim" and card["verdict"] == expected
+    assert card["claimed_distances"] == [float(value)]
+
+
+@pytest.mark.parametrize("d", [d for d, _ in _CONTACT_TIERS])
+@pytest.mark.parametrize(
+    ("template", "expected_class"),
+    [
+        # Prior study / temporal precedence (spaced and line-broken)
+        ("Met769 was previously reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("Met769 was previ-\nously reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("As previously reported, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("We previously reported a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        ("Met769 was earlier reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("As earlier reported, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in a prior study.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in a prior crystal structure.", "other"),
+        ("As originally reported, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("Met769 was formerly reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in the literature.", "other"),
+        ("As reported elsewhere, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        # External attribution, citations and hearsay passive
+        ("As reported by Stamos et al., Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("As reported by [12], Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported by others.", "other"),
+        ("Stamos et al. reported a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        ("Stamos et al. (2002) reported that Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("Stamos and Eigenbrot (2002) reported a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        ("As reported in Ref. 12, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("As reported [12], Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("As reported, Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported [12].", "other"),
+        ("Met769 was reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("Met769 has been reported to form a hydrogen bond with erlotinib{d}.", "other"),
+        ("Met769 reportedly forms a hydrogen bond with erlotinib{d}.", "other"),
+        # Another structure, PDB, state or mutant
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in PDB 7DF4.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported for PDB 7DF4.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in another structure.", "other"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was reported in other complexes.", "other"),
+        ("In the apo form, we reported a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        ("In the T790M mutant, we reported a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        # Negation and insufficient / unestablished evidence
+        ("A hydrogen bond between Met769 and erlotinib{d} was not reported.", "negation"),
+        ("A hydrogen bond between Met769 and erlotinib{d} was not re-\nported.", "negation"),
+        ("The hydrogen bond between Met769 and erlotinib{d} remained unreported.", "negation"),
+        ("We did not report a hydrogen bond between Met769 and erlotinib{d}.", "negation"),
+        ("We never reported a hydrogen bond between Met769 and erlotinib{d}.", "negation"),
+        ("We reported no hydrogen bond between Met769 and erlotinib{d}.", "negation"),
+        ("We reported no evidence that Met769 forms a hydrogen bond with erlotinib{d}.", "negation"),
+        ("The reported hydrogen bond between Met769 and erlotinib{d} is absent.", "negation"),
+        ("We reported insufficient evidence that Met769 forms a hydrogen bond with erlotinib{d}.", "other"),
+        ("We reported weak evidence for a hydrogen bond between Met769 and erlotinib{d}.", "other"),
+        ("Confirmation of the reported hydrogen bond between Met769 and erlotinib{d} is still needed.", "other"),
+    ],
+)
+def test_prior_external_negated_and_insufficient_reported_stay_withheld(
+    egfr: StudioEngine, template: str, expected_class: str, d: str,
+):
+    card = _claim(egfr, template.format(d=d))
+    _assert_withheld(card)
+    assert card["sentence_class"] == expected_class, card["class_evidence"]
+
+
+def test_reported_salt_bridge_positive_mismatch_and_exclusions(ace2: StudioEngine):
+    for text, verdict in (
+        ("We reported a 2.90 Å salt bridge between Lys417 and Asp30.", "confirmed"),
+        ("We reported a 3.80 Å salt bridge between Lys417 and Asp30.", "distance_mismatch"),
+        ("The herein-reported complex reveals a salt bridge between Lys417 and Asp30 (2.90 Å).", "confirmed"),
+        ("As previously reported, Lys417 forms a salt bridge with Asp30 (2.90 Å).", "not_checked"),
+        ("Lys417 was reported in PDB 7DF4 to form a salt bridge with Asp30 (2.90 Å).", "not_checked"),
+        ("A salt bridge between Lys417 and Asp30 (2.90 Å) was not reported.", "not_checked"),
+        ("The salt bridge between Lys417 and Asp30 (2.90 Å) remained unreported.", "not_checked"),
+    ):
+        assert _claim(ace2, text)["verdict"] == verdict, text
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -1839,3 +1839,114 @@ def test_r3_p1_horizontal_large_bt_stream_and_dense_scripts_linear_time():
     elapsed_s = time.perf_counter() - t0
     assert ext_s.status == "ok"
     assert elapsed_s < 1.0, f"Dense scripts (800 baselines x 400 scripts) took {elapsed_s:.2f}s (O(S*B^2) hotspot)"
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize(
+    ("template", "control_word"),
+    [
+        ("We|{verb}|confirmation|of|a {bond} between {left} and {right}", "obtained"),
+        ("We|{verb}|confirmation|that|{left} forms a {bond} with {right}", "obtained"),
+        ("We|{verb}|a {bond} between {left} and {right}", "observed"),
+        ("We|{verb}|that|{left} forms a {bond} with {right}", "observed"),
+        ("Herein|{verb}|structure shows that {left} forms a {bond} with {right}", "observed"),
+        ("The|{verb}|complex reveals a {bond} between {left} and {right}", "observed"),
+        ("As|{verb}|here, {left} forms a {bond} with {right}", "observed"),
+    ],
+)
+def test_pdf_present_study_reported_parity_with_spaced_and_word_control(
+    confirmation_engine: tuple[str, StudioEngine], template: str, control_word: str, tier: int,
+):
+    """Present-study `reported` claims must behave identically across ordinary spaces,
+    PDF-glued TJ gaps, and word-substituted (`obtained` / `observed`) controls."""
+    pdb, engine = confirmation_engine
+    if pdb == "1M17":
+        left, right, bond, kind, value = "Met769", "erlotinib", "hydrogen bond", "HBond", 2.7
+    else:
+        left, right, bond, kind, value = "Lys417", "Asp30", "salt bridge", "SaltBridge", 2.9
+    distance = ("", f" at {value} angstrom", " at 3.8 angstrom", f" at {value} +/- 0.7 angstrom")[tier]
+    expected_verdict = ("confirmed_kind_only", "confirmed", "distance_mismatch", "confirmed_wide_tolerance")[tier]
+
+    rep_parts = (template.format(verb="reported", left=left, right=right, bond=bond) + distance + ".").split("|")
+    ctl_parts = (template.format(verb=control_word, left=left, right=right, bond=bond) + distance + ".").split("|")
+    for gaps in product((" ", "|"), repeat=len(rep_parts) - 1):
+        rep_raw = rep_parts[0] + "".join(g + p for g, p in zip(gaps, rep_parts[1:], strict=True))
+        ctl_raw = ctl_parts[0] + "".join(g + p for g, p in zip(gaps, ctl_parts[1:], strict=True))
+        rep_sentence = rep_raw.replace("|", "")
+        ctl_sentence = ctl_raw.replace("|", "")
+        rep_words = rep_raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({rep_words})] TJ ET".encode("ascii")
+        ])
+        res_txt = engine.analyze_paper_text(rep_sentence)
+        res_ctl = engine.analyze_paper_text(ctl_sentence)
+        res_pdf = engine.analyze_paper_pdf(pdf)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        assert engine.reground_active_paper() == res_pdf
+        (card,) = res_pdf["claims"]
+        (ctl_card,) = res_ctl["claims"]
+        assert card["sentence"] == rep_sentence
+        assert card["sentence_class"] == ctl_card["sentence_class"] == "claim"
+        assert card["verdict"] == ctl_card["verdict"] == expected_verdict
+        assert card["claimed_distances"] == ctl_card["claimed_distances"]
+        assert card["distance_check"] == ctl_card["distance_check"]
+        partner = "AQ4" if pdb == "1M17" else right
+        assert any(m["kind"] == kind and left in m["pair_label"] and partner in m["pair_label"] for m in card["matched_contacts"])
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize(
+    ("template", "expected_class"),
+    [
+        ("{left} was|previously|reported|to form a {bond} with {right}", "other"),
+        ("As|previously|reported, {left} forms a {bond} with {right}", "other"),
+        ("{left} was|earlier|reported|to form a {bond} with {right}", "other"),
+        ("{left} was|formerly|reported|to form a {bond} with {right}", "other"),
+        ("A {bond} between {left} and {right} was|reported|in a|prior|study", "other"),
+        ("As|reported|by|Smith et al., {left} forms a {bond} with {right}", "other"),
+        ("Smith et al.|reported|a {bond} between {left} and {right}", "other"),
+        ("A {bond} between {left} and {right} was|reported|in|PDB 7DF4", "other"),
+        ("A {bond} between {left} and {right} was|reported|in|another|structure", "other"),
+        ("In the|apo|form, we|reported|a {bond} between {left} and {right}", "other"),
+        ("A {bond} between {left} and {right} was|not|reported", "negation"),
+        ("A {bond} between {left} and {right} was also|not|reported", "negation"),
+        ("The {bond} between {left} and {right} remained|unreported", "negation"),
+        ("We|did|not|report|a {bond} between {left} and {right}", "negation"),
+        ("We|never|reported|a {bond} between {left} and {right}", "negation"),
+        ("We|reported|no|{bond} between {left} and {right}", "negation"),
+        ("We|reported|no|evidence|that|{left} forms a {bond} with {right}", "negation"),
+        ("We|reported|insufficient|evidence|that|{left} forms a {bond} with {right}", "other"),
+    ],
+)
+def test_pdf_glued_prior_external_negated_reported_never_confirm(
+    confirmation_engine: tuple[str, StudioEngine], template: str, expected_class: str, tier: int,
+):
+    """Prior-study, external-attribution, other-structure, negated and insufficient-evidence
+    `reported` statements must stay `not_checked` across every ordinary-space and PDF-glued gap combination."""
+    pdb, engine = confirmation_engine
+    if pdb == "1M17":
+        left, right, bond, value = "Met769", "erlotinib", "hydrogen bond", 2.7
+    else:
+        left, right, bond, value = "Lys417", "Asp30", "salt bridge", 2.9
+    distance = ("", f" at {value} angstrom", " at 3.8 angstrom", f" at {value} +/- 0.7 angstrom")[tier]
+    parts = (template.format(left=left, right=right, bond=bond) + distance + ".").split("|")
+    for gaps in product((" ", "|"), repeat=len(parts) - 1):
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_pdf = engine.analyze_paper_pdf(pdf)
+        res_txt = engine.analyze_paper_text(sentence)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence
+        assert card["verdict"] == "not_checked", (sentence, card["verdict_reason"])
+        assert card["sentence_class"] == expected_class, (sentence, card["class_evidence"])
+        assert not card["claimed_distances"] and not card["claimed_uncertainties"] and not card["matched_contacts"]
+        assert card["distance_check"] is None and card["scope_check"] is None

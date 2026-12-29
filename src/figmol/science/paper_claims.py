@@ -286,7 +286,7 @@ _HYPHEN = r"(?:\s?[-\u2010-\u2015\u2212]\s?|\s?)"
 # A single token gap may disappear at any font switch, including next to a ligature.
 # Bound the noun phrase instead of collapsing all whitespace in the sentence.
 _EVIDENCE_NOUN = r"(?:evidence|support|density|signs?|indications?|traces?|proof|basis)"
-_REPORT_VERB = r"(?:found|finds?|observ\w{1,3}|detect\w{0,3}|show(?:s|ed|n)?|saw|see|seen|provid\w{1,3}|reveal\w{0,3}|offer\w{0,3}|is|was|were|are)"
+_REPORT_VERB = r"(?:found|finds?|observ\w{1,3}|detect\w{0,3}|report(?:s|ed|ing)?|show(?:s|ed|n)?|saw|see|seen|provid\w{1,3}|reveal\w{0,3}|offer\w{0,3}|is|was|were|are)"
 _ADVERBS = r"(?:\s+(?:\w+ly|quite|very|rather|too|far|well|still)){0,3}"
 _INQUIRY = rf"(?:search|look|test|probe|screen|check)(?:ed|es|ing|s)?{_ADVERBS}\s+for"
 _FINDING_VERB = r"(?:found|observed|confirmed|detected|identified|established)\b"
@@ -363,9 +363,13 @@ _JOINED_NOTE_RE = re.compile(
 )
 _NEED = rf"(?:(?:we|they|authors|team)\s?)?(?:still\s?)?(?:{_pdf_word('need')}(?:s|ed)?|require[sd]?|necessary)"
 _NEEDED = r"(?:is|are|was|were|remains?)\s?(?:still\s?)?(?:needed|required|necessary)\b"
+_REPORT_THAT_INTRO = (
+    rf"(?:{_REPORT_SUBJECT})?(?:report(?:s|ed|ing)?|observ(?:e[ds]?|ing)|show(?:s|ed|n)?|confirm(?:s|ed|ing)?|found|demonstrat(?:e[ds]?|ing))\s?that"
+)
 _VALIDATION_EDGES_RE = re.compile(
     rf"(?P<intro>{_VALIDATION_INTRO})"
-    rf"(?:(?P<argument>[^.;!?]{{0,{MAX_SENTENCE_CHARS}}}?\d)(?P<predicate>{_NEEDED})|(?=[a-z]{{3}}[-‐‑ ]?\d))",
+    rf"(?:(?P<argument>[^.;!?]{{0,{MAX_SENTENCE_CHARS}}}?\d)(?P<predicate>{_NEEDED})|(?=[a-z]{{3}}[-‐‑ ]?\d))"
+    rf"|(?P<report_intro>\b{_REPORT_THAT_INTRO})(?=(?-i:[A-Z][a-z]{{2}}[-‐‑ ]?\d))",
     re.IGNORECASE,
 )
 
@@ -374,7 +378,7 @@ def validation_mention_text(text: str) -> str:
     """Expose residues in 'confirmation thatMet769 … Asp30is needed' without moving offsets."""
     # Only the residue scanner uses this view. Classification needs the original cues.
     return _VALIDATION_EDGES_RE.sub(
-        lambda m: " " * len(m["intro"]) + (m["argument"] or "") + " " * len(m["predicate"] or ""), text,
+        lambda m: " " * len(m["intro"] or m["report_intro"]) + (m["argument"] or "") + " " * len(m["predicate"] or ""), text,
     )
 
 
@@ -486,7 +490,7 @@ _NEGATED_REPORT = (
 _NEGATION_RULES = _rules(
     # "have no technical evidence" is more specific than a PDF reading of "have not".
     ("no supporting evidence", _QUALIFIED_EVIDENCE),
-    ("not", rf"\b(?:n[oο]t\b(?!\s+only\b)|{_AUX_NOT}|{_CONTRACTION})"),
+    ("not", rf"\b(?:(?:also|still|yet)?n[oο]t\b(?!\s+only\b)|(?:{_REPORT_SUBJECT}|it)?{_AUX_NOT}|{_CONTRACTION})"),
     # A PDF can turn "is not able to" into "is notable to". Ordinary "notable" is positive.
     ("unable to", rf"\b(?:{_AUX}\s?)?(?:unable(?:\b|to)|not\s?able\s?to\b)"),
     # Any of the spaces in "found no evidence for" can be missing. Keep both outer
@@ -499,10 +503,10 @@ _NEGATION_RULES = _rules(
         rf"\b{_REPORT_SUBJECT}?(?:lack(?:s|ed|ing)?|(?:{_AUX_NOT}|fail(?:s|ed)?\s?to)\s?(?:obtain(?:ed)?|find|detect(?:ed)?))"
         rf"\s?{_EVIDENCE}{_VALIDATION_END}",
     ),
-    ("no finding", rf"\b{_REPORT_VERB}no(?:\b|(?=hydrogen|h[- ]?bond|salt|polar|water|direct|contact|interaction))"),
-    ("no", r"\bno\b(?!\.?\s*\d)|\bnone\b|\bneither\b|\bnor\b|\bnever\b|\bno\s?longer\b|\bnothing\b"),
+    ("no finding", rf"\b{_REPORT_SUBJECT}?{_REPORT_VERB}no(?:\b|(?=hydrogen|h[- ]?bond|salt|polar|water|direct|contact|interaction))"),
+    ("no", rf"\bno\b(?!\.?\s*\d)|\bnone\b|\bneither\b|\bnor\b|\b(?:{_REPORT_SUBJECT}|it)?never\b|\bno\s?longer\b|\bnothing\b"),
     ("failed to", r"\bfail(?:s|ed|ing|ure)?\b|\bunable\b|\binability\b|\bincapable\b"),
-    ("absent", r"\babsen(?:t|ce)\b|\bmissing\b|\bdevoid\b|\bwith\s?out\b|\bun(?:observed|detected)\b"),
+    ("absent", r"\babsen(?:t|ce)\b|\bmissing\b|\bdevoid\b|\bwith\s?out\b|\b(?:remain(?:s|ed|ing)?|is|are|was|were|been)?un(?:observed|detected|reported)\b"),
     (
         "non-contact",
         rf"\bnon{_HYPHEN}(?:existent|interacting|contacting|bonded|bonding|productive|"
@@ -513,14 +517,56 @@ _NEGATION_RULES = _rules(
     # words: "is noteworthy", "amino hydrogen bond" and "knot observed" are affirmative.
     (
         "glued words",
-        r"\b(?:not(?:form|mak|establish|participat|engag|interact|show|exhibit|display|mediat|maintain|contact|involved|observed|detected|present|seen)"
-        rf"|no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer)|without\w+|never(?!theless)\w+"
+        r"\b(?:(?:also|still|yet)?not(?:form|mak|establish|participat|engag|interact|show|exhibit|display|mediat|maintain|contact|involved|observed|detected|present|seen|report(?:s|ed|ing)?)"
+        rf"|no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer)|without\w+|(?:{_REPORT_SUBJECT}|it)?never(?!theless)\w+"
         r"|fail(?:s|ed)?to|unableto|absenceof|(?:is|are|was|were)absent|lackof|lacksa|devoidof|lossof)",
     ),
     ("lacks", r"\black(?:s|ed|ing)?\b"),
     ("lost", r"\blos(?:t|s|es|ing|e)\b|\babolish\w*|\babrogat\w*|\bdisrupt\w*|\beliminat\w*|\bprevent\w*|\bpreclud\w*|\bremov(?:e|es|ed|al|ing)\b|\bbroken\b|\bbreaks?\b|\bbreaking\b|\bprohibit\w*|\bimpair\w*|\bimpossible\b"),
     ("too far", r"\btoo\s+(?:far|long|distant|large)\b|\bout\s+of\s+(?:reach|range)\b|\bbeyond\s+(?:the\s+)?(?:reach|range|hydrogen|contact)\w*"),
     ("rather than", r"\brather\s+than\b|\binstead\b|\bhardly\b|\bbarely\b|\brarely\b|\bseldom\b|\bunlikely\b|\bexclud\w*|\bin\s+lieu\b"),
+)
+# Prior-study, external-attribution and other-structure cues must work identically
+# in ordinary text and PDF text with lost word gaps (e.g. "previouslyreported"),
+# without excluding affirmative present-study reporting ("We reported ...",
+# "Herein reported ...", "The reported structure shows ...").
+_PRIOR_LEAD = r"(?:as|was|were|is|are|been|the|an?|in|of|to|for|by|and|or|we|they|had|has|have|also|not)"
+_PRIOR_TARGET = (
+    r"(?:reported|observed|described|noted|shown|published|determined|solved|identified|found|established|characterized|known|studied"
+    r"|stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|data|results?|findings?|analyses?|literature)"
+)
+_STRUCT_MOD = (
+    r"(?:(?:crystal|cryo-?\s?em|x-?\s?ray|nmr|high-?\s?resolution|low-?\s?resolution|published|related|co-?\s?crystal"
+    r"|bound|unbound|unliganded|apo|mutant|wild-?\s?type|active|inactive|open|closed|alternative|alternate|homologous)\s?){0,2}"
+)
+_PRIOR_OR_OTHER_WORK = (
+    rf"(?:(?:in\s?)?(?:an?\s?|the\s?)?(?:prior|previous|earlier|other|another|separate|different|independent|related|published|distinct|former|preceding|recent)\s?"
+    rf"{_STRUCT_MOD}(?:stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|crystals?|articles?|entries)"
+    rf"|(?:{_PRIOR_LEAD})?prior\s?{_STRUCT_MOD}(?:stud(?:y|ies)|works?|reports?|structures?|complex(?:es)?|papers?|publications?|models?|literature|analyses?|investigations?|observations?|findings?|experiments?))"
+)
+_INTERNAL_REPORT_SCOPE = (
+    r"(?:here(?:in)?|above|below"
+    r"|in\s?(?:(?:this|our)\s?(?:study|work|paper|manuscript|article|report|structure|complex)"
+    r"|(?:(?:supplementary|extended\s?data)\s?)?(?:fig(?:ure)?s?|tables?|schemes?|sections?)\b))"
+)
+_OTHER_REPORT_TARGET = (
+    r"(?:ref(?:erence)?s?\.?\s?\d|\[\s?\d|pdb\s?(?:code\s?|entry\s?|id\s?)?[1-9][a-z0-9]{3}\b"
+    r"|(?:19|20)\d\d[a-z]?\b|[1-9](?!\d{3}\b)[a-z0-9]{3}\b"
+    rf"|{_PRIOR_OR_OTHER_WORK}"
+    r"|(?:the\s?)?literature\b"
+    r"|(?:the\s?|an?\s?)?(?:apo|unliganded|unbound|mutant|variant|homolog\w*|ortholog\w*|paralog\w*)\b)"
+)
+_EXTERNAL_REPORT = (
+    rf"(?:{_PRIOR_LEAD})?(?:formerly|originally|initially|historically|already|first|recently|elsewhere)\s?reported(?:\b|(?=(?:to|by|in|for|before|elsewhere)\b))"
+    r"|literature\s?[-\u2010-\u2015]?\s?reported\b"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?(?:before|elsewhere|to\s?date|so\s?far|in\s?the\s?literature)\b"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?by(?:\b|(?=(?-i:[A-Z])|[0-9\[]|others\b|the\b|an?\b|ref))"
+    r"|et\s?al\.?(?:\s*\((?:19|20)\d\d[a-z]?\))?\s?(?:also\s?)?reported(?:\b|(?=[a-z]))"
+    rf"|as\s?reported(?!\s?{_INTERNAL_REPORT_SCOPE})(?:\b|(?=\s?[\[\(,.;:]|by|in|for|from|to|elsewhere|before|previously|earlier))"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?(?:in|for)\s?{_OTHER_REPORT_TARGET}"
+    rf"|(?:{_PRIOR_LEAD})?reported\s?(?:\[\s?\d|\(\s?(?-i:[A-Z])[a-z]+(?:\s+et\s+al\.?)?,?\s*(?:19|20)\d\d)"
+    r"|(?:is|are|was|were|(?:has|have|had)\s?been)\s?(?:also\s?)?reported\s?to\b"
+    r"|(?:is|are|was|were|(?:has|have|had)\s?been)?reportedto\b"
 )
 _OTHER_RULES = _rules(
     ("condition not assigned to the loaded structure", _CONDITION),
@@ -546,9 +592,20 @@ _OTHER_RULES = _rules(
         r"|den(?:y|ies|ied|ying|ial)|disfavou?r\w*|(?<!electron[-‐‑ ])withdraw\w*|withdrew|retract\w*"
         r"|question\w*|doubt\w*|reject\w*|dismiss\w*|contradict\w*|disput\w*|incompatible\s+with|inconsistent\s+with)\b",
     ),
-    ("hedged or hypothetical", r"\b(?:may|might|could|would|should|can|must|if|unless|presumably|possibl[ey]|potential(?:ly)?|probabl[ey]|likely|perhaps|putative(?:ly)?|hypothe\w+|expect\w*|suggest\w*|propos\w+|speculat\w+|appears?|seems?)\b"),
+    ("hedged or hypothetical", r"\b(?:may|might|could|would|should|can|must|if|unless|presumably|possibl[ey]|potential(?:ly)?|probabl[ey]|likely|perhaps|putative(?:ly)?|reportedly|hypothe\w+|expect\w*|suggest\w*|propos\w+|speculat\w+|appears?|seems?)\b"),
     ("predicted or simulated", r"\b(?:predict\w*|simulat\w*|docked|docking|modell?ed|homology\s+model\w*|trajector\w+|MD|in\s+silico|AlphaFold\w*|on\s+average|averaged?|mean)\b"),
-    ("another structure or state", r"\b(?:mutants?|apo|homolog\w*|ortholog\w*|paralog\w*|previous(?:ly)?|earlier|reported|unlike|contrast|analogous|equivalent|corresponding|counterparts?|other\s+(?:structures?|complex(?:es)?))\b"),
+    (
+        "another structure or state",
+        rf"\b(?:(?:[A-Z]\d{{2,4}}[A-Z])?mutants?\b"
+        rf"|(?:the|an?)?apo(?:\b|(?=(?:form|state|structure|complex|enzyme|protein|crystal)))"
+        rf"|(?:homolog\w*|ortholog\w*|paralog\w*)\b"
+        rf"|(?:{_PRIOR_LEAD})?previous(?:ly)?(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
+        rf"|(?:{_PRIOR_LEAD})?earlier(?:\b|(?=[-\u2010-\u2015])|(?={_PRIOR_TARGET}))"
+        rf"|{_PRIOR_OR_OTHER_WORK}\b"
+        rf"|{_EXTERNAL_REPORT}"
+        r"|(?:unlike|contrast|analogous|equivalent|corresponding|counterparts?)\b)"
+        r"|\(\s?(?:19|20)\d\d[a-z]?\s?\)\s?(?:also\s?)?reported\b",
+    ),
     ("comparison", r"\b(?:compar(?:e|ed|ing|ison|able)|versus|vs|relative\s+to|than|respectively)\b"),
 )
 # A split definition cue such as "th reshold" excludes the sentence before any contact is considered.
@@ -758,7 +815,7 @@ def is_contact_object(text: str, start: int) -> bool:
 
 _SUBJECT_POSITION_RE = re.compile(
     rf"(?:^|[,;:]|\b(?:while|whereas|yet|but|only|also|{_CHEMICAL_PART})\s+"
-    r"|\b(?:show\w*|report\w*|observ\w*|demonstrat\w*|confirm\w*|found|notable|noteworthy|doubt)\s+that\s+)"
+    rf"|\b(?:{_REPORT_SUBJECT})?(?:show\w*|report\w*|observ\w*|demonstrat\w*|confirm\w*|found|notable|noteworthy|doubt)\s?that\s+)"
     r"\s*(?:(?:the|an?|bound|site-bound|active|inhibitor|drug|ligand)\s+)*$",
     re.IGNORECASE,
 )
@@ -1349,7 +1406,7 @@ _FINDING_MODIFIERS = rf"(?:\s+{_FINDING_MODIFIER}){{0,3}}"
 _FINDING_PASSIVE = rf"(?:is|was|remains?|ha[sd]{_FINDING_MODIFIERS}\s+been){_FINDING_MODIFIERS}\s+{_FINDING_RESULT}\b"
 # A finding may introduce a that-clause or name the pair as its direct object.
 _FINDING_LINK_RE = re.compile(
-    rf"\b(?:{_FINDING_RESULT}|showed|(?:show|confirm|observe|find|demonstrate|determine|detect|validate)s?|"
+    rf"\b(?:{_FINDING_RESULT}|showed|report(?:s|ed)?|(?:show|confirm|observe|find|demonstrate|determine|detect|validate)s?|"
     rf"establish(?:es)?|(?:verif|identif)(?:y|ies)){_FINDING_MODIFIERS}\s+"
     rf"(?:that\s+|(?P<object>(?:an?|the)\s+{_CONTACT_WORD}\s+{_BETWEEN}))", re.IGNORECASE,
 )
