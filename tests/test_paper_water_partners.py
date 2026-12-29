@@ -367,10 +367,39 @@ def test_adjacent_water_absence_plural_bridges_and_compound_subject_on_6m0j(tmp_
     eng.open_structure(str(Path(__file__).resolve().parents[1] / "benchmarks" / "6M0J.cif"))
     for sentence in (
         "Lys417 and Asp30 form salt bridges (2.90 Å) with water absent from the adjacent cavity.",
+        "Lys417 and Asp30 form salt bridges (2.90 Å) withwaterabsentfromtheadjacentcavity.",
         "The salt bridge between Lys417 and Asp30 (2.90 Å), and water are absent from the adjacent cavity.",
+        "The direct salt bridge that Lys417 forms with Asp30 (2.90 Å), and ordered waters are absent from the adjacent cavity.",
     ):
         card, summary = _both_inputs(eng, sentence, "Lys417", "Asp30")
         assert card["verdict"] == "not_checked"
         assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
         for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
             assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}
+    # Singular direct salt bridge with glued adjacent-water-absent still confirms cleanly
+    ok_card, _ = _both_inputs(
+        eng,
+        "Lys417 and Asp30 form a direct salt bridge (2.90 Å) withwaterabsentfromtheadjacentcavity.",
+        "Lys417",
+        "Asp30",
+    )
+    assert ok_card["verdict"] == "confirmed"
+    assert ok_card["matched_contacts"][0]["kind"] == "SaltBridge"
+
+
+def test_adjacent_water_absence_ligand_oxygen_via_o2_on_6bur(tmp_path: Path):
+    """Ligand oxygen atom names (O1/O2) must not be mistaken for crystallographic water IDs."""
+    import gzip
+
+    fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "real_papers" / "6BUR.cif.gz"
+    cif = tmp_path / "6BUR.cif"
+    cif.write_bytes(gzip.decompress(fixture.read_bytes()))
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(cif))
+    card, _ = _both_inputs(
+        eng,
+        "Gly348 forms a direct hydrogen bond with BR8 via O2 at 2.70 Å, with water absent from the adjacent cavity.",
+        "Gly348",
+    )
+    assert card["sentence_class"] == "claim" and card["verdict"] == "confirmed"
+    assert card["matched_contacts"][0]["kind"] == "HBond"

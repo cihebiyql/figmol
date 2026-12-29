@@ -2266,18 +2266,32 @@ def test_pdf_glued_adjacent_water_absence_preserves_direct_contact_and_mismatche
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|the|hydrogen|bond|is|absent.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|no|water|in|the|binding|pocket.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|no|water|present|in|the|active|site.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|no|water|molecules|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|no|waters|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|no|solvent|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|there|is|no|water|molecule|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|there|are|no|waters|in|the|binding|pocket.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, despite|the|absence|of|water|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, despite|the|lack|of|water|in|the|binding|pocket.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|a|lack|of|water|in|the|binding|pocket.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|the|binding|pocket|is|devoid|of|water.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|the|binding|pocket|lacks|ordered|water.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, while|the|binding|pocket|lacks|any|water.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, while HOH43|is|absent|from|the|adjacent|cavity.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, while W101|is|missing|from|the|adjacent|cavity.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|binding|pocket.", "negation"),
         ("Met769 forms a direct hydrogen bond with erlotinib{d}, with|ordered|water|absent|from|the|active|site.", "negation"),
         ("Met769 forms a solvent-mediated hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
         ("Met769 forms a hydrogen bond with erlotinib bridged by a nearby water molecule{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
+        ("Met769 forms a hydrogen bond with erlotinib bridged by two water molecules{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
+        ("Met769 forms a hydrogen bond with erlotinib via a network of water molecules{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
+        ("Met769 forms a hydrogen bond with erlotinib via a buried water molecule{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
         ("Met769 forms a hydrogen bond with erlotinib via HOH43{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
         ("Met769 forms a hydrogen bond with erlotinib that is|mediated|by|water{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
-        ("The hydrogen bond between Met769 and erlotinib{d}, and water are|absent|from|the|adjacent|cavity.", "negation"),
-        ("The hydrogen bond linking Met769 and erlotinib{d}, and water are|absent|from|the|adjacent|cavity.", "negation"),
+        ("The hydrogen bond between Met769 and erlotinib{d}, and|water|are|absent|from|the|adjacent|cavity.", "negation"),
+        ("The hydrogen bond linking Met769 and erlotinib{d}, and|water|are|absent|from|the|adjacent|cavity.", "negation"),
+        ("Met769 forms a direct hydrogen bond with erlotinib{d}, and|water|is|absent|from|the|binding|pocket.", "negation"),
+        ("The direct hydrogen bond that Met769 forms with erlotinib{d}, and ordered waters are|absent|from|the|adjacent|cavity.", "negation"),
         ("Met769 does|not form a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "negation"),
         ("In|the|T790M|mutant, Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "other"),
         ("As|previously|reported, Met769 forms a direct hydrogen bond with erlotinib{d}, with|water|absent|from|the|adjacent|cavity.", "other"),
@@ -2309,5 +2323,45 @@ def test_pdf_glued_adjacent_water_absence_adversarial_controls(
         assert card["verdict"] == "not_checked", (sentence, card["verdict_reason"])
         assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
         assert not card["claimed_distances"] and not card["claimed_uncertainties"]
+        for span in card["inline_spans"]:
+            assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize(
+    ("template", "expected_verdict"),
+    [
+        ("Met769 and erlotinib form a direct hydrogen bond (2.70 angstrom) with|water|absent|from|the|adjacent|cavity.", "confirmed"),
+        ("Met769 forms a direct hydrogen bond with erlotinib via O1 at 2.70 angstrom, with|water|absent|from|the|adjacent|cavity.", "confirmed"),
+        ("Met769 and erlotinib each form a direct hydrogen bond (2.70 angstrom) with|water|absent|from|the|adjacent|cavity.", "not_checked"),
+        ("Met769 and erlotinib form hydrogen bonds (2.70 angstrom) with|water|absent|from|the|adjacent|cavity.", "not_checked"),
+        ("Met769 and erlotinib form contacts (2.70 angstrom) with|water|absent|from|the|adjacent|cavity.", "not_checked"),
+        ("Met769 and erlotinib form polar interactions (2.70 angstrom) with|water|absent|from|the|adjacent|cavity.", "not_checked"),
+    ],
+)
+def test_pdf_glued_adjacent_water_absence_pair_guards_and_via_ligand_oxygen(
+    egfr: StudioEngine, template: str, expected_verdict: str,
+):
+    """Pair-subject each/plural guards must hold identically across spaced and PDF-glued withwater seams,
+    while singular direct bonds and ligand-atom via O1 remain confirmed."""
+    parts = template.split("|")
+    n_gaps = len(parts) - 1
+    for gaps in ((" ",) * n_gaps, ("|",) * n_gaps):
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("(", r"\(").replace(")", r"\)").replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_pdf = egfr.analyze_paper_pdf(pdf)
+        res_txt = egfr.analyze_paper_text(sentence)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence and card["verdict"] == expected_verdict, (sentence, card["verdict_reason"])
+        if expected_verdict == "not_checked":
+            assert not card["matched_contacts"] and card["distance_check"] is None
+        else:
+            assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == "HBond"
         for span in card["inline_spans"]:
             assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
