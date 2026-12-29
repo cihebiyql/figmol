@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from figmol.science.interactions import InteractionReport, contact_distance_limits, format_res_label
 from figmol.science.paper_claims import (
+    CONTACT_SUBJECT_VERB,
     Entity,
     Extraction,
     Measurement,
@@ -1610,9 +1611,9 @@ _MUT1_RE = re.compile(r"(?<![A-Za-z0-9])([ACDEFGHIKLMNPQRSTVWY])(\d{2,4})([ACDEF
 _NUMBER_GOES_ON_RE = re.compile(r"[.,·]\d|\s*(?:Å|\u212b|A\u030a|[˚°º∘]\s?A|[Aa]ngstr)")
 
 _INTERACTION_CUES: list[tuple[str, re.Pattern[str]]] = [
-    ("WaterBridge", re.compile(r"water[- ]mediated|water[- ]bridge|bridging\s+water", re.IGNORECASE)),
-    ("SaltBridge", re.compile(r"salt[- ]?bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
-    ("HBond", re.compile(r"hydrogen[- ]?bond|h-?bond", re.IGNORECASE)),
+    ("WaterBridge", re.compile(r"water[-\u2010-\u2015\u2212 ]?mediated|water[-\u2010-\u2015\u2212 ]?bridge|bridging\s?water", re.IGNORECASE)),
+    ("SaltBridge", re.compile(r"salt[-\u2010-\u2015\u2212 ]?bridge|electrostatic|ion\s+pair|ionic\s+interaction", re.IGNORECASE)),
+    ("HBond", re.compile(r"hydrogen[-\u2010-\u2015\u2212 ]?bond|h[-\u2010-\u2015\u2212]?bond", re.IGNORECASE)),
     ("PiStacking", re.compile(r"(?:π|\bpi)[-\u2010-\u2015\u2212](?:π|pi\b)|stacking|stacks|stacked|aromatic\s+interaction|t-?shaped", re.IGNORECASE)),
     ("CationPi", re.compile(r"cation[-\u2010-\u2015\u2212]\s?(?:π|pi\b)|(?:π|\bpi)[-\u2010-\u2015\u2212]\s?cation", re.IGNORECASE)),
     ("CHPi", re.compile(r"\bC[-\u2010-\u2015\u2212]?H[-\u2010-\u2015\u2212]\s?(?:π|pi\b)", re.IGNORECASE)),
@@ -1632,7 +1633,11 @@ _CONTEXT_CUES: list[tuple[str, re.Pattern[str]]] = [
 
 
 # One interaction named with the words of two: "water-mediated hydrogen bond", "cation–π stacking"
-_COMPOUND_NAME_RE = re.compile(r"(water[- ]mediated)\s+(?:hydrogen[- ]?bond|h-?bond)\w*|((?:cation|C[-\u2010-\u2015\u2212]?H)[-\u2010-\u2015\u2212]\s?(?:π|pi\b))[- ]?(?:stacking|stacks|stacked)", re.IGNORECASE)
+_COMPOUND_NAME_RE = re.compile(
+    r"(water[-\u2010-\u2015\u2212 ]?mediated)\s?(?:hydrogen[-\u2010-\u2015\u2212 ]?bond|h[-\u2010-\u2015\u2212]?bond)\w*"
+    r"|((?:cation|C[-\u2010-\u2015\u2212]?H)[-\u2010-\u2015\u2212]\s?(?:π|pi\b))[- ]?(?:stacking|stacks|stacked)",
+    re.IGNORECASE,
+)
 
 
 def _stated_kinds(text: str) -> list[str]:
@@ -1714,18 +1719,17 @@ _WATER_ADJUNCT = (
     r"\s+(?:(?:an?|the|ordered|bound|structural)\s+)*water(?:\s+molecule)?"
 )
 _SHARED_SUBJECT_RE = re.compile(
-    rf"^,?\s+(?:{_WATER_ADJUNCT},?(?:\s+and)?|binds?\s+and|occup(?:ies|ying)\s+(?:the\s+)?(?:[\w-]+\s+)?(?:site|pocket|cleft|interface)(?:\s+and)?"
+    rf"^,?\s+(?:{_WATER_ADJUNCT},?(?:\s+and)?|binds?\s+and|occup(?:ies|ied|ying)\s+(?:the\s+)?(?:[\w-]+\s+)?(?:site|pocket|cleft|interface)(?:\s+and)?"
     r"|bound(?:\s+and)?|located|positioned)"
-    r"(?=\s+(?:also\s+|directly\s+)?(?:forms?|formed|makes?|made|accepts?|donates?|contacts?|interacts?)\b)", re.IGNORECASE,
+    rf"(?=\s+(?:also\s+|still\s+|directly\s+)?{CONTACT_SUBJECT_VERB})", re.IGNORECASE,
 )
 _LIGAND_SUBJECT_RE = re.compile(
-    r"\s+(?:in\s+question\s+)?(?:not\s+only\s+)?(?:\w+ly\s+|also\s+|still\s+)?"
-    r"(?:forms?|formed|makes?|made|accepts?|donates?|contacts?|interacts?|binds?|engages?|establish\w*|(?:(?:is|was)\s+(?:directly\s+)?)?hydrogen[- ]?bond\w*"
-    r"|ring|plane|group|atom|oxygen|nitrogen|carbonyl|amide|N\d+|O\d+)\b",
+    rf"(?:\s*(?:in\s+question\s+)?(?:not\s+only\s+)?(?:(?:\w+ly|also|still)\s+){{0,2}}{CONTACT_SUBJECT_VERB}"
+    r"|\s+(?:in\s+question\s+)?(?:ring|plane|group|atom|oxygen|nitrogen|carbonyl|amide|N\d+|O\d+)\b)",
     re.IGNORECASE,
 )
 _COORDINATED_ENDS_RE = re.compile(
-    r"\s+(?:(?:ring|group|atom|oxygen|nitrogen|amide|carbonyl)\s+)?and\s+(?:the\s+)?(?:(?:bound|residue|gatekeeper|side\s+chain\s+of)\s+)?",
+    r"\s?(?:(?:ring|group|atom|oxygen|nitrogen|amide|carbonyl)\s+)?and\s?(?:the\s?)?(?:(?:bound|residue|gatekeeper|side\s+chain\s+of)\s+)?",
     re.IGNORECASE,
 )
 _PARTNER_BREAK_RE = re.compile(
@@ -1952,7 +1956,7 @@ class _ClaimJudge:
         if foreign:
             return _not_checked(f"{foreign[0]} is not the ligand of the loaded structure")
         between_residues = names_mutual_contact(part) or any(
-            re.search(r"\bbetween\s+(?:the\s+)?$", text[: a.start]) and re.fullmatch(r"\s+and\s+(?:the\s+)?", text[a.end : b.start]) for a, b in zip(residues, residues[1:], strict=False)
+            re.search(r"\bbetween\s?(?:the\s?)?$", text[: a.start]) and re.fullmatch(r"\s?and\s?(?:the\s?)?", text[a.end : b.start]) for a, b in zip(residues, residues[1:], strict=False)
         )
         partners = {_contact_partner(part, m, residues, start) for m in mentions} if self.ligand and not between_residues else set()
         names_ligand = "ligand" in partners or "water" in partners
@@ -2047,13 +2051,17 @@ class _ClaimJudge:
         if m.value_a > self.limits.get(contact.kind, 0.0) + tol + 1e-9:
             # "a hydrogen bond or π stacking at 5.2 Å" with only the hydrogen bond in the model: that one never was the 5.2 Å
             return _not_checked(f"{m.value_a:g} Å is out of range for the {contact.kind} contact that was found, and no other stated kind was found", pool)
-        if self._copy_agrees(a, b, m):
+        if self._copy_agrees(a, b, m, kinds):
             return _not_checked("another copy of the residue pair in the structure agrees with the paper", pool)
         return _Verdict("distance_mismatch", f"≠ Dist {leg:.2f} Å (paper {m.value_a:.2f} Å)", "the model shows this contact at another distance", check, pool)
 
-    def _copy_agrees(self, a: _ResKey, b: _ResKey | None, m: Measurement) -> bool:
+    def _copy_agrees(self, a: _ResKey, b: _ResKey | None, m: Measurement, kinds: set[str]) -> bool:
         seqs = {a[1:], b[1:]} if b is not None else {a[1:]}
         for c in self.contacts:
+            if kinds and c.kind not in kinds:
+                continue
+            if b is None and self.ligand not in (c.receptor_resname.upper(), c.partner_resname.upper()):
+                continue
             if seqs <= {e[1:] for e in self._ends(c)}:
                 tol = _DIST_TOL.get(c.kind, 0.45) + (m.uncertainty_a or 0.0)
                 if any(abs(leg - m.value_a) <= tol for leg in _contact_entry(c)["leg_distances"]):

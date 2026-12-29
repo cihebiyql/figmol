@@ -1684,6 +1684,214 @@ def test_water_bridge_is_judged_per_leg(egfr: StudioEngine):
     assert span["verdict"] == "out_of_scope" and "per water leg" in span["verdict_reason"]
 
 
+_WB_TIERS = [
+    ("", "confirmed_kind_only"),
+    (" at 2.78 Å", "confirmed"),
+    (" at 3.80 Å", "distance_mismatch"),
+    (" at 3.3 ± 0.8 Å", "confirmed_wide_tolerance"),
+]
+
+
+@pytest.mark.parametrize(("d", "expected"), _WB_TIERS)
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "retained", "retains", "maintained", "maintains",
+        "preserved", "preserves", "sustained", "sustains",
+        "kept", "keeps", "formed", "forms", "established", "establishes",
+        "has retained", "has maintained", "is maintaining",
+    ],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Erlotinib {verb} a water bridge with Thr766{d}.",
+        "Thr766 {verb} a water bridge with erlotinib{d}.",
+        "Erlotinib {verb} a water-mediated hydrogen bond with Thr766{d}.",
+        "Thr766 {verb} a water-mediated hydrogen bond with erlotinib{d}.",
+        "The inhibitor {verb} a bridging water interaction with Thr766{d}.",
+        "AQ4 {verb} a water bridge with Thr766{d}.",
+    ],
+)
+def test_water_bridge_synonym_verbs_both_orders_and_tiers(
+    egfr: StudioEngine, template: str, verb: str, d: str, expected: str,
+):
+    text = template.format(verb=verb, d=d)
+    card = _claim(egfr, text)
+    assert card["sentence"] == text and card["sentence_class"] == "claim"
+    assert card["verdict"] == expected, (text, card["verdict_reason"])
+    assert card["claimed_kinds"] == ["WaterBridge"]
+    assert card["residue_keys"] == ["Thr766"]
+    (span,) = card["inline_spans"]
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Thr766"
+    assert card["matched_contacts"] and all(
+        c["kind"] == "WaterBridge" and "Thr766" in c["pair_label"] and "AQ4" in c["pair_label"]
+        for c in card["matched_contacts"]
+    )
+    if expected == "confirmed":
+        assert card["distance_check"]["measured_a"] == 2.78
+        assert card["distance_check"]["water_legs"] == [2.78, 3.1]
+    elif expected == "distance_mismatch":
+        assert card["distance_check"]["claimed_a"] == 3.8
+        assert card["distance_check"]["measured_a"] == 3.1
+        assert card["distance_check"]["within_tolerance"] is False
+
+
+@pytest.mark.parametrize(("d", "expected"), _WB_TIERS)
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "A water bridge with Thr766 was {verb} by erlotinib{d}.",
+        "A water bridge with erlotinib was {verb} by Thr766{d}.",
+        "A water bridge is {verb} by erlotinib with Thr766{d}.",
+        "A water bridge between erlotinib and Thr766 was {verb}{d}.",
+        "A water bridge between Thr766 and erlotinib was {verb}{d}.",
+        "A water-mediated hydrogen bond with Thr766 was {verb} by erlotinib{d}.",
+        "Erlotinib binds in the pocket and {verb} a water bridge with Thr766{d}.",
+        "Erlotinib occupies the ATP cleft and {verb} a water bridge with Thr766{d}.",
+    ],
+)
+def test_water_bridge_passive_between_and_shared_subject_both_orders(
+    egfr: StudioEngine, template: str, verb: str, d: str, expected: str,
+):
+    text = template.format(verb=verb, d=d)
+    card = _claim(egfr, text)
+    assert card["verdict"] == expected, (text, card["verdict_reason"])
+    assert card["claimed_kinds"] == ["WaterBridge"]
+    assert card["matched_contacts"] and all(c["kind"] == "WaterBridge" for c in card["matched_contacts"])
+    (span,) = card["inline_spans"]
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Thr766"
+
+
+@pytest.mark.parametrize("d", ["", " at 2.70 Å"])
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Erlotinib {verb} a water bridge with Met769{d}.",
+        "Met769 {verb} a water bridge with erlotinib{d}.",
+        "Erlotinib {verb} a water-mediated hydrogen bond with Met769{d}.",
+        "Met769 {verb} a water-mediated H-bond with erlotinib{d}.",
+        "Erlotinib {verb} a watermediated hydrogen bond with Met769{d}.",
+        "Erlotinib {verb} a water-mediatedhydrogen bond with Met769{d}.",
+        "Erlotinib {verb} a waterbridge with Met769{d}.",
+        "A water bridge with Met769 was {verb} by erlotinib{d}.",
+    ],
+)
+def test_water_bridge_never_misattributes_direct_hbond(egfr: StudioEngine, template: str, verb: str, d: str):
+    """Met769 has a direct H-bond (2.70 Å) and no water bridge: water-bridge wording must never confirm via HBond."""
+    text = template.format(verb=verb, d=d)
+    card = _claim(egfr, text)
+    assert card["claimed_kinds"] == ["WaterBridge"]
+    assert card["verdict"] == "partial", (text, card["verdict_reason"])
+    assert card["distance_check"] is None
+    (span,) = card["inline_spans"]
+    assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Met769"
+
+
+@pytest.mark.parametrize("d", ["", " at 2.78 Å", " at 3.80 Å", " at 3.3 ± 0.8 Å"])
+@pytest.mark.parametrize(
+    ("template", "expected_class"),
+    [
+        # Negations in both orders (spaced and glued)
+        ("Erlotinib did not retain a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib didnotretain a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib failed to maintain a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib failedtomaintain a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib does not preserve a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib could not sustain a water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib kept no water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib keptno water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib retained no water bridge with Thr766{d}.", "negation"),
+        ("Erlotinib retainednowater bridge with Thr766{d}.", "negation"),
+        ("No water bridge between erlotinib and Thr766 was maintained{d}.", "negation"),
+        ("Nowater bridge between erlotinib and Thr766 was maintained{d}.", "negation"),
+        ("The water bridge between erlotinib and Thr766 is absent{d}.", "negation"),
+        ("A water bridge with Thr766 was not retained by erlotinib{d}.", "negation"),
+        ("A water bridge with Thr766 was notmaintained by erlotinib{d}.", "negation"),
+        ("Thr766 did not retain a water bridge with erlotinib{d}.", "negation"),
+        ("Thr766 failed to maintain a water bridge with erlotinib{d}.", "negation"),
+        ("Thr766 preserved no water bridge with erlotinib{d}.", "negation"),
+        # Prior / other structure / external attribution / foreign ligand
+        ("In a prior structure, erlotinib retained a water bridge with Thr766{d}.", "other"),
+        ("As previously reported, erlotinib maintained a water bridge with Thr766{d}.", "other"),
+        ("In another complex, erlotinib preserved a water bridge with Thr766{d}.", "other"),
+        ("In the T790M mutant, erlotinib sustained a water bridge with Thr766{d}.", "other"),
+        ("In the apo form, Thr766 kept a water bridge with erlotinib{d}.", "other"),
+        ("Stamos et al. (2002) reported that erlotinib retained a water bridge with Thr766{d}.", "other"),
+        ("Gefitinib retained a water bridge with Thr766{d}.", "claim"),
+        ("In PDB 7DF4, erlotinib maintained a water bridge with Thr766{d}.", "claim"),
+    ],
+)
+def test_water_bridge_negated_and_other_structure_controls_both_orders(
+    egfr: StudioEngine, template: str, expected_class: str, d: str,
+):
+    text = template.format(d=d)
+    card = _claim(egfr, text)
+    assert card["sentence_class"] == expected_class, (text, card["class_evidence"])
+    assert card["verdict"] == "not_checked", (text, card["verdict_reason"])
+    assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+    if expected_class != "claim":
+        assert not card["claimed_distances"] and not card["claimed_uncertainties"]
+    for span in card["inline_spans"]:
+        assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Erlotinib is retained in the pocket, and Thr766 forms a water bridge at 2.78 Å.",
+        "Erlotinib is maintained in the pocket where Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib is preserved in the binding site, whereas Met769 forms a hydrogen bond at 2.70 Å.",
+        "Erlotinib is kept in the cleft while Thr766 forms a water bridge at 2.78 Å.",
+    ],
+)
+def test_water_bridge_passive_ligand_in_pocket_does_not_fabricate_partner(egfr: StudioEngine, text: str):
+    card = _claim(egfr, text)
+    assert card["verdict"] in ("partial", "not_checked")
+    assert not card["matched_contacts"] and card["distance_check"] is None
+
+
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])
+def test_water_bridge_residue_pair_both_orders(tmp_path: Path, verb: str):
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(BENCH / "5O45.cif"))
+    for text, expected in (
+        (f"Trp10 {verb} a water bridge with Arg113 at 2.85 Å.", "confirmed"),
+        (f"Arg113 {verb} a water bridge with Trp10 at 2.85 Å.", "confirmed"),
+        (f"Trp10 {verb} a water-mediated hydrogen bond with Arg113 at 3.95 Å.", "distance_mismatch"),
+        (f"Arg113 {verb} a water-mediated hydrogen bond with Trp10 at 3.95 Å.", "distance_mismatch"),
+        (f"Trp10{verb} a waterbridge withArg113 at 2.85 Å.", "confirmed"),
+    ):
+        card = _claim(eng, text)
+        assert card["verdict"] == expected and card["claimed_kinds"] == ["WaterBridge"]
+        assert card["matched_contacts"] and card["matched_contacts"][0]["kind"] == "WaterBridge"
+        for span in card["inline_spans"]:
+            assert text[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
+
+
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept"])
+def test_water_subject_invariants_preserved_for_stability_verbs(egfr: StudioEngine, ace2: StudioEngine, verb: str):
+    """Water-as-subject and water-as-object guards remain intact for stability verbs."""
+    for text in (
+        f"Erlotinib and Met769 {verb} hydrogen bonds with the same water molecule at 2.7 Å.",
+        f"A water molecule {verb} a hydrogen bond with erlotinib and Met769 at 2.7 Å.",
+        f"A water molecule bound to erlotinib {verb} a hydrogen bond with Met769 at 2.7 Å.",
+    ):
+        card = _claim(egfr, text)
+        assert card["verdict"] in ("not_checked", "partial")
+        assert not card["matched_contacts"] and card["distance_check"] is None
+    direct = _claim(egfr, f"Erlotinib and Met769 {verb} a direct hydrogen bond (2.7 Å) with a nearby water molecule (W1) present.")
+    assert direct["verdict"] == "confirmed" and direct["matched_contacts"][0]["kind"] == "HBond"
+    for text in (
+        f"The water molecule between Asn487 and Tyr83 {verb} a hydrogen bond at 2.8 Å.",
+        f"Asn487 and Tyr83 {verb} hydrogen bonds with the same water molecule at 2.8 Å.",
+    ):
+        card = _claim(ace2, text)
+        assert card["verdict"] == "not_checked" and not card["matched_contacts"] and card["distance_check"] is None
+
+
 def test_misread_warning_decides_nothing(egfr: StudioEngine):
     for written, warned in (("199", False), ("200", False), ("948", True)):
         claim = _claim(egfr, f"{HB} at {written} Å.")

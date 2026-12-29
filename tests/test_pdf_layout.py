@@ -1973,3 +1973,125 @@ def test_pdf_glued_prior_external_negated_reported_never_confirm(
         assert card["sentence_class"] == expected_class, (sentence, card["class_evidence"])
         assert not card["claimed_distances"] and not card["claimed_uncertainties"] and not card["matched_contacts"]
         assert card["distance_check"] is None and card["scope_check"] is None
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize("verb", ["retained", "maintained", "preserved", "sustained", "kept", "formed", "established"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Erlotinib|{verb}|a|water|bridge|with|Thr766",
+        "Thr766|{verb}|a|water|bridge|with|erlotinib",
+        "Erlotinib|{verb}|a|water-mediated|hydrogen|bond|with|Thr766",
+        "Thr766|{verb}|a|water-mediated|hydrogen|bond|with|erlotinib",
+        "The|inhibitor|{verb}|a|water|bridge|with|Thr766",
+        "A|water|bridge|with|Thr766|was|{verb}|by|erlotinib",
+        "A|water|bridge|with|erlotinib|was|{verb}|by|Thr766",
+        "A|water|bridge|between|erlotinib|and|Thr766|was|{verb}",
+    ],
+)
+def test_pdf_water_bridge_verbs_both_orders_spaced_and_glued(
+    egfr: StudioEngine, template: str, verb: str, tier: int,
+):
+    """Water-bridge claims with stability/formation verbs must verify identically across both partner orders,
+    ordinary spaces, and PDF-glued TJ word seams without degrading to partial or losing span offsets."""
+    distance = ("", " at 2.78 angstrom", " at 3.80 angstrom", " at 3.3 +/- 0.8 angstrom")[tier]
+    expected_verdict = ("confirmed_kind_only", "confirmed", "distance_mismatch", "confirmed_wide_tolerance")[tier]
+    parts = (template.format(verb=verb) + distance + ".").split("|")
+    n_gaps = len(parts) - 1
+    # Cover ordinary spaces, every single glued seam, adjacent double-glued seams, and fully glued text.
+    gap_vectors = [
+        (" ",) * n_gaps,
+        ("|",) * n_gaps,
+        *(tuple("|" if j == i else " " for j in range(n_gaps)) for i in range(n_gaps)),
+    ]
+    for gaps in gap_vectors:
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_txt = egfr.analyze_paper_text(sentence)
+        res_pdf = egfr.analyze_paper_pdf(pdf)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        assert egfr.reground_active_paper() == res_pdf
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence
+        assert card["sentence_class"] == "claim"
+        assert card["verdict"] == expected_verdict, (sentence, card["verdict_reason"])
+        assert card["claimed_kinds"] == ["WaterBridge"]
+        assert card["residue_keys"] == ["Thr766"]
+        (span,) = card["inline_spans"]
+        assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"] == "Thr766"
+        assert card["matched_contacts"] and all(
+            m["kind"] == "WaterBridge" and "Thr766" in m["pair_label"] and "AQ4" in m["pair_label"]
+            for m in card["matched_contacts"]
+        )
+        if tier == 1:
+            assert card["distance_check"]["measured_a"] == 2.78
+            assert card["distance_check"]["water_legs"] == [2.78, 3.1]
+        elif tier == 2:
+            assert card["distance_check"]["claimed_a"] == 3.8
+            assert card["distance_check"]["within_tolerance"] is False
+
+
+@pytest.mark.parametrize("tier", range(4))
+@pytest.mark.parametrize(
+    ("template", "expected_class", "expected_verdict"),
+    [
+        ("Erlotinib|did|not|retain|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("Erlotinib|failed|to|maintain|a|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("Erlotinib|retained|no|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("Erlotinib|kept|no|water|bridge|with|Thr766", "negation", "not_checked"),
+        ("No|water|bridge|between|erlotinib|and|Thr766|was|maintained", "negation", "not_checked"),
+        ("The|water|bridge|between|erlotinib|and|Thr766|is|absent", "negation", "not_checked"),
+        ("A|water|bridge|with|Thr766|was|not|retained|by|erlotinib", "negation", "not_checked"),
+        ("Thr766|did|not|preserve|a|water|bridge|with|erlotinib", "negation", "not_checked"),
+        ("In a|prior|structure, erlotinib|retained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("As|previously|reported, erlotinib|maintained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("In the|T790M|mutant, erlotinib|sustained|a|water|bridge|with|Thr766", "other", "not_checked"),
+        ("In|another|complex, Thr766|preserved|a|water|bridge|with|erlotinib", "other", "not_checked"),
+        # Water-bridge wording on direct-HBond-only Met769 must stay partial (WaterBridge), never confirm as HBond.
+        ("Erlotinib|maintained|a|water-mediated|hydrogen|bond|with|Met769", "claim", "partial"),
+        ("Met769|retained|a|water|bridge|with|erlotinib", "claim", "partial"),
+        # Water-as-subject / water-as-object guards remain intact across stability verbs in PDF extraction.
+        ("Erlotinib and Met769 preserved hydrogen bonds with the same water molecule", "claim", "not_checked"),
+        ("A water molecule sustained a hydrogen bond with erlotinib and Met769", "claim", "not_checked"),
+    ],
+)
+def test_pdf_glued_water_bridge_negated_other_and_direct_bond_controls(
+    egfr: StudioEngine, template: str, expected_class: str, expected_verdict: str, tier: int,
+):
+    value = 2.70 if "Met769" in template else 2.78
+    distance = ("", f" at {value} angstrom", " at 3.80 angstrom", " at 3.3 +/- 0.8 angstrom")[tier]
+    parts = (template + distance + ".").split("|")
+    n_gaps = len(parts) - 1
+    gap_vectors = [(" ",) * n_gaps] if n_gaps == 0 else [(" ",) * n_gaps, ("|",) * n_gaps]
+    for gaps in gap_vectors:
+        raw = parts[0] + "".join(g + p for g, p in zip(gaps, parts[1:], strict=True))
+        sentence = raw.replace("|", "")
+        words = raw.replace("|", ") -120 (")
+        pdf = _build_pdf([
+            b"BT /F1 8 Tf 1 0 0 1 54 730 Tm (The structure was examined at high resolution.) Tj ET\n"
+            + f"BT /F1 7 Tf 1 0 0 1 54 700 Tm [({words})] TJ ET".encode("ascii")
+        ])
+        res_pdf = egfr.analyze_paper_pdf(pdf)
+        res_txt = egfr.analyze_paper_text(sentence)
+        assert res_pdf["extraction_status"] == "ok"
+        assert res_pdf["claims"] == res_txt["claims"] and res_pdf["summary"] == res_txt["summary"]
+        (card,) = res_pdf["claims"]
+        assert card["sentence"] == sentence
+        assert card["sentence_class"] == expected_class, (sentence, card["class_evidence"])
+        assert card["verdict"] == expected_verdict, (sentence, card["verdict_reason"])
+        assert card["distance_check"] is None and card["scope_check"] is None
+        if expected_verdict == "not_checked":
+            assert not card["matched_contacts"]
+            if expected_class != "claim":
+                assert not card["claimed_distances"] and not card["claimed_uncertainties"]
+        else:
+            assert card["claimed_kinds"] == ["WaterBridge"]
+        for span in card["inline_spans"]:
+            assert sentence[span["start"]:span["end"]] == span["raw"] == span["residue_key"]
