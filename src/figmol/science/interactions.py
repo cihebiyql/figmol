@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import gemmi
 import numpy as np
@@ -50,6 +51,34 @@ _REEXPORTS = (
     _build_ligand_2d_layout,
     _build_ppi_ribbon_2d_layout,
 )
+
+
+# Detection limits that are not user settings (Å)
+METAL_CUTOFF = 2.75
+WATER_LEG_CUTOFF = 3.5  # each of the two water-atom distances of a water bridge
+SPI_CUTOFF = 5.2
+CHPI_CUTOFF = 4.2
+AMIDE_PI_CUTOFF = 4.4
+# Bonds annotated in the file are taken as they are; this is the longest one the structure loader infers itself
+COVALENT_CUTOFF = 2.25
+
+
+def contact_distance_limits(rules: InteractionRuleSpec) -> dict[str, float]:
+    """Longest distance a contact record of each kind can carry in a run with these rules. A water bridge counts per leg."""
+    limits = {
+        "HBond": rules.hbond_cutoff,
+        "SaltBridge": rules.salt_bridge_cutoff,
+        "PiStacking": rules.pi_stacking_cutoff,
+        "CationPi": rules.cation_pi_cutoff,
+        "Halogen": rules.halogen_cutoff,
+        "Hydrophobic": rules.hydrophobic_cutoff,
+        "WaterBridge": WATER_LEG_CUTOFF,
+        "Metal": METAL_CUTOFF,
+        "CovalentBridge": COVALENT_CUTOFF,
+    }
+    if rules.include_weak_pi:
+        limits |= {"SPi": SPI_CUTOFF, "CHPi": CHPI_CUTOFF, "AmidePi": AMIDE_PI_CUTOFF}
+    return limits
 
 
 # Charged heavy-atom groups (NO carbon ARG.CZ! HIS only charged when protonate_his=True)
@@ -179,6 +208,24 @@ class InteractionReport:
     polar_buried_area_a2: float = 0.0
     steric_clashes: list[dict[str, Any]] = field(default_factory=list)
     permeability_radar: dict[str, Any] = field(default_factory=dict)
+    # Empty selections have the same numeric defaults as a computed interface with no contacts.
+    interface_evaluated: bool = False
+
+    def _for_complex(self, cpx: CanonicalComplex) -> InteractionReport:
+        """Keep cached geometry private and bind confidence only for the current input."""
+        report = deepcopy(self)
+        if cpx.plddt_detected:
+            # The ribbon already serialized a subset of contacts before confidence was bound.
+            bridges = {b["id"]: b for b in report.layout_2d.get("covalent_bridges", [])}
+            for contact in report.contacts:
+                values = (
+                    cpx.residue_plddt(contact.partner_chain, contact.partner_auth_seq, contact.partner_icode),
+                    cpx.residue_plddt(contact.receptor_chain, contact.receptor_auth_seq, contact.receptor_icode),
+                )
+                contact.plddt_min = min((v for v in values if v is not None), default=None)
+                if contact.id in bridges:
+                    bridges[contact.id]["plddt_min"] = contact.to_dict()["plddt_min"]
+        return report
 
     def to_dict(self, numbering: str = "auth") -> dict[str, Any]:
         return {
@@ -449,6 +496,8 @@ def _assign_chemistry_and_roles(
                     a["is_positive_center"] = True
                 if rname in NEG_GROUPS and aname in NEG_GROUPS[rname]:
                     a["is_negative_center"] = True
+                if rname in AROMATIC_RES and aname in AROMATIC_RES[rname]:
+                    a["in_aromatic_ring"] = True
                 if el == "C" and aname not in {"C", "CA"} and not any(ne in {"N", "O"} for ne in nbr_els):
                     # Strict PLIP/ProLIF apolar carbon rule: carbon bonded ONLY to C / S (never bonded to N/O!)
                     a["is_apolar_carbon"] = True
@@ -743,14 +792,37 @@ def _extract_amide_planes(atoms: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return planes
 
 
+class _InteractionKey(NamedTuple):
+    """Keep chain IDs and residue selectors lossless, including blank IDs and numeric insertion codes."""
+
+    sha256: str
+    assembly_mode: str
+    receptor_chains: tuple[str, ...]
+    partner_chains: tuple[str, ...]
+    partner_kind: str
+    partner_resname: str | None
+    partner_auth_seq: int | None
+    partner_icode: str
+    numbering: str
+    hbond_cutoff: float
+    salt_bridge_cutoff: float
+    pi_stacking_cutoff: float
+    cation_pi_cutoff: float
+    halogen_cutoff: float
+    hydrophobic_cutoff: float
+    show_imhb: bool
+    protonate_his: bool
+    include_weak_pi: bool
+
+
 class InteractionEngine:
     """T1 v2 cached interaction engine: CCD chemistry, hybridization lone-pair cones, explicit H, ΔSASA & clashes."""
 
     def __init__(self) -> None:
-        self._cache: OrderedDict[str, InteractionReport] = OrderedDict()
+        self._cache: OrderedDict[_InteractionKey, InteractionReport] = OrderedDict()
         self._max_cache = 24
 
-    def _cache_put(self, cache_key: str, report: InteractionReport) -> InteractionReport:
+    def _cache_put(self, cache_key: _InteractionKey, report: InteractionReport) -> InteractionReport:
         """Insert into the LRU cache, evicting oldest entries so empty reports can never grow it unbounded."""
         self._cache[cache_key] = report
         self._cache.move_to_end(cache_key)
@@ -812,14 +884,29 @@ class InteractionEngine:
             partner_auth_seq = cpx.default_partner_auth_seq
             partner_icode = cpx.default_partner_icode
 
-        cache_key = (
-            f"v4:{cpx.sha256}:{cpx.active_assembly_mode}:{','.join(rec_chs)}:{','.join(par_chs)}:{par_res}:{partner_auth_seq}{partner_icode}:{numbering}:"
-            f"{rules.hbond_cutoff}:{rules.salt_bridge_cutoff}:{rules.pi_stacking_cutoff}:"
-            f"{rules.hydrophobic_cutoff}:{rules.show_imhb}:{rules.protonate_his}:{rules.include_weak_pi}"
+        cache_key = _InteractionKey(
+            sha256=cpx.sha256,
+            assembly_mode=cpx.active_assembly_mode,
+            receptor_chains=tuple(rec_chs),
+            partner_chains=tuple(par_chs),
+            partner_kind=cpx.partner_kind,
+            partner_resname=par_res,
+            partner_auth_seq=partner_auth_seq,
+            partner_icode=partner_icode,
+            numbering=numbering,
+            hbond_cutoff=rules.hbond_cutoff,
+            salt_bridge_cutoff=rules.salt_bridge_cutoff,
+            pi_stacking_cutoff=rules.pi_stacking_cutoff,
+            cation_pi_cutoff=rules.cation_pi_cutoff,
+            halogen_cutoff=rules.halogen_cutoff,
+            hydrophobic_cutoff=rules.hydrophobic_cutoff,
+            show_imhb=rules.show_imhb,
+            protonate_his=rules.protonate_his,
+            include_weak_pi=rules.include_weak_pi,
         )
         if cache_key in self._cache:
             self._cache.move_to_end(cache_key)
-            return self._cache[cache_key]
+            return self._cache[cache_key]._for_complex(cpx)
 
         st = cpx._gemmi_structure
         assert st is not None
@@ -842,7 +929,7 @@ class InteractionEngine:
                 layout_2d={"mode": "ppi_ribbon_2d", "left_nodes": [], "right_nodes": [], "edges": [], "imhb_arcs": [], "covalent_bridges": []},
                 engine_meta={"engine": "FigMOL v3 CCD & Hybridization-Cone Interaction Engine"},
             )
-            return self._cache_put(cache_key, empty)
+            return self._cache_put(cache_key, empty)._for_complex(cpx)
 
         is_ligand_mode = par_res is not None
         target_lig_seq = (int(partner_auth_seq), partner_icode.strip()) if (is_ligand_mode and partner_auth_seq is not None) else None
@@ -931,7 +1018,7 @@ class InteractionEngine:
                 layout_2d={"mode": "ppi_ribbon_2d", "left_nodes": [], "right_nodes": [], "edges": [], "imhb_arcs": [], "covalent_bridges": []},
                 engine_meta={"engine": "FigMOL v3 CCD & Hybridization-Cone Interaction Engine"},
             )
-            return self._cache_put(cache_key, empty)
+            return self._cache_put(cache_key, empty)._for_complex(cpx)
 
         # 8.5 Å KD-Tree pre-cut (on receptor AND on huge protein partners >600 atoms!)
         p_coords = np.array([a["coord"] for a in partner_atoms], dtype=float)
@@ -959,24 +1046,23 @@ class InteractionEngine:
 
         # Collect covalent pairs & bridged atoms (STRICTLY excluding intra-receptor disulfides/glycans in ligand mode!)
         is_cyclic_partner_chain = any(c.auth_asym_id in par_ch_set and c.is_cyclic for c in cpx.chains)
-        cov_set: set[tuple[str, int, str, str, int, str]] = set()
+        cov_set: set[tuple[str, int, str, str, str, int, str, str]] = set()
         cov_atoms: set[tuple[str, int, str, str]] = set()
-
-        def _min_plddt(ch1: str, seq1: int, ic1: str, ch2: str, seq2: int, ic2: str) -> float | None:
-            vals = [v for v in (cpx.residue_plddt(ch1, seq1, ic1), cpx.residue_plddt(ch2, seq2, ic2)) if v is not None]
-            return min(vals) if vals else None
 
         rec_res_keys: set[tuple[str, int, str]] = {(a["chain"], int(a["auth_seq"]), str(a["icode"])) for a in receptor_atoms}
         for b in cpx.covalent_bonds:
-            cov_set.add((b.chain1, b.auth_seq1, b.atom1, b.chain2, b.auth_seq2, b.atom2))
-            cov_set.add((b.chain2, b.auth_seq2, b.atom2, b.chain1, b.auth_seq1, b.atom1))
-            cov_atoms.add((b.chain1, b.auth_seq1, "", b.atom1))
-            cov_atoms.add((b.chain2, b.auth_seq2, "", b.atom2))
+            res1 = (b.chain1, b.auth_seq1, b.icode1.strip())
+            res2 = (b.chain2, b.auth_seq2, b.icode2.strip())
+            cov_set.add((*res1, b.atom1, *res2, b.atom2))
+            cov_set.add((*res2, b.atom2, *res1, b.atom1))
+            cov_atoms.add((*res1, b.atom1))
+            cov_atoms.add((*res2, b.atom2))
 
-            side1_is_partner = (b.chain1, b.auth_seq1, "") in partner_res_keys or (is_ligand_mode and b.chain1 == par_ch and b.resname1 == par_res)
-            side2_is_partner = (b.chain2, b.auth_seq2, "") in partner_res_keys or (is_ligand_mode and b.chain2 == par_ch and b.resname2 == par_res)
-            side1_is_receptor = (b.chain1, b.auth_seq1, "") in rec_res_keys or (not is_ligand_mode and b.chain1 in rec_ch_set)
-            side2_is_receptor = (b.chain2, b.auth_seq2, "") in rec_res_keys or (not is_ligand_mode and b.chain2 in rec_ch_set)
+            # The selected ligand can have another copy with the same name and author number.
+            side1_is_partner = res1 in partner_res_keys
+            side2_is_partner = res2 in partner_res_keys
+            side1_is_receptor = res1 in rec_res_keys or (not is_ligand_mode and b.chain1 in rec_ch_set)
+            side2_is_receptor = res2 in rec_res_keys or (not is_ligand_mode and b.chain2 in rec_ch_set)
 
             is_inter_entity = (side1_is_partner and side2_is_receptor and not side2_is_partner) or (
                 side2_is_partner and side1_is_receptor and not side1_is_partner
@@ -991,12 +1077,12 @@ class InteractionEngine:
             if is_inter_entity or is_partner_cyclic_closure:
                 # Always orient partner_* on the partner side and receptor_* on the receptor side!
                 flip = is_inter_entity and side2_is_partner and not side1_is_partner
+                partner = (*res1, b.resname1, b.label_seq1, b.atom1, b.coord1)
+                receptor = (*res2, b.resname2, b.label_seq2, b.atom2, b.coord2)
                 if flip:
-                    pc1, pr1, ps1, pl1, pa1, pco1 = b.chain2, b.resname2, b.auth_seq2, b.label_seq2, b.atom2, b.coord2
-                    rc2, rr2, rs2, rl2, ra2, rco2 = b.chain1, b.resname1, b.auth_seq1, b.label_seq1, b.atom1, b.coord1
-                else:
-                    pc1, pr1, ps1, pl1, pa1, pco1 = b.chain1, b.resname1, b.auth_seq1, b.label_seq1, b.atom1, b.coord1
-                    rc2, rr2, rs2, rl2, ra2, rco2 = b.chain2, b.resname2, b.auth_seq2, b.label_seq2, b.atom2, b.coord2
+                    partner, receptor = receptor, partner
+                pc1, ps1, pic1, pr1, pl1, pa1, pco1 = partner
+                rc2, rs2, ric2, rr2, rl2, ra2, rco2 = receptor
                 contacts.append(
                     ContactRecord(
                         id=f"cov_{len(contacts)+1}",
@@ -1004,18 +1090,19 @@ class InteractionEngine:
                         partner_chain=pc1,
                         partner_resname=pr1,
                         partner_auth_seq=ps1,
+                        partner_icode=pic1,
                         partner_label_seq=pl1,
                         partner_atom=pa1,
                         partner_coord=pco1,
                         receptor_chain=rc2,
                         receptor_resname=rr2,
                         receptor_auth_seq=rs2,
+                        receptor_icode=ric2,
                         receptor_label_seq=rl2,
                         receptor_atom=ra2,
                         receptor_coord=rco2,
                         distance=b.distance,
                         evidence_level="annotated" if not b.repaired else "heavy_atom",
-                        plddt_min=_min_plddt(pc1, ps1, "", rc2, rs2, ""),
                     )
                 )
 
@@ -1032,14 +1119,14 @@ class InteractionEngine:
         r_rings = _residue_aromatic_rings(near_receptor_atoms, r_mols)
 
         # Build 1-2 & 1-3 covalent warhead exclusion set so covalent inhibitors NEVER trigger false steric clashes!
-        p_key_to_idx = {(a["chain"], a["auth_seq"], a["atom_name"]): i for i, a in enumerate(active_partner_atoms)}
-        r_key_to_idx = {(a["chain"], a["auth_seq"], a["atom_name"]): i for i, a in enumerate(near_receptor_atoms)}
+        p_key_to_idx = {(a["chain"], a["auth_seq"], a["icode"], a["atom_name"]): i for i, a in enumerate(active_partner_atoms)}
+        r_key_to_idx = {(a["chain"], a["auth_seq"], a["icode"], a["atom_name"]): i for i, a in enumerate(near_receptor_atoms)}
         cov_exclude_pairs: set[tuple[int, int]] = set()
         for c in contacts:
             if c.kind != "CovalentBridge":
                 continue
-            pi = p_key_to_idx.get((c.partner_chain, c.partner_auth_seq, c.partner_atom))
-            ri = r_key_to_idx.get((c.receptor_chain, c.receptor_auth_seq, c.receptor_atom))
+            pi = p_key_to_idx.get((c.partner_chain, c.partner_auth_seq, c.partner_icode, c.partner_atom))
+            ri = r_key_to_idx.get((c.receptor_chain, c.receptor_auth_seq, c.receptor_icode, c.receptor_atom))
             if pi is not None and ri is not None:
                 p_zone = [pi] + p_adj[pi]
                 r_zone = [ri] + r_adj[ri]
@@ -1105,7 +1192,6 @@ class InteractionEngine:
                                 receptor_coord=[round(float(x), 3) for x in ra_best["coord"]],
                                 distance=best_d,
                                 evidence_level="heavy_atom",
-                                plddt_min=_min_plddt(pg["chain"], pg["auth_seq"], pg["icode"], rg["chain"], rg["auth_seq"], rg["icode"]),
                                 buried_sasa_a2=sasa_rec.get((rg["chain"], rg["auth_seq"], rg["icode"]), {}).get("buried_sasa_a2"),
                             )
                         )
@@ -1124,14 +1210,14 @@ class InteractionEngine:
                         continue
                     ra = near_receptor_atoms[r_i]
                     d = float(np.linalg.norm(pa["coord"] - ra["coord"]))
-                    if (pa["chain"], pa["auth_seq"], pa["atom_name"], ra["chain"], ra["auth_seq"], ra["atom_name"]) in cov_set:
+                    if (pa["chain"], pa["auth_seq"], pa["icode"], pa["atom_name"], ra["chain"], ra["auth_seq"], ra["icode"], ra["atom_name"]) in cov_set:
                         continue
 
                     # 2a. Metal Coordination (Zn/Mg/Ca/Mn/Fe/Cu/Ni/Co <-> N/O/S within 1.75-2.75 Å)
                     if (pa.get("is_metal") and ra["element"] in {"N", "O", "S"}) or (
                         ra.get("is_metal") and pa["element"] in {"N", "O", "S"}
                     ):
-                        if 1.70 <= d <= 2.75:
+                        if 1.70 <= d <= METAL_CUTOFF:
                             m_atom = pa if pa.get("is_metal") else ra
                             mkey = (m_atom["chain"], m_atom["auth_seq"], m_atom["icode"], m_atom["atom_name"])
                             if metal_coord_count.get(mkey, 0) < 6:
@@ -1156,7 +1242,6 @@ class InteractionEngine:
                                         receptor_coord=[round(float(x), 3) for x in ra["coord"]],
                                         distance=d,
                                         evidence_level="heavy_atom",
-                                        plddt_min=_min_plddt(pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"]),
                                     )
                                 )
                                 cid_counter += 1
@@ -1227,7 +1312,6 @@ class InteractionEngine:
                                         acceptor_angle_deg=aang,
                                         angle_deg=dha,  # ONLY set if explicit H D-H...A angle!
                                         evidence_level=ev,
-                                        plddt_min=_min_plddt(pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"]),
                                         buried_sasa_a2=sasa_rec.get((ra["chain"], ra["auth_seq"], ra["icode"]), {}).get("buried_sasa_a2"),
                                     )
                                 )
@@ -1265,7 +1349,6 @@ class InteractionEngine:
                                         distance=d,
                                         angle_deg=cxa,  # true physical C-X···A σ-hole angle!
                                         evidence_level="heavy_atom",
-                                        plddt_min=_min_plddt(pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"]),
                                     )
                                 )
                                 cid_counter += 1
@@ -1296,7 +1379,6 @@ class InteractionEngine:
                                 receptor_coord=[round(float(x), 3) for x in ra["coord"]],
                                 distance=d,
                                 evidence_level="heavy_atom",
-                                plddt_min=_min_plddt(pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"]),
                                 buried_sasa_a2=r_sasa,
                             )
                             cid_counter += 1
@@ -1336,7 +1418,6 @@ class InteractionEngine:
                                 distance=d,
                                 angle_deg=ang,  # true ring-plane dihedral angle!
                                 evidence_level="heavy_atom",
-                                plddt_min=_min_plddt(pr["chain"], pr["auth_seq"], pr["icode"], rr["chain"], rr["auth_seq"], rr["icode"]),
                             )
                         )
                         cid_counter += 1
@@ -1376,7 +1457,6 @@ class InteractionEngine:
                             receptor_coord=[round(float(x), 3) for x in rr["center"]],
                             distance=d,
                             evidence_level="heavy_atom",
-                            plddt_min=_min_plddt(pg["chain"], pg["auth_seq"], pg["icode"], rr["chain"], rr["auth_seq"], rr["icode"]),
                         )
                     )
                     cid_counter += 1
@@ -1404,7 +1484,6 @@ class InteractionEngine:
                             receptor_coord=[round(float(x), 3) for x in rg["center"]],
                             distance=d,
                             evidence_level="heavy_atom",
-                            plddt_min=_min_plddt(pr["chain"], pr["auth_seq"], pr["icode"], rg["chain"], rg["auth_seq"], rg["icode"]),
                         )
                     )
                     cid_counter += 1
@@ -1416,7 +1495,7 @@ class InteractionEngine:
                 for a in a_list:
                     if a["element"] == "S" and a["resname"] in {"MET", "CYS"}:
                         for ring in rings_other:
-                            ok_sp, d = _above_ring(a["coord"], ring, 5.2, 2.2, 45.0)
+                            ok_sp, d = _above_ring(a["coord"], ring, SPI_CUTOFF, 2.2, 45.0)
                             if ok_sp:
                                 pa_d, ra_d = (a, ring) if p_is_atom else (ring, a)
                                 wkey = (pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"], "SPi")
@@ -1447,7 +1526,7 @@ class InteractionEngine:
                                     cid_counter += 1
                     elif a["is_apolar_carbon"] and not a.get("in_aromatic_ring"):
                         for ring in rings_other:
-                            ok_chp, d = _above_ring(a["coord"], ring, 4.2, 1.9, 55.0)
+                            ok_chp, d = _above_ring(a["coord"], ring, CHPI_CUTOFF, 1.9, 55.0)
                             if ok_chp:
                                 pa_d, ra_d = (a, ring) if p_is_atom else (ring, a)
                                 wkey = (pa_d["chain"], pa_d["auth_seq"], pa_d["icode"], ra_d["chain"], ra_d["auth_seq"], ra_d["icode"], "CHPi")
@@ -1485,7 +1564,7 @@ class InteractionEngine:
                     for ring in r_list_pi:
                         vec = ring["center"] - am["center"]
                         d = float(np.linalg.norm(vec))
-                        if 1e-4 < d <= 4.4:
+                        if 1e-4 < d <= AMIDE_PI_CUTOFF:
                             cos_ang = abs(float(np.dot(am["normal"], ring["normal"])))
                             ang = math.degrees(math.acos(min(1.0, max(0.0, cos_ang))))
                             proj = abs(float(np.dot(vec, ring["normal"])))
@@ -1534,10 +1613,10 @@ class InteractionEngine:
                     if ow is None:
                         continue
                     wc = np.array([ow.pos.x, ow.pos.y, ow.pos.z], dtype=float)
-                    p_hits = p_pol_tree.query_ball_point(wc, r=3.5)
+                    p_hits = p_pol_tree.query_ball_point(wc, r=WATER_LEG_CUTOFF)
                     if not p_hits:
                         continue
-                    r_hits = r_pol_tree.query_ball_point(wc, r=3.5)
+                    r_hits = r_pol_tree.query_ball_point(wc, r=WATER_LEG_CUTOFF)
                     if not r_hits:
                         continue
                     # Cap bifurcated pairs per water molecule at 3 closest geometrically valid bridges
@@ -1592,21 +1671,24 @@ class InteractionEngine:
                                     "d2": round(float(dr), 2),
                                     "angle_deg": round(float(w_ang), 1),
                                 },
-                                plddt_min=_min_plddt(pa["chain"], pa["auth_seq"], pa["icode"], ra["chain"], ra["auth_seq"], ra["icode"]),
                             )
                         )
                         cid_counter += 1
 
-        # 7. Smart Intramolecular H-Bonds (IMHB) on peptides/cyclic peptides (preserves beta-hairpin dual H-bonds!)
+        # 7. Smart Intramolecular H-Bonds (IMHB) on peptides/cyclic peptides (circular gap prevents N(1)-C(N) false positives!)
         partner_poly_len = next((c.polymer_length for c in cpx.chains if c.auth_asym_id == par_ch), 0)
+        is_cyclic_partner_chain = any(c.auth_asym_id == par_ch and c.is_cyclic for c in cpx.chains)
         if rules.show_imhb and not is_ligand_mode and cpx.partner_kind in ("cyclic_peptide", "peptide") and 4 <= partner_poly_len <= 40:
             p_hb_atoms = [a for a in active_partner_atoms if a.get("is_donor") or a.get("is_acceptor")]
-            seen_imhb_atoms: set[tuple[int, str, int, str]] = set()
+            seen_imhb_atoms: set[tuple[int, str, str, int, str, str]] = set()
             for i in range(len(p_hb_atoms)):
                 a1 = p_hb_atoms[i]
                 for j in range(i + 1, len(p_hb_atoms)):
                     a2 = p_hb_atoms[j]
-                    if abs(a1["auth_seq"] - a2["auth_seq"]) < 3:
+                    d_seq = abs(a1["label_seq"] - a2["label_seq"])
+                    if is_cyclic_partner_chain and partner_poly_len >= 4:
+                        d_seq = min(d_seq, max(0, partner_poly_len - d_seq))
+                    if d_seq < 3:
                         continue
                     if not ((a1["is_donor"] and a2["is_acceptor"]) or (a2["is_donor"] and a1["is_acceptor"])):
                         continue
@@ -1622,12 +1704,9 @@ class InteractionEngine:
                                 break
                     if best_im is None:
                         continue
-                    k_im = (
-                        min(a1["auth_seq"], a2["auth_seq"]),
-                        a1["atom_name"] if a1["auth_seq"] <= a2["auth_seq"] else a2["atom_name"],
-                        max(a1["auth_seq"], a2["auth_seq"]),
-                        a2["atom_name"] if a1["auth_seq"] <= a2["auth_seq"] else a1["atom_name"],
-                    )
+                    p1_ord = (a1["auth_seq"], a1["icode"], a1["atom_name"])
+                    p2_ord = (a2["auth_seq"], a2["icode"], a2["atom_name"])
+                    k_im = (*p1_ord, *p2_ord) if p1_ord <= p2_ord else (*p2_ord, *p1_ord)
                     if k_im in seen_imhb_atoms:
                         continue
                     seen_imhb_atoms.add(k_im)
@@ -1655,7 +1734,6 @@ class InteractionEngine:
                             acceptor_angle_deg=aang,
                             angle_deg=dha,
                             evidence_level=ev,
-                            plddt_min=_min_plddt(a1["chain"], a1["auth_seq"], a1["icode"], a2["chain"], a2["auth_seq"], a2["icode"]),
                         )
                     )
                     cid_counter += 1
@@ -1747,6 +1825,7 @@ class InteractionEngine:
             interface_partner_residues=sorted(par_iface.values(), key=lambda x: (-x["buried_sasa_a2"], -x["heavy_contacts"])),
             summary_counts=counts,
             layout_2d=layout_2d,
+            interface_evaluated=True,
             buried_area_a2=sasa_info["buried_area_a2"],
             apolar_buried_area_a2=sasa_info["apolar_buried_area_a2"],
             polar_buried_area_a2=sasa_info["polar_buried_area_a2"],
@@ -1765,4 +1844,4 @@ class InteractionEngine:
                 "sasa_probe_radius_A": 1.4,
             },
         )
-        return self._cache_put(cache_key, report)
+        return self._cache_put(cache_key, report)._for_complex(cpx)

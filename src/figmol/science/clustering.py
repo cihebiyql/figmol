@@ -121,6 +121,8 @@ def _cluster_with_mmseqs2(mmseqs_bin: str, items: list[tuple[str, str]], min_seq
                 f"{min_seq_id:.2f}",
                 "-c",
                 "0.7",
+                "--threads",
+                "1",
                 "-v",
                 "0",
             ],
@@ -139,9 +141,10 @@ def _cluster_with_mmseqs2(mmseqs_bin: str, items: list[tuple[str, str]], min_seq
 
         clusters = []
         assignments: dict[str, str] = {}
-        for ci, (rep, members) in enumerate(
+        for ci, (rep, raw_members) in enumerate(
             sorted(rep_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])), start=1
         ):
+            members = sorted(dict.fromkeys(raw_members))
             cl_id = f"S{ci}"
             for m in members:
                 assignments[m] = cl_id
@@ -223,7 +226,8 @@ def compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[str]:
         by_scale.setdefault(scale, []).append(c)
 
     frontier: list[tuple[str, float, float]] = []
-    for group in by_scale.values():
+    for scale in sorted(by_scale.keys()):
+        group = by_scale[scale]
         pts: list[tuple[str, float, float, float]] = []
         for c in group:
             cid = str(c.get("path") or c.get("name"))
@@ -242,6 +246,6 @@ def compute_pareto_frontier(candidates: list[dict[str, Any]]) -> list[str]:
             if not dominated:
                 frontier.append((cid_i, xi, yi))
 
-    # Best-first ordering: highest composite score, then largest buried interface area
-    frontier.sort(key=lambda t: (-t[2], -t[1]))
+    # Best-first deterministic ordering: highest composite score, largest buried interface area, then path tie-breaker
+    frontier.sort(key=lambda t: (-t[2], -t[1], t[0]))
     return [cid for cid, _, _ in frontier]

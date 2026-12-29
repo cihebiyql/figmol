@@ -3,11 +3,90 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230284C7'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Arial' font-size='18' font-weight='700' fill='white'%3EP%3C/text%3E%3C/svg%3E" />
-    <title>FigMOL — AI 蛋白结构与论文出图工坊</title>
+    <title>FigMOL — Local-First Protein Structure Figure, 3D+2D Interaction &amp; Paper Companion Studio</title>
+    <meta
+      name="description"
+      content="Open-source MIT local-first protein and peptide visualization studio for 3D+2D vector figures, Paper PDF 3D fact-checking, AF3/Boltz-2 triage, and MCP."
+    />
+    <meta name="application-name" content="FigMOL" />
+    <meta name="author" content="Qiule Yu" />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0D1117" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://cihebiyql.github.io/figmol/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="FigMOL" />
+    <meta property="og:title" content="FigMOL — Local-First Protein Structure Figure &amp; Paper Companion Studio" />
+    <meta
+      property="og:description"
+      content="Open-source MIT local-first protein and peptide visualization studio for 3D+2D vector figures, Paper PDF 3D fact-checking, AF3/Boltz-2 triage, and MCP."
+    />
+    <meta property="og:url" content="https://cihebiyql.github.io/figmol/" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <meta property="og:image" content="https://cihebiyql.github.io/figmol/og-card.png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta
+      property="og:image:alt"
+      content="FigMOL 3D protein-ligand binding pocket and 2D vector interaction diagram for EGFR 1M17"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="FigMOL — Local-First Protein Structure Figure &amp; Paper Companion Studio" />
+    <meta
+      name="twitter:description"
+      content="Open-source MIT local-first protein and peptide visualization studio for 3D+2D vector figures, Paper PDF 3D fact-checking, AF3/Boltz-2 triage, and MCP."
+    />
+    <meta name="twitter:image" content="https://cihebiyql.github.io/figmol/og-card.png" />
+    <meta
+      name="twitter:image:alt"
+      content="FigMOL 3D protein-ligand binding pocket and 2D vector interaction diagram for EGFR 1M17"
+    />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141518'/%3E%3Cpolygon points='16,4.5 26,10.2 26,21.8 16,27.5 6,21.8 6,10.2' fill='none' stroke='%2338BDF8' stroke-width='1.5' stroke-opacity='0.65'/%3E%3Ccircle cx='26' cy='10.2' r='2.1' fill='%2338BDF8'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='Inter,Arial,sans-serif' font-size='16' font-weight='800' fill='%23FFFFFF'%3EF%3C/text%3E%3C/svg%3E" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "FigMOL",
+        "alternateName": "FigMOL Studio",
+        "applicationCategory": "ScientificApplication",
+        "operatingSystem": "Windows, Linux, macOS",
+        "softwareVersion": "0.5.0",
+        "description": "Open-source (MIT) local-first protein, antibody, and peptide visualization workbench for co-registered 3D+2D vector interaction diagrams, zero-GPL Vector PDF export, Paper PDF 3D fact-checking, AF3/Boltz-2 batch triage, and a 19-tool MCP server.",
+        "url": "https://cihebiyql.github.io/figmol/",
+        "codeRepository": "https://github.com/cihebiyql/figmol",
+        "downloadUrl": "https://pypi.org/project/figmol/",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "programmingLanguage": ["Python", "TypeScript"],
+        "author": {
+          "@type": "Person",
+          "name": "Qiule Yu"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
   </head>
-  <body class="bg-[#F8FAFC] text-slate-900 antialiased selection:bg-sky-200 selection:text-slate-900">
+  <body class="antialiased selection:bg-sky-200 selection:text-slate-900">
     <div id="root"></div>
+    <noscript>
+      <main aria-label="FigMOL overview" style="max-width:720px;margin:2rem auto;padding:0 1rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;">
+        <h1>FigMOL — Structural Figure &amp; Paper Companion Studio</h1>
+        <p>
+          FigMOL is an open-source (MIT), local-first structural biology visualization workbench for publication-grade 3D+2D
+          protein, antibody, and peptide figures, Paper PDF 3D claim verification, AF3/Boltz-2 batch pose triage, and a 19-tool MCP server.
+        </p>
+        <p>JavaScript and WebGL2 are required to run the interactive Studio UI locally (<code>figmol open</code>).</p>
+        <p>
+          <a href="https://cihebiyql.github.io/figmol/">Browse the static interactive showcase</a> ·
+          <a href="https://github.com/cihebiyql/figmol">View FigMOL documentation and source code on GitHub</a>.
+        </p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -47,7 +47,7 @@ export const STRINGS = {
     titleImport: '导入蛋白 / 多肽结构',
     titleTemplates: '顶刊论文出图母版 (T1–T8)',
     titleScience: '互作、透膜雷达与修饰顾问',
-    titleExport: '出版级导出 · PPTX · 360° 视频 · MCP',
+    titleExport: '出版级矢量 PDF · PPTX · 360° 视频 · MCP',
     // Import drawer
     pdbOrPath: 'PDB / AlphaFold ID 或本地路径',
     pdbPlaceholder: '例如 1M17 / 5O45 / 本地 complex.cif 路径',
@@ -133,7 +133,7 @@ export const STRINGS = {
     titleImport: 'Open Structure',
     titleTemplates: 'Publication Templates (T1–T8)',
     titleScience: 'Interactions, Radar & Mod Advisor',
-    titleExport: 'Export · PPTX · 360° Video · MCP',
+    titleExport: 'Vector PDF · PPTX · 360° Video · MCP',
     pdbOrPath: 'PDB / AlphaFold ID or local path',
     pdbPlaceholder: 'e.g. 1M17 / 5O45 / local complex.cif path',
     dropZone: 'Click to upload, or drop a .cif / .pdb onto the canvas',
@@ -216,11 +216,12 @@ export function templateThumbKind(id: string, layoutMode: string): string {
   return byMode[layoutMode] ?? 'single';
 }
 
-/** Crisp minimal inline schematics so every template card shows its panel layout at a glance. */
-export function TemplateThumb({ kind, active }: { kind: string; active: boolean }) {
-  const frame = active ? '#0284C7' : '#CBD5E1';
-  const fill = active ? '#E0F2FE' : '#F1F5F9';
-  const ink = active ? '#0369A1' : '#94A3B8';
+/** Crisp minimal inline schematics so every template card shows its panel layout at a glance (light & dark adaptive). */
+export function TemplateThumb({ kind, active, dark = false }: { kind: string; active: boolean; dark?: boolean }) {
+  const frame = active ? (dark ? '#38BDF8' : '#0B6BCB') : dark ? '#334155' : '#CBD5E1';
+  const fill = active ? (dark ? '#172E4C' : '#E6F2FE') : dark ? '#182338' : '#F3F2EC';
+  const card = dark ? '#0F172A' : '#FFFFFF';
+  const ink = active ? (dark ? '#7DD3FC' : '#084E96') : dark ? '#64748B' : '#94A3B8';
   const box = (x: number, y: number, w: number, h: number, f = fill) => (
     <rect x={x} y={y} width={w} height={h} rx={2.5} fill={f} stroke={frame} strokeWidth={1} />
   );
@@ -237,7 +238,7 @@ export function TemplateThumb({ kind, active }: { kind: string; active: boolean 
       {kind === 'split2d' && (
         <>
           {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
+          {box(34, 2, 28, 36, card)}
           <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
           <circle cx={44} cy={14} r={3} fill="none" stroke={ink} strokeWidth={1.1} />
           <circle cx={54} cy={25} r={3} fill="none" stroke={ink} strokeWidth={1.1} />
@@ -250,7 +251,7 @@ export function TemplateThumb({ kind, active }: { kind: string; active: boolean 
           <defs>
             <linearGradient id="figmol-esp-thumb" x1="0" y1="0" x2="1" y2="0">
               <stop offset="0%" stopColor="#DC2626" stopOpacity={active ? 0.85 : 0.45} />
-              <stop offset="50%" stopColor="#F8FAFC" />
+              <stop offset="50%" stopColor={card} />
               <stop offset="100%" stopColor="#2563EB" stopOpacity={active ? 0.85 : 0.45} />
             </linearGradient>
           </defs>
@@ -267,7 +268,7 @@ export function TemplateThumb({ kind, active }: { kind: string; active: boolean 
       {kind === 'pae' && (
         <>
           {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
+          {box(34, 2, 28, 36, card)}
           <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
           {[0, 1, 2, 3].map((r) =>
             [0, 1, 2, 3].map((c) => (
@@ -287,7 +288,7 @@ export function TemplateThumb({ kind, active }: { kind: string; active: boolean 
       {kind === 'cyclic' && (
         <>
           {box(2, 2, 30, 36)}
-          {box(34, 2, 28, 36, '#FFFFFF')}
+          {box(34, 2, 28, 36, card)}
           <circle cx={17} cy={20} r={9} fill="none" stroke={ink} strokeWidth={1.4} />
           <circle cx={48} cy={20} r={8} fill="none" stroke={ink} strokeWidth={1.4} strokeDasharray="3.2,2.2" />
         </>

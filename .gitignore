@@ -21,6 +21,7 @@ web/dist/
 # Local test/render outputs & agent scratch
 output/
 acceptance_evidence/
+.local/
 .omx/
 .DS_Store
 Thumbs.db

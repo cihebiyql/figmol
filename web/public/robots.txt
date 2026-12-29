@@ -1,0 +1,10 @@
+# FigMOL local-first frontend robots policy
+# Full 3D/2D Studio computation runs locally on 127.0.0.1.
+# Public static interactive showcase: https://cihebiyql.github.io/figmol/
+
+User-agent: *
+Disallow: /api/
+Disallow: /ws
+Allow: /
+
+Sitemap: https://cihebiyql.github.io/figmol/sitemap.xml

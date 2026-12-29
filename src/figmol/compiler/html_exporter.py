@@ -70,11 +70,11 @@ def _extract_lightweight_3d_scene(cpx: CanonicalComplex, report: InteractionRepo
             if len(partner_atoms_3d) >= 450:
                 break
 
-    # Fast cKDTree covalent bonds for partner sticks (catches macrocycle/PROTAC ring closures!)
+    # Fast cKDTree covalent bonds for partner sticks (r=2.18 catches S-S, C-I & macrocycle closures!)
     if len(partner_atoms_3d) >= 2:
         p_arr = np.array([a["p"] for a in partner_atoms_3d], dtype=float)
         p_tree = cKDTree(p_arr)
-        for i, j in sorted(p_tree.query_pairs(r=1.95)):
+        for i, j in sorted(p_tree.query_pairs(r=2.18)):
             if float(np.linalg.norm(p_arr[i] - p_arr[j])) > 0.65:
                 partner_bonds_3d.append([int(i), int(j)])
 
@@ -314,7 +314,14 @@ document.querySelectorAll(".tab").forEach(btn => {{
 const canvas = document.getElementById("c3d");
 const ctx = canvas.getContext("2d");
 const stage = document.getElementById("stage");
-let rx = 0.35, ry = -0.55, zoom = 14.0, spinning = false, dragging = false, lx = 0, ly = 0;
+let rx = 0.35, ry = -0.55, spinning = false, dragging = false, lx = 0, ly = 0;
+const _allPts = [
+  ...SCENE.chains.flatMap(c => c.ca),
+  ...(SCENE.partner_atoms || []).map(a => a.p),
+];
+const _maxR = Math.max(12.0, ..._allPts.map(p => Math.hypot(p[0]-SCENE.center[0], p[1]-SCENE.center[1], p[2]-SCENE.center[2])));
+const _camDist = Math.max(160.0, _maxR * 3.4);
+let zoom = Math.max(3.5, Math.min(20.0, 210.0 / _maxR));
 
 const EL_COLOR = {{ C:"#D97706", N:"#2563EB", O:"#DC2626", S:"#CA8A04", F:"#059669", CL:"#16A34A", BR:"#9A3412", P:"#EA580C" }};
 const IX_COLOR = {{ HBond:"#0284C7", SaltBridge:"#D97706", PiStacking:"#7C3AED", CationPi:"#9333EA", WaterBridge:"#0EA5E9", CovalentBridge:"#DC2626", IMHB:"#EC4899", Metal:"#6366F1", Halogen:"#059669", Hydrophobic:"#10B981" }};
@@ -333,7 +340,7 @@ function proj(p) {{
   let x1 = x * cy1 + z * sy1, z1 = -x * sy1 + z * cy1;
   const cx1 = Math.cos(rx), sx1 = Math.sin(rx);
   let y2 = y * cx1 - z1 * sx1, z2 = y * sx1 + z1 * cx1;
-  const persp = 180 / Math.max(35, 180 - z2);
+  const persp = _camDist / Math.max(35, _camDist - z2);
   const w = stage.clientWidth, h = stage.clientHeight;
   return [w * 0.5 + x1 * zoom * persp, h * 0.5 - y2 * zoom * persp, z2, persp];
 }}

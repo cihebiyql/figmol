@@ -20,6 +20,7 @@ import { Camera } from 'molstar/lib/mol-canvas3d/camera';
 import { Viewport } from 'molstar/lib/mol-canvas3d/camera/util';
 import { Vec3, Vec4 } from 'molstar/lib/mol-math/linear-algebra';
 import { Color } from 'molstar/lib/mol-util/color';
+import { Column } from 'molstar/lib/mol-data/db';
 import { Bond, Structure, StructureElement, StructureProperties, StructureSelection } from 'molstar/lib/mol-model/structure';
 import { MolScriptBuilder as MS } from 'molstar/lib/mol-script/language/builder';
 import { compile } from 'molstar/lib/mol-script/runtime/query/compiler';
@@ -69,7 +70,10 @@ function extractAtomFromLoci(rawLoci: any): PickedAtomInfo | null {
     const icode = String(StructureProperties.residue.pdbx_PDB_ins_code(loc) ?? '').trim();
     const resname = String(StructureProperties.atom.label_comp_id(loc));
     const atom_name = String(StructureProperties.atom.label_atom_id(loc));
-    const bfactor = Number(StructureProperties.atom.B_iso_or_equiv(loc));
+    const bColumn = loc.unit.model.atomicConformation.B_iso_or_equiv;
+    const bfactor = bColumn.valueKind(loc.element) === Column.ValueKind.Present
+      ? Number(StructureProperties.atom.B_iso_or_equiv(loc))
+      : undefined;
     const x = Number(StructureProperties.atom.x(loc));
     const y = Number(StructureProperties.atom.y(loc));
     const z = Number(StructureProperties.atom.z(loc));
@@ -80,7 +84,7 @@ function extractAtomFromLoci(rawLoci: any): PickedAtomInfo | null {
       icode,
       resname,
       atom_name,
-      bfactor: Number.isFinite(bfactor) ? Math.round(bfactor * 10) / 10 : undefined,
+      bfactor: bfactor !== undefined && Number.isFinite(bfactor) ? Math.round(bfactor * 10) / 10 : undefined,
       coord: [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000, Math.round(z * 1000) / 1000],
       label: `${chain}:${resname}${auth_seq}${icode}.${atom_name}`,
     };

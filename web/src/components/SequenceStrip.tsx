@@ -114,23 +114,23 @@ export const SequenceStrip = React.memo(function SequenceStrip({
   };
 
   return (
-    <div className="shrink-0 bg-white border-t border-slate-200 px-3.5 py-2 select-none">
+    <div className="shrink-0 bg-[var(--fm-bg-chrome)] border-t border-[var(--fm-border-hairline)] px-3.5 py-2 select-none transition-colors duration-200">
       <div className="flex items-center justify-between gap-3 mb-1">
         <div className="flex items-center gap-1.5 overflow-x-auto min-w-0">
-          <span className="text-[11px] font-bold text-slate-700 shrink-0 mr-0.5">
-            {lang === 'zh' ? '1D 序列' : '1D Sequence'}
+          <span className="fm-eyebrow shrink-0 mr-0.5">
+            {lang === 'zh' ? '1D 序列' : '1D Seq'}
           </span>
           {chains.map((ch) => (
             <button
               key={ch.auth_asym_id}
               onClick={() => setSelectedChain(ch.auth_asym_id)}
-              className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border transition shrink-0 cursor-pointer ${
+              className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border transition shrink-0 cursor-pointer fm-num ${
                 ch.auth_asym_id === activeChain.auth_asym_id
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] border-[var(--fm-accent)]/30'
+                  : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] border-transparent hover:border-[var(--fm-border-hairline)] hover:text-[var(--fm-ink-primary)]'
               }`}
             >
-              Chain {ch.auth_asym_id} ({ch.polymer_length})
+              Chain {ch.auth_asym_id} <span className="fm-mono opacity-75">({ch.polymer_length})</span>
               {ch.is_cyclic ? ' ◯' : ''}
               {(ch.cdr_regions?.length ?? 0) > 0 ? ' · CDR' : ''}
             </button>
@@ -150,40 +150,40 @@ export const SequenceStrip = React.memo(function SequenceStrip({
                   ? `在 3D 中聚焦 ${c.name} 环 (${c.start_auth_seq}–${c.end_auth_seq})：${c.sequence}`
                   : `Focus ${c.name} loop (${c.start_auth_seq}–${c.end_auth_seq}) in 3D: ${c.sequence}`
               }
-              className="text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100 hover:border-violet-400 shrink-0 font-semibold cursor-pointer transition"
+              className="text-[10px] px-1.5 py-0.5 rounded-md bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border border-[var(--fm-special-border)] hover:brightness-95 shrink-0 font-semibold fm-mono fm-num cursor-pointer transition"
             >
               {c.name} {c.start_auth_seq}-{c.end_auth_seq}
             </button>
           ))}
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0 text-[10px] text-slate-500">
+        <div className="flex items-center gap-2.5 shrink-0 text-[10px] text-[var(--fm-ink-muted)]">
           <form onSubmit={handleJump} className="hidden lg:flex items-center">
             <input
               value={jumpText}
               onChange={(e) => setJumpText(e.target.value)}
               placeholder={lang === 'zh' ? '跳转残基…' : 'Jump #…'}
-              className="w-20 px-1.5 py-0.5 rounded border border-slate-200 text-[10px] text-slate-700 focus:outline-none focus:border-sky-400"
+              className="w-20 px-1.5 py-0.5 rounded-md bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] focus:bg-[var(--fm-bg-surface)] focus:border-[var(--fm-accent)] text-[10px] fm-mono fm-num text-[var(--fm-ink-primary)] focus:outline-none transition"
             />
           </form>
           <span className="hidden sm:inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-[2px] bg-sky-600 inline-block" />
+            <span className="w-2 h-2 rounded-[2px] bg-[var(--fm-accent)] inline-block" />
             {lang === 'zh' ? '界面热点' : 'Interface'}
           </span>
           <span className="hidden sm:inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-[2px] bg-amber-400 inline-block" />
+            <span className="w-2 h-2 rounded-[2px] bg-[var(--fm-sasa-bar)] inline-block" />
             ΔSASA
           </span>
           {exposedNhSet.size > 0 && (
-            <span className="hidden md:inline-flex items-center gap-1 text-amber-700 font-medium">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block" />
+            <span className="hidden md:inline-flex items-center gap-1 text-[var(--fm-warn-ink)] font-medium">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-sasa-bar)] inline-block" />
               {lang === 'zh' ? '暴露 NH' : 'Exposed NH'}
             </span>
           )}
           {onClose && (
             <button
               onClick={onClose}
-              className="text-[10.5px] text-slate-500 hover:text-slate-900 font-semibold cursor-pointer pl-1 border-l border-slate-200"
+              className="text-[10.5px] text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] font-semibold cursor-pointer pl-2 border-l border-[var(--fm-border-hairline)] transition"
             >
               {lang === 'zh' ? '收起' : 'Hide'}
             </button>
@@ -191,7 +191,7 @@ export const SequenceStrip = React.memo(function SequenceStrip({
         </div>
       </div>
 
-      <div ref={trackRef} className="flex items-end gap-[2px] overflow-x-auto pb-1">
+      <div ref={trackRef} className="flex items-end gap-[2px] overflow-x-auto pb-0.5">
         {(activeChain.sequence_residues ?? []).map((r, i) => {
           const ic = (r.icode ?? '').trim();
           const k = `${activeChain.auth_asym_id}:${r.auth_seq_id}:${ic}`;
@@ -205,18 +205,20 @@ export const SequenceStrip = React.memo(function SequenceStrip({
             (!hoveredResidue.icode || hoveredResidue.icode === ic);
           const sasaH = iface ? Math.min(12, Math.max(3, Math.round(iface.sasa / 8))) : 0;
           const bg = isPred
-            ? r.bfactor >= 90
-              ? 'bg-blue-600 text-white'
-              : r.bfactor >= 70
-                ? 'bg-sky-400 text-slate-900'
-                : r.bfactor >= 50
-                  ? 'bg-amber-300 text-slate-900'
-                  : 'bg-orange-500 text-white'
+            ? r.bfactor === null
+              ? 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
+              : r.bfactor >= 90
+                ? 'bg-blue-600 text-white'
+                : r.bfactor >= 70
+                  ? 'bg-sky-400 text-slate-900'
+                  : r.bfactor >= 50
+                    ? 'bg-amber-300 text-slate-900'
+                    : 'bg-orange-500 text-white'
             : iface
-              ? 'bg-sky-600 text-white'
+              ? 'bg-[var(--fm-accent)] text-white'
               : cdr
-                ? 'bg-violet-100 text-violet-900'
-                : 'bg-slate-100 text-slate-700';
+                ? 'bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)]'
+                : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]';
 
           return (
             <button
@@ -226,25 +228,28 @@ export const SequenceStrip = React.memo(function SequenceStrip({
               onMouseEnter={() => onHoverResidue?.({ chain: activeChain.auth_asym_id, authSeq: r.auth_seq_id, icode: ic })}
               onMouseLeave={() => onHoverResidue?.(null)}
               title={`${r.resname}${r.auth_seq_id}${ic}${iface ? ` · ΔSASA ${iface.sasa} Å²` : ''}${cdr ? ` · ${cdr}` : ''}${isExpNh ? ' · Exposed NH (N-Me candidate)' : ''}`}
-              className="flex flex-col items-center group shrink-0 w-[17px] cursor-pointer"
+              className="flex flex-col items-center group shrink-0 w-[18px] cursor-pointer"
             >
-              <div className="h-[12px] flex items-end justify-center w-[17px]">
-                {sasaH > 0 && <div className="w-[9px] rounded-t bg-amber-400" style={{ height: `${sasaH}px` }} />}
+              <div className="h-[12px] flex items-end justify-center w-[18px]">
+                {sasaH > 0 && <div className="w-[8px] rounded-t-[2px] bg-[var(--fm-sasa-bar)] opacity-90" style={{ height: `${sasaH}px` }} />}
               </div>
               <span
-                className={`w-[17px] h-[18px] text-[10px] font-mono font-bold leading-[18px] text-center rounded-[3px] group-hover:ring-2 ring-slate-900 ${
+                className={`w-[18px] h-[19px] text-[10px] fm-mono font-bold leading-[19px] text-center rounded-[4px] group-hover:ring-1.5 ring-[var(--fm-ink-primary)] transition-transform ${
                   isHov3d ? 'ring-2 ring-rose-500 scale-110' : ''
                 } ${bg}`}
               >
                 {r.aa1}
               </span>
-              <div className="h-[12px] flex items-center justify-center overflow-visible">
+              <div className="h-[14px] flex flex-col items-center justify-start overflow-visible pt-[1px]">
                 {isExpNh ? (
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-sasa-bar)] mt-0.5" />
                 ) : cdr ? (
-                  <span className="w-3.5 h-[2.5px] rounded bg-violet-500" />
+                  <span className="w-3.5 h-[2.5px] rounded bg-[var(--fm-special-ink)] mt-1" />
                 ) : i % 10 === 0 ? (
-                  <span className="text-[8.5px] font-mono text-slate-400 leading-none">{r.auth_seq_id}</span>
+                  <>
+                    <span className="w-px h-1 bg-[var(--fm-border-strong)] mb-[1px]" />
+                    <span className="text-[8.5px] fm-mono fm-num text-[var(--fm-ink-muted)] leading-none">{r.auth_seq_id}</span>
+                  </>
                 ) : null}
               </div>
             </button>

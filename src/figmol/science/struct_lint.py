@@ -20,6 +20,7 @@ from scipy.spatial import cKDTree
 
 from figmol.science.ccd_chemistry import build_rdkit_mol_with_ccd
 from figmol.science.structure import (
+    METALS,
     SOLVENT_AND_BUFFERS,
     STANDARD_AA,
     VDW_RADII,
@@ -27,6 +28,12 @@ from figmol.science.structure import (
     StructureStore,
     select_primary_atoms,
 )
+
+_METAL_VDW: dict[str, float] = {
+    "ZN": 1.39, "MG": 1.30, "CA": 1.40, "FE": 1.32, "MN": 1.35, "CU": 1.40, "NI": 1.35, "CO": 1.35,
+}
+for _m in METALS:
+    _METAL_VDW.setdefault(_m, 1.40)
 
 # Expected heavy atom counts for canonical 20 L-amino acids (excluding terminal OXT)
 EXPECTED_HEAVY_ATOMS: dict[str, set[str]] = {
@@ -186,7 +193,7 @@ def lint_structure(
     # Collect heavy atoms for clash detection & walk polymer chains for backbone/dihedral/missing-atom audits
     atom_coords: list[list[float]] = []
     atom_radii: list[float] = []
-    atom_meta: list[tuple[str, int, str, str, str, int]] = []  # (chain, seq, icode, resname, atom_name, poly_index)
+    atom_meta: list[tuple[str, int, str, str, str, str, int]] = []  # (chain, seq, icode, resname, atom_name, element, poly_index)
 
     for ch in model:
         poly = list(ch.get_polymer())
@@ -237,11 +244,9 @@ def lint_structure(
                     )
 
             # Low pLDDT check for AI-predicted models
-            if cpx.plddt_detected and prim:
-                scale = 1.0 if cpx.plddt_scale_100 else 100.0
-                plddt_val = float(np.mean([a.b_iso for a in prim])) * scale
-                if plddt_val < 50.0:
-                    stats["low_plddt_residues"] += 1
+            plddt_val = cpx.residue_plddt(ch.name, r.seqid.num, r.seqid.icode)
+            if plddt_val is not None and plddt_val < 50.0:
+                stats["low_plddt_residues"] += 1
 
             # Backbone connectivity (C(i-1) - N(i)) & cis-omega check
             if idx > 0:
@@ -353,8 +358,8 @@ def lint_structure(
             for a in prim:
                 el = a.element.name.upper()
                 atom_coords.append([a.pos.x, a.pos.y, a.pos.z])
-                atom_radii.append(VDW_RADII.get(el, 1.70))
-                atom_meta.append((ch.name, int(r.seqid.num), ic_r, r.name, a.name, pidx))
+                atom_radii.append(_METAL_VDW.get(el, VDW_RADII.get(el, 1.70)))
+                atom_meta.append((ch.name, int(r.seqid.num), ic_r, r.name, a.name, el, pidx))
 
             # PoseBusters-style ligand sanitization & valence check
             if pidx == -100 and r.name not in SOLVENT_AND_BUFFERS and len(prim) >= 5:
@@ -409,12 +414,32 @@ def lint_structure(
 
     # 2. Fast KD-Tree all-heavy-atom steric clashscore (skip intra-residue, adjacent polymer, and annotated covalent bonds)
     stats["total_heavy_atoms"] = len(atom_coords)
-    cov_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
+    cov_pairs: set[tuple[tuple[str, int, str], tuple[str, int, str]]] = set()
     for cb in cpx.covalent_bonds + cpx.repaired_cyclic_bonds:
-        k1 = (cb.chain1, cb.auth_seq1)
-        k2 = (cb.chain2, cb.auth_seq2)
+        k1 = (cb.chain1, cb.auth_seq1, cb.icode1.strip())
+        k2 = (cb.chain2, cb.auth_seq2, cb.icode2.strip())
         cov_pairs.add((k1, k2))
         cov_pairs.add((k2, k1))
+
+    # Chemically incompatible same-polarity atom sets (cannot form an H-bond -> never exempt from clash checks!)
+    _POS_DONOR_ONLY = {("LYS", "NZ"), ("ARG", "NE"), ("ARG", "NH1"), ("ARG", "NH2")}
+    _NEG_ACCEPTOR_ONLY = {("ASP", "OD1"), ("ASP", "OD2"), ("GLU", "OE1"), ("GLU", "OE2")}
+
+    def _is_plausible_hbond_pair(ri: str, ai: str, eli: str, rj: str, aj: str, elj: str, d_val: float) -> bool:
+        if eli not in {"N", "O"} or elj not in {"N", "O"} or d_val < 2.35:
+            return False
+        # Like-charged donor-only vs donor-only or acceptor-only vs acceptor-only cannot H-bond
+        if (ri, ai) in _POS_DONOR_ONLY and (rj, aj) in _POS_DONOR_ONLY:
+            return False
+        if (ri, ai) in _NEG_ACCEPTOR_ONLY and (rj, aj) in _NEG_ACCEPTOR_ONLY:
+            return False
+        # Two backbone carbonyl oxygens (O...O) or two backbone amide nitrogens (N...N) cannot H-bond
+        return not ((ai == "O" and aj == "O") or (ai == "N" and aj == "N"))
+
+    def _is_valid_metal_coord(eli: str, elj: str, d_val: float) -> bool:
+        if (eli in METALS and elj in {"N", "O", "S"}) or (elj in METALS and eli in {"N", "O", "S"}):
+            return 1.80 <= d_val <= 2.65
+        return False
 
     if len(atom_coords) >= 2:
         pts = np.array(atom_coords, dtype=float)
@@ -424,32 +449,37 @@ def lint_structure(
         clash_list: list[tuple[float, int, int, float]] = []
         for i_idx, j_idx in pairs:
             i, j = int(i_idx), int(j_idx)
-            ci, si, ici, ri, ai, pi = atom_meta[i]
-            cj, sj, icj, rj, aj, pj = atom_meta[j]
+            ci, si, ici, ri, ai, eli, pi = atom_meta[i]
+            cj, sj, icj, rj, aj, elj, pj = atom_meta[j]
             # Include insertion code (ici == icj) so antibody CDR-H3 H100 vs H100A clashes are NEVER silently dropped!
             if ci == cj and si == sj and ici == icj:
                 continue
             if ci == cj and pi >= 0 and pj >= 0 and abs(pi - pj) <= 1:
                 continue
-            if ((ci, si), (cj, sj)) in cov_pairs:
+            if ((ci, si, ici), (cj, sj, icj)) in cov_pairs:
                 continue
             # Disulfide S-S proximity check (already covalent even if unannotated)
             if ai == "SG" and aj == "SG" and ri == "CYS" and rj == "CYS":
                 continue
             d = float(np.linalg.norm(pts[i] - pts[j]))
+            # Exclude chemically valid inner-sphere metal coordination (metal...N/O/S in 1.80-2.65 A)
+            if _is_valid_metal_coord(eli, elj, d):
+                continue
+            # Polar H-bond / salt-bridge tolerance: only relax for chemically compatible donor/acceptor pairs >= 2.35 A
+            eff_thresh = max(clash_overlap_threshold, 0.75) if _is_plausible_hbond_pair(ri, ai, eli, rj, aj, elj, d) else clash_overlap_threshold
             overlap = float(rads[i] + rads[j] - d)
-            if overlap >= clash_overlap_threshold:
+            if overlap >= eff_thresh:
                 clash_list.append((overlap, i, j, d))
 
         clash_list.sort(key=lambda t: -t[0])
         stats["steric_clashes"] = len(clash_list)
         stats["heavy_atom_clash_per_1k"] = round((len(clash_list) / max(1, len(atom_coords))) * 1000.0, 2)
         stats["clashscore"] = stats["heavy_atom_clash_per_1k"]  # Heavy-atom clash/1k (note: without Reduce explicit H)
-        stats["clashscore_note"] = "Heavy-atom Bondi vdW clashes per 1,000 heavy atoms (not full all-atom MolProbity Reduce clashscore)"
+        stats["clashscore_note"] = "Heavy-atom Bondi vdW clashes per 1,000 heavy atoms (polar H-bonds & metal coordination excluded)"
         stats["ramachandran_note"] = "Coarse Richardson-inspired rectangular zone classifier"
         for ov, i, j, d in clash_list[:35]:
-            ci, si, ici, ri, ai, _ = atom_meta[i]
-            cj, sj, icj, rj, aj, _ = atom_meta[j]
+            ci, si, ici, ri, ai, _, _ = atom_meta[i]
+            cj, sj, icj, rj, aj, _, _ = atom_meta[j]
             mid = [round(float(0.5 * (pts[i][k] + pts[j][k])), 3) for k in range(3)]
             diags.append(
                 LintDiagnostic(

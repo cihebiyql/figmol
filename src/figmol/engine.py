@@ -146,7 +146,7 @@ def collect_projection_anchors(cpx: CanonicalComplex, report: InteractionReport)
             key = f"res:{ch}:{aseq}{ic}"
             if key not in anchors:
                 r = res_lookup.get((ch, aseq, ic)) or res_lookup_no_ic.get((ch, aseq))
-                anchors[key] = r.centroid if r else coord
+                anchors[key] = list(r.centroid if r else coord)
             # Backward-compatible un-icoded alias when ic == ""
             if not ic and f"res:{ch}:{aseq}" not in anchors:
                 anchors[f"res:{ch}:{aseq}"] = anchors[key]
@@ -199,6 +199,25 @@ class StudioEngine:
         self._active_complex: CanonicalComplex | None = None
         self._active_superposition: dict[str, Any] | None = None
         self._active_diff: dict[str, Any] | None = None
+        self._active_paper_doc: dict[str, Any] | None = None
+        self._paper_ground_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+
+    @staticmethod
+    def _normalize_bg_override(raw: str | None) -> str | None:
+        """Validate & normalize hex background overrides (#RGB, #RRGGBB, #RRGGBBAA -> #RRGGBB) at engine boundary."""
+        if raw is None or not str(raw).strip():
+            return None
+        s = str(raw).strip()
+        if not s.startswith("#"):
+            raise ValueError("background_override must be a hex color such as '#FFFFFF'.")
+        h = s[1:]
+        if len(h) == 3 and all(c in "0123456789abcdefABCDEF" for c in h):
+            h = "".join(c * 2 for c in h)
+        elif len(h) == 8 and all(c in "0123456789abcdefABCDEF" for c in h):
+            h = h[:6]
+        elif not (len(h) == 6 and all(c in "0123456789abcdefABCDEF" for c in h)):
+            raise ValueError("background_override must be a valid #RGB, #RRGGBB, or #RRGGBBAA hex color.")
+        return "#" + h.upper()
 
     @property
     def spec(self) -> FigureSpec:
@@ -217,11 +236,22 @@ class StudioEngine:
         partner_resname: str | None = None,
         mobile_path_or_id: str | None = None,
         assembly_mode: str = "asu",
+        *,
+        _keep_curated_paper: bool = False,
     ) -> dict[str, Any]:
         cpx = self.store.load(path_or_id, assembly_mode=assembly_mode)
         self._active_complex = cpx
         self._active_superposition = None
         self._active_diff = None
+        # Clear any curated paper unconditionally on external open_structure() (never rely on filename stem!)
+        # while keeping user-uploaded PDF / pasted text active so it immediately re-grounds on the new complex!
+        if (
+            not _keep_curated_paper
+            and self._active_paper_doc is not None
+            and self._active_paper_doc.get("source_kind") == "curated"
+        ):
+            self._active_paper_doc = None
+            self._paper_ground_cache = None
 
         # Choose sensible default template if none specified
         chosen_tpl = template_id
@@ -272,6 +302,8 @@ class StudioEngine:
             partner_resname=eff_par_res,
             partner_auth_seq=eff_par_seq,
             partner_icode=eff_par_ic,
+            assembly_mode="bioassembly" if cpx.active_assembly_mode == "bioassembly" else "asu",
+            diff_variant_path=None,
             numbering="auth",
         )
         new_spec = recipe.apply_to(base, preserve_camera=False)
@@ -345,27 +377,37 @@ class StudioEngine:
         }
 
     def apply_patch(self, patch: SpecPatch) -> dict[str, Any]:
-        # Validate requested chain names against loaded complex to prevent silent AI hallucination
+        # Validate requested chain names against loaded complex without mutating caller's dict in place
+        updates = dict(patch.updates)
         if self._active_complex is not None:
             valid_chains = {c.auth_asym_id for c in self._active_complex.chains}
             for field in ("receptor_chain", "partner_chain"):
-                val = patch.updates.get(field)
+                val = updates.get(field)
                 if val is not None and val not in valid_chains:
                     raise ValueError(
                         f"Chain '{val}' does not exist in {self._active_complex.source_path.name}. "
                         f"Available chains: {sorted(valid_chains)}"
                     )
+            for list_field in ("receptor_chains", "partner_chains"):
+                lval = updates.get(list_field)
+                if isinstance(lval, list):
+                    bad = [c for c in lval if c not in valid_chains]
+                    if bad:
+                        raise ValueError(
+                            f"Chain(s) {bad} do not exist in {self._active_complex.source_path.name}. "
+                            f"Available chains: {sorted(valid_chains)}"
+                        )
             # Keep multi-chain lists in sync when user switches receptor/partner chain in the UI
-            if "receptor_chain" in patch.updates and "receptor_chains" not in patch.updates:
-                rc = patch.updates["receptor_chain"]
-                patch.updates["receptor_chains"] = [rc] if rc else []
-            if "partner_chain" in patch.updates and "partner_chains" not in patch.updates:
-                pc = patch.updates["partner_chain"]
-                patch.updates["partner_chains"] = [pc] if pc else []
-            if "partner_resname" in patch.updates and "partner_auth_seq" not in patch.updates:
-                patch.updates["partner_auth_seq"] = None
-                patch.updates["partner_icode"] = ""
-        self.history.apply_patch(patch)
+            if "receptor_chain" in updates and "receptor_chains" not in updates:
+                rc = updates["receptor_chain"]
+                updates["receptor_chains"] = [rc] if rc else []
+            if "partner_chain" in updates and "partner_chains" not in updates:
+                pc = updates["partner_chain"]
+                updates["partner_chains"] = [pc] if pc else []
+            if "partner_resname" in updates and "partner_auth_seq" not in updates:
+                updates["partner_auth_seq"] = None
+                updates["partner_icode"] = ""
+        self.history.apply_patch(SpecPatch(reason=patch.reason, updates=updates))
         return self.build_view_payload()
 
     def apply_nl_command(self, text: str) -> dict[str, Any]:
@@ -509,14 +551,20 @@ class StudioEngine:
         return res
 
     def apply_diff_3d_overlay(self, variant_path_or_id: str) -> dict[str, Any]:
-        """Compute Δ-Diff vs variant and activate 3D red-lost/green-gained tubes + ΔΔSASA surface heatmap."""
+        """Compute Δ-Diff vs variant, push to history, and activate 3D red-lost/green-gained tubes + ΔΔSASA heatmap."""
         diff_res = self.compare_with_variant(variant_path_or_id)
         self._active_diff = diff_res
+        updated = self.spec.model_copy(deep=True)
+        updated.diff_variant_path = str(diff_res.get("variant_path") or variant_path_or_id)
+        self.history.push(updated, f"Δ-Diff 3D vs {Path(updated.diff_variant_path).stem}")
         return self.build_view_payload()
 
     def clear_diff_3d_overlay(self) -> dict[str, Any]:
-        """Disable 3D Δ-Diff overlay and restore normal contact + surface coloring."""
+        """Disable 3D Δ-Diff overlay cleanly in history and restore normal contact + surface coloring."""
         self._active_diff = None
+        updated = self.spec.model_copy(deep=True)
+        updated.diff_variant_path = None
+        self.history.push(updated, "Clear Δ-Diff 3D")
         return self.build_view_payload()
 
     def switch_assembly_mode(self, mode: str) -> dict[str, Any]:
@@ -531,6 +579,8 @@ class StudioEngine:
         self._active_diff = None
         self._active_superposition = None
         updated = self.spec.model_copy(deep=True)
+        updated.assembly_mode = "bioassembly" if cpx.active_assembly_mode == "bioassembly" else "asu"
+        updated.diff_variant_path = None
         updated.receptor_chain = cpx.default_receptor_chain
         updated.receptor_chains = list(cpx.default_receptor_chains)
         updated.partner_chain = cpx.default_partner_chain
@@ -556,11 +606,153 @@ class StudioEngine:
         self.history.push(updated, f"Assembly {cpx.active_assembly_mode} ({tpl})")
         return self.build_view_payload()
 
-    def export_pptx_slide(self, figure_png_bytes: bytes, out_path: Path | None = None) -> bytes:
+    def export_pptx_slide(
+        self,
+        figure_png_bytes: bytes,
+        out_path: Path | None = None,
+        *,
+        background_override: str | None = None,
+    ) -> bytes:
         """Compile a native editable widescreen 16:9 PowerPoint (.pptx) deck for the active figure."""
         from figmol.compiler.pptx_exporter import export_pptx_from_engine
 
-        return export_pptx_from_engine(self, figure_png_bytes=figure_png_bytes, out_path=out_path)
+        bg_clean = self._normalize_bg_override(background_override)
+        return export_pptx_from_engine(
+            self, figure_png_bytes=figure_png_bytes, out_path=out_path, background_override=bg_clean
+        )
+
+    def export_publication_pdf(
+        self,
+        layer_3d_png: bytes | Any,
+        svg_text: str,
+        *,
+        include_sheet: bool = False,
+        transparent_bg: bool | None = None,
+        background_override: str | None = None,
+        out_path: Path | None = None,
+    ) -> bytes:
+        """Compile a zero-GPL native vector Publication PDF (or A4 Manuscript Review Sheet PDF)."""
+        from figmol.compiler.pdf_exporter import export_publication_pdf_from_engine
+
+        bg_clean = self._normalize_bg_override(background_override)
+        return export_publication_pdf_from_engine(
+            self,
+            layer_3d_png=layer_3d_png,
+            svg_text=svg_text,
+            include_sheet=include_sheet,
+            transparent_bg=transparent_bg,
+            background_override=bg_clean,
+            out_path=out_path,
+        )
+
+    def list_curated_papers(self) -> list[dict[str, Any]]:
+        """Return metadata for the 5 built-in classic structural biology paper digests."""
+        from figmol.science.paper_companion import list_curated_papers_meta
+
+        active_stem = self._active_complex.source_path.stem if self._active_complex is not None else ""
+        return list_curated_papers_meta(active_stem=active_stem, cache_dir=self.store.cache_dir)
+
+    def _ground_paper_doc(self, doc: dict[str, Any], report: InteractionReport | None = None) -> dict[str, Any]:
+        from figmol.science.paper_companion import ground_paper_on_complex
+
+        cpx = self._active_complex
+        spec = self.spec
+        cache_key = (
+            id(doc),
+            cpx.sha256 if cpx is not None else None,
+            # The filename identifies the active PDB in both the paper view and claim evidence.
+            str(cpx.source_path) if cpx is not None else None,
+            cpx.active_assembly_mode if cpx is not None else None,
+            spec.receptor_chain,
+            tuple(spec.receptor_chains or ()),
+            spec.partner_chain,
+            tuple(spec.partner_chains or ()),
+            spec.partner_resname,
+            spec.partner_auth_seq,
+            spec.partner_icode,
+            spec.numbering,
+            spec.interactions.model_dump_json(),
+        )
+        if self._paper_ground_cache is not None and self._paper_ground_cache[0] == cache_key:
+            return self._paper_ground_cache[1]
+        eff_report = report if report is not None else (self._compute_interactions(spec, cpx) if cpx is not None else None)
+        grounded = ground_paper_on_complex(
+            pages=doc["pages"],
+            title=doc["title"],
+            source_kind=doc["source_kind"],
+            extraction_status=doc["extraction_status"],
+            extraction_notice=doc.get("extraction_notice"),
+            method_gaps=doc.get("method_gaps"),
+            filename=doc.get("filename"),
+            paper_id=doc.get("paper_id"),
+            citation=doc.get("citation"),
+            doi=doc.get("doi"),
+            cpx=cpx,
+            report=eff_report,
+            rules=spec.interactions,
+            numbering=spec.numbering,
+            cache_dir=self.store.cache_dir,
+        )
+        self._paper_ground_cache = (cache_key, grounded)
+        return grounded
+
+    def analyze_paper_pdf(self, pdf_bytes: bytes, filename: str = "paper.pdf") -> dict[str, Any]:
+        """Extract text from an uploaded PDF strictly in memory and ground entities/claims onto the active 3D complex."""
+        from figmol.science.paper_companion import extract_pdf_text
+
+        ext = extract_pdf_text(pdf_bytes, fallback_title=Path(filename).stem)
+        doc = {
+            "source_kind": "pdf",
+            "title": ext.title,
+            "filename": filename,
+            "extraction_status": ext.status,
+            "extraction_notice": ext.notice,
+            "method_gaps": ext.method_gaps,
+            "pages": ext.pages,
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def analyze_paper_text(self, text: str, title: str = "Paper Excerpt") -> dict[str, Any]:
+        """Extract PDB IDs, residues, mutations, and interaction claims from pasted text and ground on 3D complex."""
+        clean = text.strip()
+        if not clean:
+            raise ValueError("Paper text is empty.")
+        if len(clean) > 2_000_000:
+            raise ValueError("Paper text exceeds 2 MB limit.")
+        doc = {
+            "source_kind": "text",
+            "title": title.strip() or "Paper Excerpt",
+            "extraction_status": "ok",
+            "pages": [clean],
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def open_curated_paper(self, paper_id: str, open_structure: bool = True) -> dict[str, Any]:
+        """Load one of the curated classic papers and (optionally) open its bundled CC0 PDB structure."""
+        from figmol.science.paper_companion import get_curated_paper
+
+        p = get_curated_paper(paper_id)
+        if open_structure:
+            self.open_structure(p["pdb_id"], template_id=p.get("default_template"), _keep_curated_paper=True)
+        doc = {
+            "source_kind": "curated",
+            "paper_id": p["paper_id"],
+            "title": p["title"],
+            "citation": p["citation"],
+            "doi": p["doi"],
+            "extraction_status": "curated",
+            "pages": p["pages"],
+        }
+        self._active_paper_doc = doc
+        return self._ground_paper_doc(doc)
+
+    def reground_active_paper(self) -> dict[str, Any] | None:
+        """Re-ground the currently open paper document against the latest active structure/chains/numbering."""
+        if self._active_paper_doc is None:
+            return None
+        return self._ground_paper_doc(self._active_paper_doc)
 
     def lint_active_structure(self, clash_overlap_threshold: float = 0.40) -> dict[str, Any]:
         """Run zero-GPL StructLint checkup (SARIF + JSON) on the currently loaded structure."""
@@ -636,13 +828,51 @@ class StudioEngine:
     def _sync_active_complex_to_spec(self) -> None:
         spec = self.spec
         if not spec.structures:
+            self._active_complex = None
+            self._active_diff = None
+            self._active_superposition = None
+            self._active_paper_doc = None
             return
+        prev_path = str(self._active_complex.source_path) if self._active_complex is not None else None
         target_path = spec.structures[0].path
-        if self._active_complex is None or str(self._active_complex.source_path) != target_path:
+        target_asm = getattr(spec, "assembly_mode", "asu") or "asu"
+        if (
+            self._active_complex is None
+            or prev_path != target_path
+            or self._active_complex.active_assembly_mode != target_asm
+        ):
             try:
-                self._active_complex = self.store.load(target_path)
+                self._active_complex = self.store.load(target_path, assembly_mode=target_asm)
             except Exception:
                 pass
+            # If undo/redo switched to a different structure, clear stale curated paper bound to another PDB
+            if (
+                prev_path is not None
+                and prev_path != target_path
+                and self._active_paper_doc is not None
+                and self._active_paper_doc.get("source_kind") == "curated"
+            ):
+                self._active_paper_doc = None
+        # Sync Δ-Diff state cleanly with spec history
+        diff_var = getattr(spec, "diff_variant_path", None)
+        if not diff_var:
+            self._active_diff = None
+        elif self._active_diff is None or self._active_diff.get("variant_path") != diff_var:
+            try:
+                self._active_diff = self.compare_with_variant(diff_var)
+            except Exception:
+                self._active_diff = None
+        # Sync superposition state cleanly with spec.structures (never poison cached store objects)
+        mob_binding = next((b for b in spec.structures if b.role == "comparison"), None)
+        if mob_binding is None:
+            self._active_superposition = None
+        elif self._active_complex is not None and (
+            self._active_superposition is None or self._active_superposition.get("mobile_name") != Path(mob_binding.path).stem
+        ):
+            try:
+                self._active_superposition = self.store.superpose_onto_primary(self._active_complex, mob_binding.path)
+            except Exception:
+                self._active_superposition = None
 
     def undo(self) -> dict[str, Any]:
         self.history.undo()
@@ -746,10 +976,12 @@ class StudioEngine:
             import csv
             import io
 
+            from figmol.science.batch_triage import sanitize_csv_cell
+
             buf = io.StringIO()
             writer = csv.writer(buf, delimiter="\t" if fmt == "tsv" else ",", lineterminator="\n")
-            writer.writerow(headers)
-            writer.writerows(rows)
+            writer.writerow([sanitize_csv_cell(h) for h in headers])
+            writer.writerows([[sanitize_csv_cell(cell) for cell in row] for row in rows])
             return buf.getvalue()
 
         md = [
@@ -822,6 +1054,7 @@ class StudioEngine:
                 "palettes": {k: v["name"] for k, v in JOURNAL_PALETTES.items()},
                 "history": {"can_undo": self.history.can_undo, "can_redo": self.history.can_redo, "depth": self.history.depth},
                 "mod_db": self.mod_catalog.stats(),
+                "paper_analysis": self._ground_paper_doc(self._active_paper_doc) if self._active_paper_doc is not None else None,
             }
 
         cpx = self._active_complex
@@ -904,6 +1137,7 @@ class StudioEngine:
                 "items": self.history.summary()[-12:],
             },
             "mod_db": self.mod_catalog.stats(),
+            "paper_analysis": self._ground_paper_doc(self._active_paper_doc, report=report) if self._active_paper_doc is not None else None,
         }
 
     def compose_svg_from_projections(
@@ -912,10 +1146,12 @@ class StudioEngine:
         projected_overview: dict[str, list[float]] | None = None,
         inset_box_px: list[float] | None = None,
         dpi_override: int | None = None,
+        background_override: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """Generate exact co-registered pure editable vector SVG given Mol*-projected 2D coordinates."""
         if self._active_complex is None:
             raise RuntimeError("No structure loaded.")
+        bg_clean = self._normalize_bg_override(background_override)
         spec = self.spec
         cpx = self._active_complex
         report = self._compute_interactions(spec, cpx)
@@ -932,6 +1168,7 @@ class StudioEngine:
             inset_box_px=inset_box_px,
             superposition_info=self._active_superposition,
             active_diff=self._active_diff,
+            background_override=bg_clean,
         )
 
     def select_residues_within(
@@ -1010,8 +1247,34 @@ class StudioEngine:
             raise RuntimeError("Open a reference structure before superposing a second structure.")
         sup = self.store.superpose_onto_primary(self._active_complex, mobile_path_or_id)
         self._active_superposition = sup
-        self._active_complex.superposition_info = sup
-        return self.apply_template("T4_epitope_superposition", preserve_camera=False)
+        # Record comparison binding in FigureSpec (NEVER mutate cached CanonicalComplex in StructureStore!)
+        mob_resolved = str(self.store.resolve_source(mobile_path_or_id))
+        base = self.spec.model_copy(deep=True)
+        base.structures = [b for b in base.structures if b.role != "comparison"] + [
+            StructureBinding(
+                id="mobile",
+                path=mob_resolved,
+                role="comparison",
+                label=Path(mob_resolved).stem,
+                align_chain=sup.get("mobile_chain"),
+            )
+        ]
+        recipe = self.templates.get("T4_epitope_superposition")
+        updated = recipe.apply_to(base, preserve_camera=False)
+        report = self._compute_interactions(updated, self._active_complex)
+        inset_cam, overview_cam = compute_optimal_cameras(
+            self._active_complex,
+            report,
+            receptor_chain=updated.receptor_chain,
+            partner_chain=updated.partner_chain,
+            partner_resname=updated.partner_resname,
+            receptor_chains=updated.receptor_chains or None,
+            partner_chains=updated.partner_chains or None,
+        )
+        updated.camera = inset_cam
+        updated.overview_camera = overview_cam
+        self.history.push(updated, f"Superpose {Path(mob_resolved).stem}")
+        return self.build_view_payload()
 
     def write_reproducibility_assets(
         self,

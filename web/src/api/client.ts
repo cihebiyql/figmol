@@ -1,4 +1,4 @@
-import { StudioStatePayload, TriageResponse } from '../types/studio';
+import { CuratedPaperItem, PaperAnalysisResult, StudioStatePayload, TriageResponse } from '../types/studio';
 
 function getSessionToken(): string {
   const meta = document.querySelector('meta[name="figmol-token"]');
@@ -8,6 +8,10 @@ function getSessionToken(): string {
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getSessionToken();
   return token ? { 'X-FigMOL-Token': token, ...extra } : extra;
+}
+
+function structureHeaders(revision?: number): Record<string, string> {
+  return revision == null ? {} : { 'X-FigMOL-Structure-Revision': String(revision) };
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -64,20 +68,25 @@ export const studioApi = {
     }),
   nlCommand: (text: string) =>
     apiJson<StudioStatePayload>('/api/nl', { method: 'POST', body: JSON.stringify({ text }) }),
-  applyPatch: (reason: string, updates: Record<string, any>) =>
-    apiJson<StudioStatePayload>('/api/patch', { method: 'POST', body: JSON.stringify({ reason, updates }) }),
+  applyPatch: (reason: string, updates: Record<string, any>, structureRevision?: number) =>
+    apiJson<StudioStatePayload>('/api/patch', {
+      method: 'POST',
+      headers: structureHeaders(structureRevision),
+      body: JSON.stringify({ reason, updates }),
+    }),
   updateLabelOverride: (label_id: string, dx: number, dy: number, hidden = false) =>
     apiJson<StudioStatePayload>('/api/label-override', {
       method: 'POST',
       body: JSON.stringify({ label_id, dx, dy, hidden }),
     }),
-  undo: () => apiJson<StudioStatePayload>('/api/undo', { method: 'POST' }),
-  redo: () => apiJson<StudioStatePayload>('/api/redo', { method: 'POST' }),
+  undo: (revision?: number) => apiJson<StudioStatePayload>('/api/undo', { method: 'POST', headers: structureHeaders(revision) }),
+  redo: (revision?: number) => apiJson<StudioStatePayload>('/api/redo', { method: 'POST', headers: structureHeaders(revision) }),
   computeOverlaySvg: (body: {
     projected_primary: Record<string, number[]>;
     projected_overview?: Record<string, number[]> | null;
     inset_box_px?: number[] | null;
     dpi_override?: number | null;
+    background_override?: string | null;
   }) =>
     apiJson<{ svg: string; labels: Array<{ id: string; text: string; x: number; y: number; ax: number; ay: number; bw: number; bh: number }> }>(
       '/api/overlay-svg',
@@ -122,9 +131,10 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify({ pose, is_overview, record_history }),
     }),
-  exportContactsTable: async (fmt: 'csv' | 'tsv' | 'markdown' = 'csv'): Promise<string> => {
+  exportContactsTable: async (fmt: 'csv' | 'tsv' | 'markdown' = 'csv', signal?: AbortSignal): Promise<string> => {
     const resp = await fetch('/api/interactions/table', {
       method: 'POST',
+      signal,
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ fmt }),
     });
@@ -191,15 +201,61 @@ export const studioApi = {
   clearDiff3d: () => apiJson<StudioStatePayload>('/api/diff/clear-3d', { method: 'POST' }),
   switchAssembly: (mode: 'asu' | 'bioassembly') =>
     apiJson<StudioStatePayload>('/api/assembly', { method: 'POST', body: JSON.stringify({ mode }) }),
-  exportPptx: async (figure_png_base64: string, stem = 'figmol_slides'): Promise<Blob> => {
+  exportPptx: async (
+    figure_png_base64: string,
+    stem = 'figmol_slides',
+    background_override?: string | null,
+  ): Promise<Blob> => {
     const resp = await fetch('/api/export-pptx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ figure_png_base64, stem }),
+      body: JSON.stringify({ figure_png_base64, stem, background_override: background_override ?? null }),
     });
     if (!resp.ok) throw new Error(await resp.text());
     return await resp.blob();
   },
+  exportPdf: async (body: {
+    layer_3d_png_base64: string;
+    svg: string;
+    stem?: string;
+    include_sheet?: boolean;
+    transparent_bg?: boolean;
+    background_override?: string | null;
+  }): Promise<Blob> => {
+    const resp = await fetch('/api/export-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return await resp.blob();
+  },
+  listCuratedPapers: () => apiJson<{ papers: CuratedPaperItem[] }>('/api/paper/curated'),
+  openCuratedPaper: (paper_id: string, open_structure = true) =>
+    apiJson<{ paper: PaperAnalysisResult; state?: StudioStatePayload | null }>(
+      `/api/paper/curated/${encodeURIComponent(paper_id)}`,
+      { method: 'POST', body: JSON.stringify({ open_structure }) },
+    ),
+  analyzePaperPdf: async (file: File): Promise<PaperAnalysisResult> => {
+    const resp = await fetch('/api/paper/analyze-pdf', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-FigMOL-Filename': encodeURIComponent(file.name || 'paper.pdf'),
+        ...authHeaders(),
+      },
+      body: file,
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return (await resp.json()) as PaperAnalysisResult;
+  },
+  analyzePaperText: (text: string, title = 'Paper Excerpt') =>
+    apiJson<PaperAnalysisResult>('/api/paper/analyze-text', {
+      method: 'POST',
+      body: JSON.stringify({ text, title }),
+    }),
+  regroundPaper: () =>
+    apiJson<{ active: boolean; paper?: PaperAnalysisResult | null }>('/api/paper/reground', { method: 'POST' }),
   updateLayout2dOverride: (node_id: string, x: number, y: number) =>
     apiJson<StudioStatePayload>('/api/layout2d-override', { method: 'POST', body: JSON.stringify({ node_id, x, y }) }),
   importLayout2dOverrides: (overrides: Record<string, { x: number; y: number }>) =>

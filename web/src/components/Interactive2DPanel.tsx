@@ -101,25 +101,9 @@ function placeNonOverlappingBadge(
   return null; // Drop redundant overlapping badge cleanly rather than creating an illegible pile!
 }
 
-/**
- * Publication-grade Interactive 2D Vector SVG Interaction Map (or block-averaged PAE Heatmap in T5).
- * Features: strict isotropic ACS hexagons, AABB collision-free distance/water badges, cyclic peptide arcs,
- * 2D zoom/pan, clickable 3D-synced legend filters, and bidirectional 3D hover highlighting.
- */
-export const Interactive2DPanel = React.memo(function Interactive2DPanel({
-  state,
-  lang = 'zh',
-  hoveredResidue,
-  onHoverResidue,
-  onFocusResidue,
-  onSync3dTypes,
-  onSaveLayout2D,
-  onResetLayout2D,
-  dark = false,
-}: Props) {
-  const pal = state.palette_colors ?? {};
+function panelColors(dark: boolean) {
   // Cohesive dark-canvas tokens (mirrors the #0F172A 3D canvas without turning muddy)
-  const C = dark
+  return dark
     ? {
         panel: '#0B1220',
         panelClass: 'bg-[#0B1220]',
@@ -150,96 +134,18 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
         spoke: '#94A3B8',
         divider: 'border-slate-200/70',
       };
-  const resStyles = dark ? RES_CLASS_STYLE_DARK : RES_CLASS_STYLE;
-  const scrollHostRef = useRef<HTMLDivElement | null>(null);
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const mode = state.spec.layout.mode;
-  const [hiddenKinds, setHiddenKinds] = useState<Set<string>>(new Set());
-  const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [dragPan, setDragPan] = useState<{ x: number; y: number; px: number; py: number } | null>(null);
-  const [dragNode, setDragNode] = useState<{
-    id: string;
-    startClientX: number;
-    startClientY: number;
-    origX: number;
-    origY: number;
-    curX: number;
-    curY: number;
-    moved: boolean;
-    mode: 'ligand' | 'ppi';
-  } | null>(null);
+}
 
-  // Reset local filter & zoom state whenever a new structure is opened!
-  useEffect(() => {
-    setHiddenKinds(new Set());
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }, [state.inspect?.sha256]);
-
-  // Non-passive wheel listener: React attaches `onWheel` passively at the root, where preventDefault()
-  // is ignored and Chrome logs an "Unable to preventDefault inside passive event listener" warning.
-  const handleWheel = useCallback((e: WheelEvent) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.14 : 0.88;
-    setZoom((z) => Math.max(0.8, Math.min(3.0, Math.round(z * factor * 100) / 100)));
-  }, []);
-
-  useEffect(() => {
-    const host = scrollHostRef.current;
-    if (!host) return;
-    host.addEventListener('wheel', handleWheel, { passive: false });
-    return () => host.removeEventListener('wheel', handleWheel);
-  });
-
-  const toggleKind = (kind: string) => {
-    setHiddenKinds((prev) => {
-      const next = new Set(prev);
-      if (next.has(kind)) next.delete(kind);
-      else next.add(kind);
-      if (onSync3dTypes) {
-        const all3d = ['HBond', 'SaltBridge', 'PiStacking', 'CationPi', 'Halogen', 'CovalentBridge', 'WaterBridge', 'Metal', 'IMHB', 'CHPi', 'SPi', 'AmidePi'];
-        onSync3dTypes(all3d.filter((k) => !next.has(k)));
-      }
-      return next;
-    });
-  };
-
-  const typeColor: Record<string, string> = dark
-    ? { ...DARK_TYPE_COLOR }
-    : {
-    HBond: pal.hbond ?? '#0284C7',
-    SaltBridge: pal.salt_bridge ?? '#D97706',
-    PiStacking: pal.pi_stacking ?? '#7C3AED',
-    CationPi: pal.cation_pi ?? '#9333EA',
-    Halogen: pal.halogen ?? '#059669',
-    Hydrophobic: pal.hydrophobic ?? '#94A3B8',
-    CovalentBridge: pal.covalent_bridge ?? '#DC2626',
-    IMHB: pal.imhb ?? '#EC4899',
-    WaterBridge: pal.water_bridge ?? '#38BDF8',
-    Metal: pal.metal ?? '#6366F1',
-    CHPi: pal.ch_pi ?? '#0D9488',
-    SPi: pal.s_pi ?? '#CA8A04',
-    AmidePi: pal.amide_pi ?? '#8B5CF6',
-      };
-
-  const coordLookup = useMemo(() => {
-    const map = new Map<string, [number, number, number]>();
-    for (const r of state.interactions?.interface_receptor_residues ?? []) {
-      const ic = ((r as any).icode ?? '').trim();
-      map.set(`${r.chain}:${r.auth_seq_id}:${ic}`, r.coord);
-      if (!ic) map.set(`${r.chain}:${r.auth_seq_id}`, r.coord);
-    }
-    for (const r of state.interactions?.interface_partner_residues ?? []) {
-      const ic = ((r as any).icode ?? '').trim();
-      map.set(`${r.chain}:${r.auth_seq_id}:${ic}`, r.coord);
-      if (!ic) map.set(`${r.chain}:${r.auth_seq_id}`, r.coord);
-    }
-    return map;
-  }, [state.interactions]);
-
+/**
+ * Publication-grade Interactive 2D Vector SVG Interaction Map (or block-averaged PAE Heatmap in T5).
+ * Features: strict isotropic ACS hexagons, AABB collision-free distance/water badges, cyclic peptide arcs,
+ * 2D zoom/pan, clickable 3D-synced legend filters, and bidirectional 3D hover highlighting.
+ */
+export const Interactive2DPanel = React.memo(function Interactive2DPanel(props: Props) {
+  const { state, lang = 'zh', dark = false } = props;
   // Publication-grade PAE Heatmap (block-averaged downsampling + continuous colorbar + chain dividers + ipSAE/pDockQ2!)
-  if (mode === 'split_3d_pae' && state.pae_matrix) {
+  if (state.spec.layout.mode === 'split_3d_pae' && state.pae_matrix) {
+    const C = panelColors(dark);
     const mat = state.pae_matrix;
     const n = mat.length;
     const grid = Math.min(n, 42);
@@ -346,6 +252,111 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
 
   const rawLayout = state.interactions?.layout_2d;
   if (!rawLayout) return null;
+
+  return <ContactMap {...props} rawLayout={rawLayout} />;
+});
+
+function ContactMap({
+  rawLayout,
+  state,
+  lang = 'zh',
+  hoveredResidue,
+  onHoverResidue,
+  onFocusResidue,
+  onSync3dTypes,
+  onSaveLayout2D,
+  onResetLayout2D,
+  dark = false,
+}: Props & { rawLayout: NonNullable<StudioStatePayload['interactions']>['layout_2d'] }) {
+  const C = panelColors(dark);
+  const pal = state.palette_colors ?? {};
+  const resStyles = dark ? RES_CLASS_STYLE_DARK : RES_CLASS_STYLE;
+  const scrollHostRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const mode = state.spec.layout.mode;
+  const [hiddenKinds, setHiddenKinds] = useState<Set<string>>(new Set());
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragPan, setDragPan] = useState<{ x: number; y: number; px: number; py: number } | null>(null);
+  const [dragNode, setDragNode] = useState<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    curX: number;
+    curY: number;
+    moved: boolean;
+    mode: 'ligand' | 'ppi';
+  } | null>(null);
+
+  // Reset local filter & zoom state whenever a new structure is opened!
+  useEffect(() => {
+    setHiddenKinds(new Set());
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [state.inspect?.sha256]);
+
+  // Non-passive wheel listener: React attaches `onWheel` passively at the root, where preventDefault()
+  // is ignored and Chrome logs an "Unable to preventDefault inside passive event listener" warning.
+  const handleWheel = useCallback((e: WheelEvent) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.14 : 0.88;
+    setZoom((z) => Math.max(0.8, Math.min(3.0, Math.round(z * factor * 100) / 100)));
+  }, []);
+
+  useEffect(() => {
+    const host = scrollHostRef.current;
+    if (!host) return;
+    host.addEventListener('wheel', handleWheel, { passive: false });
+    return () => host.removeEventListener('wheel', handleWheel);
+  });
+
+  const toggleKind = (kind: string) => {
+    setHiddenKinds((prev) => {
+      const next = new Set(prev);
+      if (next.has(kind)) next.delete(kind);
+      else next.add(kind);
+      if (onSync3dTypes) {
+        const all3d = ['HBond', 'SaltBridge', 'PiStacking', 'CationPi', 'Halogen', 'CovalentBridge', 'WaterBridge', 'Metal', 'IMHB', 'CHPi', 'SPi', 'AmidePi'];
+        onSync3dTypes(all3d.filter((k) => !next.has(k)));
+      }
+      return next;
+    });
+  };
+
+  const typeColor: Record<string, string> = dark
+    ? { ...DARK_TYPE_COLOR }
+    : {
+    HBond: pal.hbond ?? '#0284C7',
+    SaltBridge: pal.salt_bridge ?? '#D97706',
+    PiStacking: pal.pi_stacking ?? '#7C3AED',
+    CationPi: pal.cation_pi ?? '#9333EA',
+    Halogen: pal.halogen ?? '#059669',
+    Hydrophobic: pal.hydrophobic ?? '#94A3B8',
+    CovalentBridge: pal.covalent_bridge ?? '#DC2626',
+    IMHB: pal.imhb ?? '#EC4899',
+    WaterBridge: pal.water_bridge ?? '#38BDF8',
+    Metal: pal.metal ?? '#6366F1',
+    CHPi: pal.ch_pi ?? '#0D9488',
+    SPi: pal.s_pi ?? '#CA8A04',
+    AmidePi: pal.amide_pi ?? '#8B5CF6',
+      };
+
+  const coordLookup = useMemo(() => {
+    const map = new Map<string, [number, number, number]>();
+    for (const r of state.interactions?.interface_receptor_residues ?? []) {
+      const ic = ((r as any).icode ?? '').trim();
+      map.set(`${r.chain}:${r.auth_seq_id}:${ic}`, r.coord);
+      if (!ic) map.set(`${r.chain}:${r.auth_seq_id}`, r.coord);
+    }
+    for (const r of state.interactions?.interface_partner_residues ?? []) {
+      const ic = ((r as any).icode ?? '').trim();
+      map.set(`${r.chain}:${r.auth_seq_id}:${ic}`, r.coord);
+      if (!ic) map.set(`${r.chain}:${r.auth_seq_id}`, r.coord);
+    }
+    return map;
+  }, [state.interactions]);
 
   const savedOverrides = state.spec.annotations.layout_2d_overrides ?? {};
   const hasLayoutOverrides = Object.keys(savedOverrides).length > 0;
@@ -1065,7 +1076,7 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
 
       {/* Clickable Interactive Legend Filter Bar (synced with 3D when onSync3dTypes provided!) */}
       {legendEntries.length > 0 && (
-        <div className={`flex flex-wrap items-center gap-1.5 pt-2 border-t ${C.divider}`}>
+        <div data-testid="legend-2d-bar" className={`flex flex-wrap items-center gap-1.5 pt-2 border-t ${C.divider}`}>
           {legendEntries.map(([kind, count]) => {
             const off = hiddenKinds.has(kind);
             const col = typeColor[kind] ?? '#64748B';
@@ -1093,4 +1104,4 @@ export const Interactive2DPanel = React.memo(function Interactive2DPanel({
       )}
     </div>
   );
-});
+}

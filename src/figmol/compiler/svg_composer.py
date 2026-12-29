@@ -157,12 +157,14 @@ def render_3d_overlay_svg_group(
             dash = f"{round(6*scale_factor,1)},{round(4*scale_factor,1)}"
             elems.append(
                 f'<rect x="{panel_x + bx:.1f}" y="{panel_y + by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                f'rx="{4*scale_factor:.1f}" fill="rgba(14,165,233,0.06)" stroke="#0284C7" '
+                f'rx="{4*scale_factor:.1f}" fill="{"rgba(56,189,248,0.12)" if _is_dark_bg(spec.postprocessing.background) else "rgba(14,165,233,0.06)"}" '
+                f'stroke="{"#38BDF8" if _is_dark_bg(spec.postprocessing.background) else "#0284C7"}" '
                 f'stroke-width="{sw}" stroke-dasharray="{dash}" />'
             )
             elems.append(
                 f'<text x="{panel_x + bx + 6*scale_factor:.1f}" y="{panel_y + by - 5*scale_factor:.1f}" '
-                f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="#0369A1">Zoom (b)</text>'
+                f'font-family="{font}" font-size="{small_fs}" font-weight="600" '
+                f'fill="{"#7DD3FC" if _is_dark_bg(spec.postprocessing.background) else "#0369A1"}">Zoom (b)</text>'
             )
         return "\n".join(elems), placed_meta
 
@@ -356,9 +358,13 @@ def render_3d_overlay_svg_group(
             if hit:
                 continue
             occupied.append((bx, by, bw, bh))
-            col = "#D97706" if low_conf else type_colors.get(c.kind, pal["hbond"])
+            raw_col = "#F59E0B" if low_conf else type_colors.get(c.kind, pal["hbond"])
+            col = _dark_readable_hex(raw_col) if is_dark_bg else ("#D97706" if low_conf else raw_col)
             dash_b = f' stroke-dasharray="{3*scale_factor:.1f},{2*scale_factor:.1f}"' if low_conf else ""
-            fill_b = "rgba(254,243,199,0.92)" if low_conf else "rgba(255,255,255,0.88)"
+            if is_dark_bg:
+                fill_b = "rgba(66,32,6,0.92)" if low_conf else "rgba(15,23,42,0.92)"
+            else:
+                fill_b = "rgba(254,243,199,0.92)" if low_conf else "rgba(255,255,255,0.88)"
             elems.append(
                 f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
                 f'rx="{3*scale_factor:.1f}" fill="{fill_b}" stroke="{col}" stroke-width="{0.9*scale_factor:.2f}"{dash_b} />'
@@ -382,10 +388,11 @@ def render_3d_overlay_svg_group(
         bh = small_fs * 1.48
         bx, by = mx - bw / 2, my - bh / 2
         if panel_x + 4 <= bx and bx + bw <= panel_x + panel_w - 4 and panel_y + 4 <= by and by + bh <= panel_y + panel_h - 4:
-            m_col = _esc(m.color)
+            m_col = _esc(_dark_readable_hex(m.color) if is_dark_bg else m.color)
+            m_fill = "#2B141A" if is_dark_bg else "#FFF1F2"
             elems.append(
                 f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                f'rx="{3.5*scale_factor:.1f}" fill="#FFF1F2" stroke="{m_col}" stroke-width="{1.1*scale_factor:.2f}" />'
+                f'rx="{3.5*scale_factor:.1f}" fill="{m_fill}" stroke="{m_col}" stroke-width="{1.1*scale_factor:.2f}" />'
             )
             elems.append(
                 f'<text x="{mx:.1f}" y="{my + small_fs*0.34:.1f}" text-anchor="middle" '
@@ -395,7 +402,7 @@ def render_3d_overlay_svg_group(
     if any_low_conf_contact or any(p.get("low_conf") for p in placed):
         elems.append(
             f'<text x="{panel_x + 12*scale_factor:.1f}" y="{panel_y + panel_h - 10*scale_factor:.1f}" '
-            f'font-family="{font}" font-size="{small_fs*0.88:.1f}" font-weight="600" fill="#B45309">'
+            f'font-family="{font}" font-size="{small_fs*0.88:.1f}" font-weight="600" fill="{"#FBBF24" if is_dark_bg else "#B45309"}">'
             f'* Dashed/amber callout: residue pLDDT &lt; 70 (low local confidence)</text>'
         )
 
@@ -484,6 +491,42 @@ def _apply_layout2d_overrides(
     return out
 
 
+def _is_dark_bg(hex_color: str | None) -> bool:
+    """Return True when background hex has perceptual luminance < 110/255 (Obsidian/dark canvases)."""
+    h = (hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        return False
+    try:
+        r_b, g_b, b_b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return (0.299 * r_b + 0.587 * g_b + 0.114 * b_b) < 110.0
+    except ValueError:
+        return False
+
+
+def _dark_readable_hex(hex_color: str) -> str:
+    """Lift dark-paper accent colors (e.g. #6D28D9 / #0369A1 / #0F766E) so they pass WCAG AA contrast on #0B1220/#0F172A."""
+    h = (hex_color or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        return hex_color
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return hex_color
+    lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    if lum >= 0.34:
+        return f"#{r:02X}{g:02X}{b:02X}"
+    # Blend ~44% toward crisp luminous porcelain #F8FAFC for >= 5.0:1 contrast on Obsidian dark
+    t = 0.44
+    nr = int(round(r + (248 - r) * t))
+    ng = int(round(g + (250 - g) * t))
+    nb = int(round(b + (252 - b) * t))
+    return f"#{nr:02X}{ng:02X}{nb:02X}"
+
+
 def render_2d_interaction_svg_group(
     spec: FigureSpec,
     cpx: CanonicalComplex,
@@ -514,19 +557,48 @@ def render_2d_interaction_svg_group(
         "SPi": pal.get("s_pi", "#CA8A04"),
         "AmidePi": pal.get("amide_pi", "#8B5CF6"),
     }
-    res_class_style = {
-        "acidic": ("#FEF2F2", "#DC2626"),
-        "basic": ("#EFF6FF", "#2563EB"),
-        "polar": ("#F0FDFA", "#0D9488"),
-        "aromatic": ("#FAF5FF", "#7C3AED"),
-        "hydrophobic": ("#F8FAFC", "#64748B"),
-        "other": ("#FFFFFF", "#475569"),
-    }
-    el_colors = {"N": "#2563EB", "O": "#DC2626", "S": "#CA8A04", "P": "#EA580C", "F": "#16A34A", "CL": "#16A34A", "BR": "#991B1B", "C": "#1E293B"}
+    is_dark = _is_dark_bg(spec.postprocessing.background)
+    if is_dark:
+        type_colors = {k: _dark_readable_hex(v) for k, v in type_colors.items()}
+    card_bg = "#0B1220" if is_dark else "#FAFBFD"
+    card_border = "#1E293B" if is_dark else "#E2E8F0"
+    ink_txt = "#E2E8F0" if is_dark else pal["ink"]
+    muted_txt = "#CBD5E1" if is_dark else pal["muted_ink"]
+    bond_col = "#E2E8F0" if is_dark else "#1E293B"
+    arom_col = "#94A3B8" if is_dark else "#334155"
+    spoke_col = "#64748B" if is_dark else "#94A3B8"
+    badge_bg = "#0F172A" if is_dark else "#FFFFFF"
+    water_bg = "#0C2D48" if is_dark else "#E0F2FE"
+    water_ink = "#38BDF8" if is_dark else "#0369A1"
+
+    res_class_style = (
+        {
+            "acidic": ("#2B141A", "#F87171"),
+            "basic": ("#13223D", "#60A5FA"),
+            "polar": ("#0F2928", "#2DD4BF"),
+            "aromatic": ("#22193B", "#A78BFA"),
+            "hydrophobic": ("#151E2E", "#94A3B8"),
+            "other": ("#131C2E", "#64748B"),
+        }
+        if is_dark
+        else {
+            "acidic": ("#FEF2F2", "#DC2626"),
+            "basic": ("#EFF6FF", "#2563EB"),
+            "polar": ("#F0FDFA", "#0D9488"),
+            "aromatic": ("#FAF5FF", "#7C3AED"),
+            "hydrophobic": ("#F8FAFC", "#64748B"),
+            "other": ("#FFFFFF", "#475569"),
+        }
+    )
+    el_colors = (
+        {"N": "#60A5FA", "O": "#F87171", "S": "#FACC15", "P": "#FB923C", "F": "#4ADE80", "CL": "#4ADE80", "BR": "#FCA5A5", "C": "#E2E8F0"}
+        if is_dark
+        else {"N": "#2563EB", "O": "#DC2626", "S": "#CA8A04", "P": "#EA580C", "F": "#16A34A", "CL": "#16A34A", "BR": "#991B1B", "C": "#1E293B"}
+    )
 
     elems: list[str] = [
         f'<rect x="{panel_x:.1f}" y="{panel_y:.1f}" width="{panel_w:.1f}" height="{panel_h:.1f}" '
-        f'rx="{8*scale_factor:.1f}" fill="#FAFBFD" stroke="#E2E8F0" stroke-width="{1.2*scale_factor:.2f}" />'
+        f'rx="{8*scale_factor:.1f}" fill="{card_bg}" stroke="{card_border}" stroke-width="{1.2*scale_factor:.2f}" />'
     ]
     layout = _apply_layout2d_overrides(report.layout_2d, spec.annotations.layout_2d_overrides)
     inner_x = panel_x + 16.0 * scale_factor
@@ -543,7 +615,7 @@ def render_2d_interaction_svg_group(
         sasa_tag = f" · ΔSASA {report.buried_area_a2:.0f} Å²" if report.buried_area_a2 > 0 else ""
         elems.append(
             f'<text x="{panel_x + panel_w/2:.1f}" y="{panel_y + 22*scale_factor:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{pal["ink"]}">'
+            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{ink_txt}">'
             f'2D Interaction Map · {_esc(lig_name)} (Chain {_esc(report.partner_chain or "")}){_esc(sasa_tag)}</text>'
         )
 
@@ -562,17 +634,17 @@ def render_2d_interaction_svg_group(
             sw = 1.75 * scale_factor if e["kind"] in ("HBond", "SaltBridge", "Metal", "CationPi", "PiStacking") else 1.3 * scale_factor
             elems.append(
                 f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{col}" stroke-width="{sw:.2f}" stroke-dasharray="{dash}" opacity="0.90" />'
+                f'stroke="{col}" stroke-width="{sw:.2f}" stroke-dasharray="{dash}" opacity="0.92" />'
             )
             if e["kind"] == "WaterBridge":
                 mx, my = 0.46 * x1 + 0.54 * x2, 0.46 * y1 + 0.54 * y2
                 r_w = 11.5 * scale_factor
                 edge_badges_layer.append(
-                    f'<circle cx="{mx:.1f}" cy="{my:.1f}" r="{r_w:.1f}" fill="#E0F2FE" stroke="{col}" stroke-width="{1.15*scale_factor:.2f}" />'
+                    f'<circle cx="{mx:.1f}" cy="{my:.1f}" r="{r_w:.1f}" fill="{water_bg}" stroke="{col}" stroke-width="{1.15*scale_factor:.2f}" />'
                 )
                 edge_badges_layer.append(
                     f'<text x="{mx:.1f}" y="{my + small_fs*0.28:.1f}" text-anchor="middle" '
-                    f'font-family="{font}" font-size="{small_fs*0.75:.1f}" font-weight="700" fill="#0369A1">H₂O</text>'
+                    f'font-family="{font}" font-size="{small_fs*0.75:.1f}" font-weight="700" fill="{water_ink}">H₂O</text>'
                 )
                 if e.get("d1") and e.get("d2"):
                     dt = f"{e['d1']:.1f}/{e['d2']:.1f} Å"
@@ -581,11 +653,11 @@ def render_2d_interaction_svg_group(
                     ry_d = (my - r_w - dh - 1.5 * scale_factor) if y2 >= y1 else (my + r_w + 1.5 * scale_factor)
                     edge_badges_layer.append(
                         f'<rect x="{mx - dw/2:.1f}" y="{ry_d:.1f}" width="{dw:.1f}" height="{dh:.1f}" '
-                        f'rx="{2.5*scale_factor:.1f}" fill="#FAFBFD" fill-opacity="0.96" />'
+                        f'rx="{2.5*scale_factor:.1f}" fill="{card_bg}" fill-opacity="0.96" />'
                     )
                     edge_badges_layer.append(
                         f'<text x="{mx:.1f}" y="{ry_d + dh*0.84:.1f}" text-anchor="middle" '
-                        f'font-family="{font}" font-size="{small_fs*0.74:.1f}" font-weight="700" fill="#0369A1">{dt}</text>'
+                        f'font-family="{font}" font-size="{small_fs*0.74:.1f}" font-weight="700" fill="{water_ink}">{dt}</text>'
                     )
             elif e["kind"] in ("HBond", "SaltBridge", "PiStacking", "CationPi", "Metal", "Halogen"):
                 mx, my = 0.46 * x1 + 0.54 * x2, 0.46 * y1 + 0.54 * y2
@@ -597,7 +669,7 @@ def render_2d_interaction_svg_group(
                     edge_badge_boxes.append((bx, by, bw, bh))
                     edge_badges_layer.append(
                         f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                        f'rx="{2.8*scale_factor:.1f}" fill="#FFFFFF" stroke="{col}" stroke-width="{0.85*scale_factor:.2f}" />'
+                        f'rx="{2.8*scale_factor:.1f}" fill="{badge_bg}" stroke="{col}" stroke-width="{0.85*scale_factor:.2f}" />'
                     )
                     edge_badges_layer.append(
                         f'<text x="{mx:.1f}" y="{my + small_fs*0.34:.1f}" text-anchor="middle" '
@@ -623,7 +695,7 @@ def render_2d_interaction_svg_group(
             x_e, y_e = cx_a + arc_r * math.cos(a_end), cy_a + arc_r * math.sin(a_end)
             elems.append(
                 f'<path d="M {x_s:.1f},{y_s:.1f} A {arc_r:.1f},{arc_r:.1f} 0 0 1 {x_e:.1f},{y_e:.1f}" '
-                f'fill="none" stroke="#94A3B8" stroke-width="{1.35*scale_factor:.2f}" />'
+                f'fill="none" stroke="{spoke_col}" stroke-width="{1.35*scale_factor:.2f}" />'
             )
             for k_sp in range(6):
                 ang_k = a_start + (a_end - a_start) * (k_sp / 5.0)
@@ -633,7 +705,7 @@ def render_2d_interaction_svg_group(
                 sy2 = cy_a + (arc_r + 5.5 * scale_factor) * math.sin(ang_k)
                 elems.append(
                     f'<line x1="{sx1:.1f}" y1="{sy1:.1f}" x2="{sx2:.1f}" y2="{sy2:.1f}" '
-                    f'stroke="#94A3B8" stroke-width="{1.0*scale_factor:.2f}" stroke-linecap="round" />'
+                    f'stroke="{spoke_col}" stroke-width="{1.0*scale_factor:.2f}" stroke-linecap="round" />'
                 )
 
         # Layer 2: Chemical bonds of ligand (exact isotropic ACS proportions!)
@@ -649,15 +721,15 @@ def render_2d_interaction_svg_group(
             sw = 1.9 * scale_factor
             if order >= 2.5:
                 off = 2.6 * scale_factor
-                elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#1E293B" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
-                elems.append(f'<line x1="{x1+nx*off:.1f}" y1="{y1+ny*off:.1f}" x2="{x2+nx*off:.1f}" y2="{y2+ny*off:.1f}" stroke="#1E293B" stroke-width="{sw*0.72:.2f}" stroke-linecap="round" />')
-                elems.append(f'<line x1="{x1-nx*off:.1f}" y1="{y1-ny*off:.1f}" x2="{x2-nx*off:.1f}" y2="{y2-ny*off:.1f}" stroke="#1E293B" stroke-width="{sw*0.72:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{bond_col}" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1+nx*off:.1f}" y1="{y1+ny*off:.1f}" x2="{x2+nx*off:.1f}" y2="{y2+ny*off:.1f}" stroke="{bond_col}" stroke-width="{sw*0.72:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1-nx*off:.1f}" y1="{y1-ny*off:.1f}" x2="{x2-nx*off:.1f}" y2="{y2-ny*off:.1f}" stroke="{bond_col}" stroke-width="{sw*0.72:.2f}" stroke-linecap="round" />')
             elif order >= 1.8:
                 off = 2.1 * scale_factor
-                elems.append(f'<line x1="{x1+nx*off:.1f}" y1="{y1+ny*off:.1f}" x2="{x2+nx*off:.1f}" y2="{y2+ny*off:.1f}" stroke="#1E293B" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
-                elems.append(f'<line x1="{x1-nx*off:.1f}" y1="{y1-ny*off:.1f}" x2="{x2-nx*off:.1f}" y2="{y2-ny*off:.1f}" stroke="#1E293B" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1+nx*off:.1f}" y1="{y1+ny*off:.1f}" x2="{x2+nx*off:.1f}" y2="{y2+ny*off:.1f}" stroke="{bond_col}" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1-nx*off:.1f}" y1="{y1-ny*off:.1f}" x2="{x2-nx*off:.1f}" y2="{y2-ny*off:.1f}" stroke="{bond_col}" stroke-width="{sw*0.82:.2f}" stroke-linecap="round" />')
             else:
-                elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#1E293B" stroke-width="{sw:.2f}" stroke-linecap="round" />')
+                elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{bond_col}" stroke-width="{sw:.2f}" stroke-linecap="round" />')
 
         # Layer 2b: True circular aromatic rings (NEVER ellipses!)
         for rc_xy, r_rad in layout.get("aromatic_rings", []):
@@ -666,7 +738,7 @@ def render_2d_interaction_svg_group(
             rad_r = r_rad[0] * iso
             elems.append(
                 f'<circle cx="{cx_r:.1f}" cy="{cy_r:.1f}" r="{rad_r:.1f}" '
-                f'fill="none" stroke="#334155" stroke-width="{1.25*scale_factor:.2f}" stroke-dasharray="{3.2*scale_factor:.1f},{2.0*scale_factor:.1f}" />'
+                f'fill="none" stroke="{arom_col}" stroke-width="{1.25*scale_factor:.2f}" stroke-dasharray="{3.2*scale_factor:.1f},{2.0*scale_factor:.1f}" />'
             )
 
         # Layer 3: IUPAC heteroatom labels (OH, NH, NH2, O-, NH3+) with crisp halo
@@ -676,9 +748,9 @@ def render_2d_interaction_svg_group(
                 continue
             lbl_atom = a.get("formula_label") or el.capitalize()
             ax, ay = ox_iso + a["x"] * iso, oy_iso + a["y"] * iso
-            col = el_colors.get(el, "#1E293B")
+            col = el_colors.get(el, bond_col)
             hr = max(6.4, len(lbl_atom) * 3.6 + 2.5) * scale_factor
-            elems.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{hr:.1f}" fill="#FAFBFD" />')
+            elems.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{hr:.1f}" fill="{card_bg}" />')
             elems.append(
                 f'<text x="{ax:.1f}" y="{ay + small_fs*0.36:.1f}" text-anchor="middle" '
                 f'font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{col}">{_esc(lbl_atom)}</text>'
@@ -690,7 +762,7 @@ def render_2d_interaction_svg_group(
         # Layer 5: Receptor residue pills colored by physicochemical property (NOT fake green for charged Asp/Lys!)
         for p in layout.get("residue_pills", []):
             px, py = ox_iso + p["x"] * iso, oy_iso + p["y"] * iso
-            fill_p, stroke_p = res_class_style.get(p.get("res_class", "other"), ("#FFFFFF", "#475569"))
+            fill_p, stroke_p = res_class_style.get(p.get("res_class", "other"), (badge_bg, "#64748B"))
             bw = max(58.0 * scale_factor, len(p["label"]) * fs * 0.62 + 16.0 * scale_factor)
             bh = fs * 1.65
             elems.append(
@@ -699,25 +771,26 @@ def render_2d_interaction_svg_group(
             )
             elems.append(
                 f'<text x="{px:.1f}" y="{py + fs*0.35:.1f}" text-anchor="middle" '
-                f'font-family="{font}" font-size="{fs*0.94:.1f}" font-weight="700" fill="{pal["ink"]}">{_esc(p["label"])}</text>'
+                f'font-family="{font}" font-size="{fs*0.94:.1f}" font-weight="700" fill="{ink_txt}">{_esc(p["label"])}</text>'
             )
         if layout.get("omitted_residue_count", 0) > 0:
             elems.append(
                 f'<text x="{panel_x + panel_w - 14*scale_factor:.1f}" y="{panel_y + panel_h - 14*scale_factor:.1f}" text-anchor="end" '
-                f'font-family="{font}" font-size="{small_fs*0.82:.1f}" fill="{pal["muted_ink"]}">+{layout["omitted_residue_count"]} more contacts</text>'
+                f'font-family="{font}" font-size="{small_fs*0.82:.1f}" fill="{muted_txt}">+{layout["omitted_residue_count"]} more contacts</text>'
             )
     else:
         left_nodes = layout.get("left_nodes", [])
         right_nodes = layout.get("right_nodes", [])
         p_title = f"Cyclic Peptide ({report.partner_chain})" if layout.get("is_cyclic") else f"Partner ({report.partner_chain or '?'})"
         r_title = f"Receptor ({report.receptor_chain or '?'})"
+        p_title_col = _dark_readable_hex(pal["peptide_carbon"]) if is_dark else pal["peptide_carbon"]
         elems.append(
             f'<text x="{inner_x + 0.22*inner_w:.1f}" y="{panel_y + 24*scale_factor:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{pal["peptide_carbon"]}">{_esc(p_title)}</text>'
+            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{p_title_col}">{_esc(p_title)}</text>'
         )
         elems.append(
             f'<text x="{inner_x + 0.78*inner_w:.1f}" y="{panel_y + 24*scale_factor:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{pal["ink"]}">{_esc(r_title)}</text>'
+            f'font-family="{font}" font-size="{fs}" font-weight="700" fill="{ink_txt}">{_esc(r_title)}</text>'
         )
         if layout.get("is_cyclic") and len(left_nodes) >= 2:
             y_top = inner_y + left_nodes[0]["y"] * inner_h
@@ -772,11 +845,11 @@ def render_2d_interaction_svg_group(
                 if not any(not (bx + bw + 2 < ox or bx > ox + ow + 2 or by + bh + 2 < oy or by > oy + oh + 2) for ox, oy, ow, oh in edge_label_boxes):
                     edge_label_boxes.append((bx, by, bw, bh))
                     edge_badge_elems.append(
-                        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="{rw:.1f}" fill="#E0F2FE" stroke="{col}" stroke-width="{1.0*scale_factor:.2f}" />'
+                        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="{rw:.1f}" fill="{water_bg}" stroke="{col}" stroke-width="{1.0*scale_factor:.2f}" />'
                     )
                     edge_badge_elems.append(
                         f'<text x="{lx:.1f}" y="{ly + small_fs*0.28:.1f}" text-anchor="middle" '
-                        f'font-family="{font}" font-size="{small_fs*0.72:.1f}" font-weight="700" fill="#0369A1">H₂O</text>'
+                        f'font-family="{font}" font-size="{small_fs*0.72:.1f}" font-weight="700" fill="{water_ink}">H₂O</text>'
                     )
             elif e["kind"] in ("HBond", "SaltBridge", "PiStacking", "CationPi", "Metal"):
                 txt = f"{e['distance']:.1f} Å"
@@ -786,7 +859,7 @@ def render_2d_interaction_svg_group(
                     edge_label_boxes.append((bx, by, bw, bh))
                     edge_badge_elems.append(
                         f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-                        f'rx="{2.5*scale_factor:.1f}" fill="#FFFFFF" stroke="{col}" stroke-width="{0.8*scale_factor:.2f}" />'
+                        f'rx="{2.5*scale_factor:.1f}" fill="{badge_bg}" stroke="{col}" stroke-width="{0.8*scale_factor:.2f}" />'
                     )
                     edge_badge_elems.append(
                         f'<text x="{lx:.1f}" y="{ly + small_fs*0.34:.1f}" text-anchor="middle" '
@@ -797,25 +870,28 @@ def render_2d_interaction_svg_group(
 
         bw_n = 82.0 * scale_factor
         bh_n = max(21.0 * scale_factor, fs * 1.65)
+        left_pill_fill = "#2B141A" if is_dark else "#FFF1F2"
+        right_pill_fill = "#131C2E" if is_dark else "#FFFFFF"
+        right_pill_stroke = "#64748B" if is_dark else "#475569"
         for n in left_nodes:
             nx, ny = inner_x + n["x"] * inner_w, inner_y + n["y"] * inner_h
             elems.append(
                 f'<rect x="{nx - bw_n/2:.1f}" y="{ny - bh_n/2:.1f}" width="{bw_n:.1f}" height="{bh_n:.1f}" '
-                f'rx="{5*scale_factor:.1f}" fill="#FFF1F2" stroke="{pal["peptide_carbon"]}" stroke-width="{1.35*scale_factor:.2f}" />'
+                f'rx="{5*scale_factor:.1f}" fill="{left_pill_fill}" stroke="{pal["peptide_carbon"]}" stroke-width="{1.35*scale_factor:.2f}" />'
             )
             elems.append(
                 f'<text x="{nx:.1f}" y="{ny + fs*0.34:.1f}" text-anchor="middle" '
-                f'font-family="{font}" font-size="{fs*0.92:.1f}" font-weight="700" fill="{pal["ink"]}">{_esc(n["label"])}</text>'
+                f'font-family="{font}" font-size="{fs*0.92:.1f}" font-weight="700" fill="{ink_txt}">{_esc(n["label"])}</text>'
             )
         for n in right_nodes:
             nx, ny = inner_x + n["x"] * inner_w, inner_y + n["y"] * inner_h
             elems.append(
                 f'<rect x="{nx - bw_n/2:.1f}" y="{ny - bh_n/2:.1f}" width="{bw_n:.1f}" height="{bh_n:.1f}" '
-                f'rx="{5*scale_factor:.1f}" fill="#FFFFFF" stroke="#475569" stroke-width="{1.35*scale_factor:.2f}" />'
+                f'rx="{5*scale_factor:.1f}" fill="{right_pill_fill}" stroke="{right_pill_stroke}" stroke-width="{1.35*scale_factor:.2f}" />'
             )
             elems.append(
                 f'<text x="{nx:.1f}" y="{ny + fs*0.34:.1f}" text-anchor="middle" '
-                f'font-family="{font}" font-size="{fs*0.92:.1f}" font-weight="700" fill="{pal["ink"]}">{_esc(n["label"])}</text>'
+                f'font-family="{font}" font-size="{fs*0.92:.1f}" font-weight="700" fill="{ink_txt}">{_esc(n["label"])}</text>'
             )
 
     # Exact 2D Panel Legend: counts strictly match glyphs actually rendered on this 2D panel!
@@ -852,7 +928,7 @@ def render_2d_interaction_svg_group(
             elems.append(f'<circle cx="{cur_x + 3.5*scale_factor:.1f}" cy="{leg_y - 3.2*scale_factor:.1f}" r="{3.2*scale_factor:.1f}" fill="{col}" />')
             elems.append(
                 f'<text x="{cur_x + 9.5*scale_factor:.1f}" y="{leg_y:.1f}" '
-                f'font-family="{font}" font-size="{small_fs*0.86:.1f}" font-weight="600" fill="{pal["muted_ink"]}">{_esc(lbl)}</text>'
+                f'font-family="{font}" font-size="{small_fs*0.86:.1f}" font-weight="600" fill="{muted_txt}">{_esc(lbl)}</text>'
             )
             cur_x += est_w
 
@@ -874,9 +950,15 @@ def render_pae_heatmap_svg_group(
     fs = round(max(10.5, spec.annotations.font_size_pt * 1.40 * scale_factor), 1)
     small_fs = round(fs * 0.82, 1)
 
+    is_dark_pae = _is_dark_bg(spec.postprocessing.background)
+    pae_bg = "#0B1220" if is_dark_pae else "#FAFBFD"
+    pae_border = "#1E293B" if is_dark_pae else "#E2E8F0"
+    pae_ink = "#E2E8F0" if is_dark_pae else pal["ink"]
+    pae_muted = "#CBD5E1" if is_dark_pae else pal["muted_ink"]
+
     elems: list[str] = [
         f'<rect x="{panel_x:.1f}" y="{panel_y:.1f}" width="{panel_w:.1f}" height="{panel_h:.1f}" '
-        f'rx="{8*scale_factor:.1f}" fill="#FAFBFD" stroke="#E2E8F0" stroke-width="{1.2*scale_factor:.2f}" />'
+        f'rx="{8*scale_factor:.1f}" fill="{pae_bg}" stroke="{pae_border}" stroke-width="{1.2*scale_factor:.2f}" />'
     ]
     metrics = cpx.confidence_metrics or {}
     badge_parts = []
@@ -886,7 +968,7 @@ def render_pae_heatmap_svg_group(
     header_txt = "PAE Matrix · " + ("  |  ".join(badge_parts) if badge_parts else "Predicted Aligned Error (Å)")
     elems.append(
         f'<text x="{panel_x + panel_w/2:.1f}" y="{panel_y + 22*scale_factor:.1f}" text-anchor="middle" '
-        f'font-family="{font}" font-size="{fs*0.95:.1f}" font-weight="700" fill="{pal["ink"]}">{_esc(header_txt)}</text>'
+        f'font-family="{font}" font-size="{fs*0.95:.1f}" font-weight="700" fill="{pae_ink}">{_esc(header_txt)}</text>'
     )
 
     pae = cpx.pae_matrix
@@ -894,7 +976,7 @@ def render_pae_heatmap_svg_group(
         reason = cpx.pae_validation.get("issues") or cpx.pae_validation.get("reason") or "No valid sidecar PAE JSON found"
         elems.append(
             f'<text x="{panel_x + panel_w/2:.1f}" y="{panel_y + panel_h/2:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{fs}" fill="#B45309">PAE unavailable ({_esc(reason)})</text>'
+            f'font-family="{font}" font-size="{fs}" fill="{"#FBBF24" if is_dark_pae else "#B45309"}">PAE unavailable ({_esc(reason)})</text>'
         )
         return "\n".join(elems)
 
@@ -973,12 +1055,12 @@ def render_pae_heatmap_svg_group(
 
     elems.append(
         f'<text x="{px0 + plot_size/2:.1f}" y="{py0 + plot_size + 18*scale_factor:.1f}" text-anchor="middle" '
-        f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pal["muted_ink"]}">Scored Residue (1 – {n})</text>'
+        f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pae_muted}">Scored Residue (1 – {n})</text>'
     )
     elems.append(
         f'<text x="{px0 - 14*scale_factor:.1f}" y="{py0 + plot_size/2:.1f}" text-anchor="middle" '
         f'transform="rotate(-90 {px0 - 14*scale_factor:.1f} {py0 + plot_size/2:.1f})" '
-        f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pal["muted_ink"]}">Aligned Residue</text>'
+        f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pae_muted}">Aligned Residue</text>'
     )
 
     cb_x = px0 + plot_size + 12.0 * scale_factor
@@ -989,9 +1071,9 @@ def render_pae_heatmap_svg_group(
         sy = py0 + (1.0 - t) * (plot_size - plot_size / 20.0)
         elems.append(f'<rect x="{cb_x:.1f}" y="{sy:.1f}" width="{cb_w:.1f}" height="{plot_size/20.0 + 0.6:.1f}" fill="{col}" />')
     elems.append(f'<rect x="{cb_x:.1f}" y="{py0:.1f}" width="{cb_w:.1f}" height="{plot_size:.1f}" fill="none" stroke="#64748B" stroke-width="{0.8*scale_factor:.2f}" />')
-    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + 6*scale_factor:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pal["ink"]}">{vmax:.0f} Å</text>')
-    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + plot_size/2 + 3*scale_factor:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pal["ink"]}">{vmax/2:.0f}</text>')
-    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + plot_size:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pal["ink"]}">0 Å</text>')
+    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + 6*scale_factor:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pae_ink}">{vmax:.0f} Å</text>')
+    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + plot_size/2 + 3*scale_factor:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pae_ink}">{vmax/2:.0f}</text>')
+    elems.append(f'<text x="{cb_x + cb_w + 4*scale_factor:.1f}" y="{py0 + plot_size:.1f}" font-family="{font}" font-size="{small_fs*0.88:.1f}" fill="{pae_ink}">0 Å</text>')
 
     return "\n".join(elems)
 
@@ -1009,14 +1091,24 @@ def render_superposition_card_svg_group(
 ) -> str:
     """Rich Panel (b) for T4 Epitope Superposition: vdW overlap metrics + visual epitope bar + shared residue chips."""
     pal = spec.resolved_palette()
+    is_dark_sup = _is_dark_bg(spec.postprocessing.background)
+    sup_bg = "#0B1220" if is_dark_sup else "#FAFBFD"
+    sup_border = "#1E293B" if is_dark_sup else "#E2E8F0"
+    sup_row_bg = "#131C2E" if is_dark_sup else "#FFFFFF"
+    sup_track_bg = "#1E293B" if is_dark_sup else "#E2E8F0"
+    sup_chip_bg = "#2B1B12" if is_dark_sup else "#FFF7ED"
+    sup_ink = "#E2E8F0" if is_dark_sup else pal["ink"]
+    sup_muted = "#CBD5E1" if is_dark_sup else pal["muted_ink"]
+    sup_clash = "#F87171" if is_dark_sup else pal["clash_accent"]
+    sup_accent = _dark_readable_hex(pal["peptide_carbon"]) if is_dark_sup else pal["peptide_carbon"]
     font = _esc(spec.annotations.font_family)
     fs = round(max(11.0, spec.annotations.font_size_pt * 1.45 * scale_factor), 1)
     small_fs = round(fs * 0.85, 1)
     elems: list[str] = [
         f'<rect x="{panel_x:.1f}" y="{panel_y:.1f}" width="{panel_w:.1f}" height="{panel_h:.1f}" '
-        f'rx="{8*scale_factor:.1f}" fill="#FAFBFD" stroke="#E2E8F0" stroke-width="{1.2*scale_factor:.2f}" />',
+        f'rx="{8*scale_factor:.1f}" fill="{sup_bg}" stroke="{sup_border}" stroke-width="{1.2*scale_factor:.2f}" />',
         f'<text x="{panel_x + panel_w/2:.1f}" y="{panel_y + 24*scale_factor:.1f}" text-anchor="middle" '
-        f'font-family="{font}" font-size="{fs*1.02:.1f}" font-weight="700" fill="{pal["ink"]}">Epitope Superposition &amp; Steric Competition</text>',
+        f'font-family="{font}" font-size="{fs*1.02:.1f}" font-weight="700" fill="{sup_ink}">Epitope Superposition &amp; Steric Competition</text>',
     ]
     sup = superposition_info or {}
     ref_nm = sup.get("reference_name", cpx.source_path.stem)
@@ -1032,13 +1124,13 @@ def render_superposition_card_svg_group(
     for k, v in rows:
         elems.append(
             f'<rect x="{panel_x + 18*scale_factor:.1f}" y="{y - 13*scale_factor:.1f}" width="{panel_w - 36*scale_factor:.1f}" height="{27*scale_factor:.1f}" '
-            f'rx="{5*scale_factor:.1f}" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="{0.9*scale_factor:.2f}" />'
+            f'rx="{5*scale_factor:.1f}" fill="{sup_row_bg}" stroke="{sup_border}" stroke-width="{0.9*scale_factor:.2f}" />'
         )
         elems.append(
             f'<text x="{panel_x + 28*scale_factor:.1f}" y="{y + 4*scale_factor:.1f}" '
-            f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{pal["muted_ink"]}">{_esc(k)}</text>'
+            f'font-family="{font}" font-size="{small_fs}" font-weight="600" fill="{sup_muted}">{_esc(k)}</text>'
         )
-        val_col = pal["clash_accent"] if "Clashing" in k and sup.get("clashing_binder_residues", 0) > 0 else pal["ink"]
+        val_col = sup_clash if "Clashing" in k and sup.get("clashing_binder_residues", 0) > 0 else sup_ink
         elems.append(
             f'<text x="{panel_x + panel_w - 28*scale_factor:.1f}" y="{y + 4*scale_factor:.1f}" text-anchor="end" '
             f'font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{val_col}">{_esc(v)}</text>'
@@ -1050,16 +1142,16 @@ def render_superposition_card_svg_group(
     y += 10.0 * scale_factor
     bar_w = panel_w - 36.0 * scale_factor
     elems.append(
-        f'<text x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{pal["ink"]}">'
+        f'<text x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{sup_ink}">'
         f'Receptor Epitope Overlap (≤4.5 Å footprint): {overlap_pct:.1f}%</text>'
     )
     y += 10.0 * scale_factor
     elems.append(
-        f'<rect x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{12*scale_factor:.1f}" rx="{6*scale_factor:.1f}" fill="#E2E8F0" />'
+        f'<rect x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{12*scale_factor:.1f}" rx="{6*scale_factor:.1f}" fill="{sup_track_bg}" />'
     )
     fill_w = max(8.0 * scale_factor, bar_w * min(100.0, overlap_pct) / 100.0)
     elems.append(
-        f'<rect x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" width="{fill_w:.1f}" height="{12*scale_factor:.1f}" rx="{6*scale_factor:.1f}" fill="{pal["peptide_carbon"]}" />'
+        f'<rect x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" width="{fill_w:.1f}" height="{12*scale_factor:.1f}" rx="{6*scale_factor:.1f}" fill="{sup_accent}" />'
     )
 
     # Shared Epitope Residue Chips (fills lower section cleanly with actionable scientific data!)
@@ -1067,7 +1159,7 @@ def render_superposition_card_svg_group(
     if shared_res:
         y += 32.0 * scale_factor
         elems.append(
-            f'<text x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{pal["muted_ink"]}">'
+            f'<text x="{panel_x + 18*scale_factor:.1f}" y="{y:.1f}" font-family="{font}" font-size="{small_fs}" font-weight="700" fill="{sup_muted}">'
             f'Shared Competed Receptor Residues ({len(shared_res)} shown):</text>'
         )
         y += 14.0 * scale_factor
@@ -1080,17 +1172,17 @@ def render_superposition_card_svg_group(
                 y += 26.0 * scale_factor
             elems.append(
                 f'<rect x="{cx:.1f}" y="{y:.1f}" width="{cw:.1f}" height="{ch_h:.1f}" rx="{4*scale_factor:.1f}" '
-                f'fill="#FFF7ED" stroke="{pal["peptide_carbon"]}" stroke-width="{0.9*scale_factor:.2f}" />'
+                f'fill="{sup_chip_bg}" stroke="{sup_accent}" stroke-width="{0.9*scale_factor:.2f}" />'
             )
             elems.append(
                 f'<text x="{cx + cw/2:.1f}" y="{y + ch_h*0.70:.1f}" text-anchor="middle" '
-                f'font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="700" fill="{pal["ink"]}">{_esc(chip)}</text>'
+                f'font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="700" fill="{sup_ink}">{_esc(chip)}</text>'
             )
             cx += cw + 7.0 * scale_factor
 
     elems.append(
         f'<text x="{panel_x + 18*scale_factor:.1f}" y="{panel_y + panel_h - 14*scale_factor:.1f}" '
-        f'font-family="{font}" font-size="{small_fs*0.84:.1f}" fill="{pal["muted_ink"]}">'
+        f'font-family="{font}" font-size="{small_fs*0.84:.1f}" fill="{sup_muted}">'
         f'Criterion: Bondi vdW overlap &gt; 0.40 Å. Geometric competition only — not experimental IC50/KD.</text>'
     )
     return "\n".join(elems)
@@ -1108,9 +1200,14 @@ def compose_full_annotation_svg(
     inset_box_px: list[float] | None = None,
     superposition_info: dict[str, Any] | None = None,
     active_diff: dict[str, Any] | None = None,
+    background_override: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Compose the complete co-registered pure editable vector SVG overlay for the whole figure."""
+    if background_override:
+        spec = spec.model_copy(deep=True)
+        spec.postprocessing.background = background_override
     pal = spec.resolved_palette()
+    is_dark_canvas = _is_dark_bg(spec.postprocessing.background)
     font = _esc(spec.annotations.font_family)
     scale_factor = float(np.clip(total_w / 1080.0, 0.72, 2.8))
     fs = round(max(11.0, spec.annotations.font_size_pt * 1.48 * scale_factor), 1)
@@ -1122,12 +1219,14 @@ def compose_full_annotation_svg(
 
     def _panel_letter_badge(lx: float, ly: float, letter: str) -> str:
         r_pill = 10.5 * scale_factor
+        pill_bg = "rgba(15,23,42,0.88)" if is_dark_canvas else "rgba(255,255,255,0.88)"
+        pill_ink = "#F1F5F9" if is_dark_canvas else pal["ink"]
         return (
             f'<rect x="{lx - 4*scale_factor:.1f}" y="{ly - letter_fs*0.86:.1f}" '
             f'width="{r_pill*1.9:.1f}" height="{letter_fs*1.12:.1f}" rx="{4*scale_factor:.1f}" '
-            f'fill="rgba(255,255,255,0.88)" />'
+            f'fill="{pill_bg}" />'
             f'<text x="{lx + r_pill*0.55:.1f}" y="{ly:.1f}" text-anchor="middle" '
-            f'font-family="{font}" font-size="{letter_fs}" font-weight="800" fill="{pal["ink"]}">{letter}</text>'
+            f'font-family="{font}" font-size="{letter_fs}" font-weight="800" fill="{pill_ink}">{letter}</text>'
         )
 
     if "overview" in panel_boxes:
@@ -1278,12 +1377,16 @@ def compose_full_annotation_svg(
             combined_legend.append(("SEP", "|", False))
         combined_legend.extend(contact_legend)
 
+        legend_ink = "#CBD5E1" if is_dark_canvas else pal["muted_ink"]
+        legend_sep = "#475569" if is_dark_canvas else "#CBD5E1"
+
+        groups.append('<g id="layer-legend">')
         cur_x = lx0
         for col, name, is_dash in combined_legend:
             if col == "SEP":
                 groups.append(
                     f'<line x1="{cur_x:.1f}" y1="{ly0 - 10*scale_factor:.1f}" x2="{cur_x:.1f}" y2="{ly0 + 1*scale_factor:.1f}" '
-                    f'stroke="#CBD5E1" stroke-width="{1.1*scale_factor:.2f}" />'
+                    f'stroke="{legend_sep}" stroke-width="{1.1*scale_factor:.2f}" />'
                 )
                 cur_x += 12.0 * scale_factor
                 continue
@@ -1303,9 +1406,10 @@ def compose_full_annotation_svg(
                 )
             txt_x = cur_x + (20.0 if is_dash else 14.0) * scale_factor
             groups.append(
-                f'<text x="{txt_x:.1f}" y="{ly0:.1f}" font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="600" fill="{pal["muted_ink"]}">{_esc(name)}</text>'
+                f'<text x="{txt_x:.1f}" y="{ly0:.1f}" font-family="{font}" font-size="{small_fs*0.92:.1f}" font-weight="600" fill="{legend_ink}">{_esc(name)}</text>'
             )
             cur_x += item_w
+        groups.append("</g>")
 
     # Top-right source provenance badge (cleanly inside header gutter above panel borders!)
     if spec.annotations.show_source_badge:
@@ -1317,9 +1421,14 @@ def compose_full_annotation_svg(
         bh = small_fs * 1.50
         bx = total_w - bw - 14.0 * scale_factor
         by = 8.0 * scale_factor
-        b_fill = "#FEF3C7" if cpx.source_kind == "predicted" else "#F1F5F9"
-        b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#CBD5E1"
-        b_ink = "#92400E" if cpx.source_kind == "predicted" else "#475569"
+        if is_dark_canvas:
+            b_fill = "#422006" if cpx.source_kind == "predicted" else "#1E293B"
+            b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#334155"
+            b_ink = "#FDE68A" if cpx.source_kind == "predicted" else "#CBD5E1"
+        else:
+            b_fill = "#FEF3C7" if cpx.source_kind == "predicted" else "#F1F5F9"
+            b_stroke = "#F59E0B" if cpx.source_kind == "predicted" else "#CBD5E1"
+            b_ink = "#92400E" if cpx.source_kind == "predicted" else "#475569"
         groups.append(
             f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="{4*scale_factor:.1f}" '
             f'fill="{b_fill}" stroke="{b_stroke}" stroke-width="{0.8*scale_factor:.2f}" />'

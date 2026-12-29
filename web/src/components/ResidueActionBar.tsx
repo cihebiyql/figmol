@@ -23,10 +23,9 @@ interface Props {
   onClose: () => void;
 }
 
-/** Weightless residue micro-action pill (3D / 2D / 1D click -> act in 1 click, zero drawer hijack). */
+/** Weightless frosted residue micro-action capsule (3D / 2D / 1D click -> act in 1 click). */
 export function ResidueActionBar({
   displayLabel,
-  darkCanvas,
   t,
   onFocus,
   onSticks,
@@ -38,17 +37,12 @@ export function ResidueActionBar({
   return (
     <div
       data-testid="residue-action-bar"
-      className={`absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 p-1 pl-2.5 rounded-full border shadow-lg backdrop-blur-md figmol-fade-in w-max max-w-[calc(100%-24px)] overflow-x-auto ${
-        darkCanvas ? 'bg-slate-900/88 border-white/15' : 'bg-white/95 border-slate-200'
-      }`}
+      className="fm-glass absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 p-1 pl-1.5 rounded-full figmol-fade-in w-max max-w-[calc(100%-24px)] overflow-x-auto"
     >
-      <span
-        className={`text-[11.5px] font-bold font-mono mr-1 shrink-0 ${
-          darkCanvas ? 'text-slate-100' : 'text-slate-900'
-        }`}
-      >
+      <span className="px-2.5 py-0.5 rounded-full bg-[var(--fm-bg-subtle)] text-[11px] font-bold fm-mono fm-num text-[var(--fm-ink-primary)] shrink-0">
         {displayLabel}
       </span>
+      <span className="w-px h-3.5 bg-[var(--fm-border-hairline)] mx-1 shrink-0" />
       {[
         { key: 'focus', icon: Crosshair, label: t.focus, fn: onFocus },
         { key: 'sticks', icon: Atom, label: t.sticks, fn: onSticks },
@@ -61,9 +55,7 @@ export function ResidueActionBar({
           data-testid={`residue-action-${key}`}
           onClick={fn}
           title={label}
-          className={`px-2 py-1 rounded-full flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-            darkCanvas ? 'text-slate-200 hover:bg-white/12' : 'text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-900'
-          }`}
+          className="px-2 py-1 rounded-full flex items-center gap-1 text-[11px] font-semibold text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
         >
           <Icon className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden lg:inline whitespace-nowrap">{label}</span>
@@ -73,9 +65,7 @@ export function ResidueActionBar({
         data-testid="residue-action-close"
         onClick={onClose}
         title={t.close}
-        className={`p-1.5 rounded-full cursor-pointer transition-colors ${
-          darkCanvas ? 'text-slate-400 hover:text-white hover:bg-white/12' : 'text-slate-400 hover:text-slate-900 hover:bg-slate-100'
-        }`}
+        className="p-1.5 rounded-full text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] cursor-pointer transition-colors"
       >
         <X className="w-3.5 h-3.5" />
       </button>

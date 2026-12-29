@@ -1,0 +1,5 @@
+# FigMOL Static Project Showcase (GitHub Pages)
+User-agent: *
+Allow: /
+
+Sitemap: https://cihebiyql.github.io/figmol/sitemap.xml

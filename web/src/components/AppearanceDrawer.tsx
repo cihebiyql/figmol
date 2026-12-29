@@ -136,7 +136,7 @@ export const AppearanceDrawer = React.memo(function AppearanceDrawer({
 
   const [withinRadius, setWithinRadius] = useState<number>(5.0);
   const [withinRepr, setWithinRepr] = useState<'ball_and_stick' | 'licorice' | 'surface' | 'spacefill'>('ball_and_stick');
-  const [withinColor, setWithinColor] = useState<string>('#F59E0B');
+  const [withinColor, setWithinColor] = useState<string>('#7C3AED');
   const [busySel, setBusySel] = useState(false);
 
   const hiddenChains: string[] = layers.hidden_chains ?? [];
@@ -248,15 +248,15 @@ export const AppearanceDrawer = React.memo(function AppearanceDrawer({
   };
 
   return (
-    <div className="h-full flex flex-col bg-white">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 shrink-0">
+    <div className="h-full flex flex-col bg-[var(--fm-bg-chrome)]">
+      <div className="h-11 flex items-center justify-between px-4 border-b border-[var(--fm-border-hairline)] shrink-0">
         <div className="flex items-center gap-2">
-          <Layers className="w-4 h-4 text-sky-600" />
-          <h3 className="text-sm font-bold text-slate-900">
+          <Layers className="w-4 h-4 text-[var(--fm-accent-ink)]" />
+          <h3 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--fm-ink-primary)]">
             {lang === 'zh' ? '表面外观 · 光照 · 切面与选区' : 'Surface, Lighting, Slab & Selections'}
           </h3>
         </div>
-        <button onClick={onClose} className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
+        <button onClick={onClose} className="p-1 rounded-lg hover:bg-[var(--fm-bg-hover)] text-[var(--fm-ink-muted)] cursor-pointer">
           <X className="w-4 h-4" />
         </button>
       </div>
@@ -281,7 +281,7 @@ export const AppearanceDrawer = React.memo(function AppearanceDrawer({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5">
             {RECEPTOR_MODES.map((m) => {
               const active = layers.receptor_repr === m.id;
               return (
@@ -291,7 +291,7 @@ export const AppearanceDrawer = React.memo(function AppearanceDrawer({
                   onClick={() => handleSetReceptorMode(m.id)}
                   className={`px-2 py-2 rounded-lg border text-left transition cursor-pointer ${
                     active
-                      ? 'bg-sky-50 border-sky-500 ring-1 ring-sky-400/30 text-sky-950'
+                      ? 'bg-[var(--fm-bg-active-soft)] border-[var(--fm-accent)] ring-1 ring-[var(--fm-accent)]/30 text-[var(--fm-accent-ink)]'
                       : 'bg-white border-slate-200 hover:border-slate-300 text-slate-700'
                   }`}
                 >
@@ -575,8 +575,8 @@ export const AppearanceDrawer = React.memo(function AppearanceDrawer({
                   <div className="flex items-center gap-1.5 min-w-0">
                     <button
                       onClick={() => toggleChainHidden(ch.auth_asym_id)}
-                      className={`p-1 rounded cursor-pointer ${hidden ? 'text-slate-300' : 'text-slate-700 hover:bg-slate-200/70'}`}
-                      title={hidden ? 'Show chain' : 'Hide chain'}
+                      className={`p-1 rounded cursor-pointer ${hidden ? 'text-slate-300' : 'text-slate-700 hover:bg-[var(--fm-bg-hover)]'}`}
+                      title={hidden ? (lang === 'zh' ? '显示该链' : 'Show chain') : lang === 'zh' ? '隐藏该链' : 'Hide chain'}
                     >
                       {hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>

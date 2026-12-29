@@ -27,12 +27,17 @@ import {
   Keyboard,
   History,
   Layers,
+  BookOpen,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { studioApi } from '../api/client';
 import { MolstarCore } from '../viewport/MolstarCore';
 import {
   CameraPose,
+  CuratedPaperItem,
   HistoryItem,
+  PaperAnalysisResult,
   PickedAtomInfo,
   SavedScene,
   StudioStatePayload,
@@ -43,7 +48,7 @@ import { InteractiveLabelOverlay } from './VectorOverlayStage';
 import { Interactive2DPanel } from './Interactive2DPanel';
 import { SequenceStrip } from './SequenceStrip';
 import { AppearanceDrawer } from './AppearanceDrawer';
-import type { StudioToolTab } from './StudioToolsDrawer';
+import type { StudioAutoRunRequest, StudioToolTab } from './StudioToolsDrawer';
 import {
   DEFAULT_MOD_GOAL,
   IS_MAC,
@@ -55,6 +60,7 @@ import {
   isDarkHex,
   templateThumbKind,
 } from './i18n';
+import { confirmedSplit } from './paperClaims';
 import { ExportDrawer } from './ExportDrawer';
 import { OverviewPipCard } from './OverviewPipCard';
 import { ResidueActionBar } from './ResidueActionBar';
@@ -66,8 +72,16 @@ const BatchTriageDrawer = lazy(() =>
 const StudioToolsDrawer = lazy(() =>
   import('./StudioToolsDrawer').then((m) => ({ default: m.StudioToolsDrawer })),
 );
+const PaperCompanionPane = lazy(() =>
+  import('./PaperCompanionPane').then((m) => ({ default: m.PaperCompanionPane })),
+);
 
 type ActiveDrawer = null | 'import' | 'style' | 'templates' | 'science' | 'triage' | 'studio' | 'export';
+
+type PairEdit = {
+  revision: number;
+  run: (view: StudioStatePayload) => { response: Promise<StudioStatePayload>; message?: string } | undefined;
+};
 
 function mvsGeometryKey(mvs: Record<string, any> | undefined): string {
   if (!mvs) return '';
@@ -83,6 +97,8 @@ export function StudioApp() {
   const [drawer, setDrawer] = useState<ActiveDrawer>(null);
   const [studioTab, setStudioTab] = useState<StudioToolTab>('lint');
   const [studioDiffTarget, setStudioDiffTarget] = useState<string>('');
+  const [studioAutoRunReq, setStudioAutoRunReq] = useState<StudioAutoRunRequest | null>(null);
+  const autoRunSeqRef = useRef<number>(0);
   const drawerRef = useRef<ActiveDrawer>(null);
   const [nlText, setNlText] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -91,6 +107,18 @@ export function StudioApp() {
   const [saveName, setSaveName] = useState('');
   const [exportDpi, setExportDpi] = useState<number>(300);
   const [recordingPct, setRecordingPct] = useState<number | null>(null);
+  const [welcomeDark, setWelcomeDark] = useState<boolean>(false);
+  const [paperMode, setPaperMode] = useState<boolean>(false);
+  const [paperBusy, setPaperBusy] = useState<boolean>(false);
+  const [paperData, setPaperData] = useState<PaperAnalysisResult | null>(null);
+  const [paperDocSeq, setPaperDocSeq] = useState<number>(0);
+  const [curatedPapers, setCuratedPapers] = useState<CuratedPaperItem[]>([]);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [paperSplitPct, setPaperSplitPct] = useState<number>(43);
+  const [paperRightView, setPaperRightView] = useState<'3d' | '2d'>('3d');
+  const mainStageRef = useRef<HTMLElement | null>(null);
+  const resizingPaperRef = useRef<boolean>(false);
+  const pdfBlobUrlRef = useRef<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [modResult, setModResult] = useState<any | null>(null);
   const [modGoal, setModGoal] = useState(DEFAULT_MOD_GOAL.zh);
@@ -149,6 +177,7 @@ export function StudioApp() {
   // Never leave the other language's default goal text behind when the user flips zh/en.
   useEffect(() => {
     setModGoal((cur) => (cur === DEFAULT_MOD_GOAL.zh || cur === DEFAULT_MOD_GOAL.en ? DEFAULT_MOD_GOAL[lang] : cur));
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   }, [lang]);
 
   useEffect(() => {
@@ -163,6 +192,9 @@ export function StudioApp() {
     latestStateRef.current = state;
     if (state?.spec?.layout?.dpi) {
       setExportDpi(state.spec.layout.dpi);
+    }
+    if (state && Object.prototype.hasOwnProperty.call(state, 'paper_analysis')) {
+      setPaperData(state.paper_analysis ?? null);
     }
   }, [state]);
 
@@ -183,6 +215,9 @@ export function StudioApp() {
   const reframeRef = useRef<boolean>(true);
   const mvsLoadingRef = useRef<boolean>(false);
   const camSyncTimerRef = useRef<number | null>(null);
+  const visibleTriageRef = useRef<TriageCandidate[] | null>(null);
+  const activeCandPathRef = useRef<string | null>(null);
+  activeCandPathRef.current = activeCandPath;
 
   const t = STRINGS[lang];
 
@@ -190,6 +225,53 @@ export function StudioApp() {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
   }, []);
+
+  // Queue clicks, not patches. Resolve each swap against the preceding confirmed report.
+  const [pairEdits, setPairEdits] = useState<PairEdit[]>([]);
+  const revision = state?.structure_revision;
+  const enqueuePairEdit = useCallback((run: PairEdit['run']) => {
+    if (revision !== undefined) setPairEdits((edits) => [...edits, { revision, run }]);
+  }, [revision]);
+  const pendingPair = pairEdits[0];
+  useEffect(() => {
+    if (!pendingPair) return;
+    const view = latestStateRef.current;
+    if (!view || pendingPair.revision !== revision) {
+      setPairEdits((edits) => edits.filter((edit) => edit.revision === revision));
+      return;
+    }
+    let cancelled = false;
+    const apply = async () => {
+      try {
+        const edit = pendingPair.run(view);
+        if (!edit) return;
+        const next = await edit.response;
+        if (cancelled) return;
+        setState(next);
+        if (edit.message) flash(edit.message);
+      } catch (error) {
+        if (cancelled) return;
+        flash(error instanceof Error ? error.message : String(error));
+        // A lost response may still have committed. Resync before accepting another swap.
+        const current = await studioApi.getState().catch(() => null);
+        if (cancelled) return;
+        if (current) setState(current);
+        else setPairEdits([]);
+      } finally {
+        if (!cancelled) setPairEdits((edits) => edits.slice(1));
+      }
+    };
+    void apply();
+    return () => { cancelled = true; };
+  }, [pendingPair, revision, flash]);
+
+  const stepHistory = useCallback((action: 'undo' | 'redo') => {
+    if (drawerRef.current === 'science' || drawerRef.current === 'export' || pendingPair) {
+      enqueuePairEdit((view) => ({ response: studioApi[action](view.structure_revision) }));
+    } else {
+      studioApi[action]().then(setState).catch(() => {});
+    }
+  }, [enqueuePairEdit, pendingPair]);
 
   const refreshProjections = useCallback(() => {
     if (rafProjRef.current !== null) return;
@@ -431,11 +513,11 @@ export function StudioApp() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         if (inInput) return;
         e.preventDefault();
-        studioApi.undo().then(setState).catch(() => {});
+        stepHistory('undo');
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
         if (inInput) return;
         e.preventDefault();
-        studioApi.redo().then(setState).catch(() => {});
+        stepHistory('redo');
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         document.getElementById('figmol-nl-input')?.focus();
@@ -467,16 +549,17 @@ export function StudioApp() {
             }).catch(() => {});
           }
         } else if ((e.key.toLowerCase() === 'j' || e.key.toLowerCase() === 'k') && triageData?.candidates.length) {
-          const list = triageData.candidates;
-          const curIdx = list.findIndex((c) => c.path === activeCandPath);
-          const nextIdx =
-            e.key.toLowerCase() === 'j'
-              ? (curIdx + 1) % list.length
-              : (curIdx - 1 + list.length) % list.length;
+          const list = visibleTriageRef.current !== null ? visibleTriageRef.current : triageData.candidates;
+          if (!list.length) return;
+          const key = e.key.toLowerCase();
+          const curIdx = list.findIndex((c) => c.path === activeCandPathRef.current);
+          const base = curIdx < 0 ? (key === 'j' ? -1 : 0) : curIdx;
+          const nextIdx = key === 'j' ? (base + 1) % list.length : (base - 1 + list.length) % list.length;
           const cand = list[nextIdx];
           if (cand) {
             reframeRef.current = true;
             liveCameraRef.current = null;
+            activeCandPathRef.current = cand.path;
             setActiveCandPath(cand.path);
             studioApi
               .openStructure({ path_or_id: cand.path })
@@ -492,6 +575,7 @@ export function StudioApp() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [
+    stepHistory,
     state?.templates,
     state?.loaded,
     triageData,
@@ -505,9 +589,15 @@ export function StudioApp() {
     activeResidue,
   ]);
 
-  // Draggable split divider listener
+  // Draggable split divider listeners (3D/2D split & Left Paper Companion split)
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
+      if (resizingPaperRef.current && mainStageRef.current) {
+        const rect = mainStageRef.current.getBoundingClientRect();
+        const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+        setPaperSplitPct(Math.max(28, Math.min(60, pct)));
+        return;
+      }
       if (!resizingSplitRef.current || !splitStageRef.current) return;
       const rect = splitStageRef.current.getBoundingClientRect();
       const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
@@ -515,6 +605,7 @@ export function StudioApp() {
     };
     const onUp = () => {
       resizingSplitRef.current = false;
+      resizingPaperRef.current = false;
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -523,6 +614,102 @@ export function StudioApp() {
       window.removeEventListener('pointerup', onUp);
     };
   }, []);
+
+  // Load curated classic paper digests when Paper Companion opens & cleanup PDF blob URL on unmount
+  useEffect(() => {
+    if (paperMode && curatedPapers.length === 0) {
+      studioApi
+        .listCuratedPapers()
+        .then((r) => setCuratedPapers(r.papers))
+        .catch(() => {});
+    }
+  }, [paperMode, curatedPapers.length]);
+
+  useEffect(() => {
+    return () => {
+      if (pdfBlobUrlRef.current) URL.revokeObjectURL(pdfBlobUrlRef.current);
+    };
+  }, []);
+
+  // Note: StudioStatePayload now carries cached, atomically synced `paper_analysis` from StudioEngine,
+  // eliminating redundant uncancelled `/api/paper/reground` calls and async race conditions!
+
+  const handleUploadPaperPdf = async (file: File) => {
+    setPaperMode(true);
+    setDrawer(null);
+    setPaperBusy(true);
+    if (pdfBlobUrlRef.current) URL.revokeObjectURL(pdfBlobUrlRef.current);
+    const nextUrl = URL.createObjectURL(file);
+    pdfBlobUrlRef.current = nextUrl;
+    setPdfBlobUrl(nextUrl);
+    setPaperDocSeq((s) => s + 1);
+    try {
+      const res = await studioApi.analyzePaperPdf(file);
+      setPaperData(res);
+      flash(
+        lang === 'zh'
+          ? `已解析《${file.name}》· 命中 ${res.summary.verified_contact} 个实证残基`
+          : `Analyzed ${file.name} · ${res.summary.verified_contact} verified residues`,
+      );
+    } catch (e: any) {
+      flash(e.message);
+    } finally {
+      setPaperBusy(false);
+    }
+  };
+
+  const handleAnalyzePaperText = async (text: string, title: string) => {
+    setPaperMode(true);
+    setDrawer(null);
+    setPaperBusy(true);
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = null;
+      setPdfBlobUrl(null);
+    }
+    try {
+      const res = await studioApi.analyzePaperText(text, title);
+      setPaperData(res);
+      setPaperDocSeq((s) => s + 1);
+      flash(
+        lang === 'zh'
+          ? `已验真摘录 · ${confirmedSplit(res.summary, lang)}`
+          : `Verified excerpt · ${confirmedSplit(res.summary, lang)}`,
+      );
+    } catch (e: any) {
+      flash(e.message);
+    } finally {
+      setPaperBusy(false);
+    }
+  };
+
+  const handleOpenCuratedPaper = async (paperId: string) => {
+    setPaperMode(true);
+    setDrawer(null);
+    setPaperBusy(true);
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = null;
+      setPdfBlobUrl(null);
+    }
+    reframeRef.current = true;
+    liveCameraRef.current = null;
+    try {
+      const res = await studioApi.openCuratedPaper(paperId, true);
+      if (res.state) setState(res.state);
+      setPaperData(res.paper);
+      setPaperDocSeq((s) => s + 1);
+      flash(
+        lang === 'zh'
+          ? `已打开经典论文 PDB ${paperId} · ${confirmedSplit(res.paper.summary, lang)}`
+          : `Loaded classic paper PDB ${paperId} · ${confirmedSplit(res.paper.summary, lang)}`,
+      );
+    } catch (e: any) {
+      flash(e.message);
+    } finally {
+      setPaperBusy(false);
+    }
+  };
 
   const handleOpen = async (pathOrId: string, templateId?: string, mobilePath?: string) => {
     setBusy(true);
@@ -548,6 +735,10 @@ export function StudioApp() {
     e.preventDefault();
     const f = e.dataTransfer.files?.[0];
     if (!f) return;
+    if (f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf') {
+      await handleUploadPaperPdf(f);
+      return;
+    }
     setBusy(true);
     reframeRef.current = true;
     liveCameraRef.current = null;
@@ -650,7 +841,7 @@ export function StudioApp() {
           name: label,
           residues: [token],
           representation: 'ball_and_stick',
-          color: '#F59E0B',
+          color: '#7C3AED',
           opacity: 1.0,
           visible: true,
         },
@@ -751,7 +942,10 @@ export function StudioApp() {
     }
   };
 
-  const captureCompositeFigure = async (dpiTarget: number): Promise<{ dataUrl: string; svg: string }> => {
+  const captureCompositeFigure = async (
+    dpiTarget: number,
+    backgroundOverride?: string | null,
+  ): Promise<{ dataUrl: string; layer3dDataUrl: string; svg: string }> => {
     if (!state?.loaded || !primaryCoreRef.current) {
       throw new Error('No loaded structure');
     }
@@ -765,36 +959,58 @@ export function StudioApp() {
     const pX = pBox ? Math.round(pBox[0] * scale) : 0;
     const pY = pBox ? Math.round(pBox[1] * scale) : 0;
 
-    const b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
-    const proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
+    // For Print-Ready White exports from Obsidian Dark mode, temporarily apply white background to Mol*
+    // so cameraFog and Goodsell/silhouette ink outlines match white paper instead of baking dark navy fog!
+    const needTempPost =
+      Boolean(backgroundOverride) &&
+      (backgroundOverride || '').toUpperCase() !== (state.spec.postprocessing.background || '#FFFFFF').toUpperCase();
+    const capturePost = needTempPost
+      ? { ...state.spec.postprocessing, background: backgroundOverride! }
+      : state.spec.postprocessing;
 
+    let b64 = '';
+    let proj: Record<string, number[]> = {};
     let b64Ov: string | null = null;
     let projOv: Record<string, number[]> | undefined;
     let insetBoxPx: number[] | undefined;
-    if (oBox && state.mvs_overview && state.mvs_primary) {
-      const oW = Math.round(oBox[2] * scale);
-      const oH = Math.round(oBox[3] * scale);
-      const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
-      try {
-        mvsLoadingRef.current = true;
-        await primaryCoreRef.current.loadMVS(state.mvs_overview, state.spec.postprocessing, true, null);
-        b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
-        projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
-        const corners = Object.entries(projOv)
-          .filter(([k]) => k.startsWith('pocket_corner_'))
-          .map(([, v]) => v);
-        if (corners.length >= 2) {
-          const xs = corners.map((c) => c[0]);
-          const ys = corners.map((c) => c[1]);
-          const x0 = Math.max(8, Math.min(...xs) - 10);
-          const y0 = Math.max(8, Math.min(...ys) - 10);
-          const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
-          const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
-          insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
+
+    try {
+      if (needTempPost) {
+        primaryCoreRef.current.applyVisualStyle(capturePost, true);
+        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      }
+      b64 = await primaryCoreRef.current.capturePNG(pW, pH, true);
+      proj = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, pW, pH);
+
+      if (oBox && state.mvs_overview && state.mvs_primary) {
+        const oW = Math.round(oBox[2] * scale);
+        const oH = Math.round(oBox[3] * scale);
+        const savedPose = primaryCoreRef.current.getCameraState() ?? liveCameraRef.current;
+        try {
+          mvsLoadingRef.current = true;
+          await primaryCoreRef.current.loadMVS(state.mvs_overview, capturePost, true, null);
+          b64Ov = await primaryCoreRef.current.capturePNG(oW, oH, true);
+          projOv = primaryCoreRef.current.projectAnchorsForExport(state.anchors_3d ?? {}, oW, oH);
+          const corners = Object.entries(projOv)
+            .filter(([k]) => k.startsWith('pocket_corner_'))
+            .map(([, v]) => v);
+          if (corners.length >= 2) {
+            const xs = corners.map((c) => c[0]);
+            const ys = corners.map((c) => c[1]);
+            const x0 = Math.max(8, Math.min(...xs) - 10);
+            const y0 = Math.max(8, Math.min(...ys) - 10);
+            const x1 = Math.min(oW - 8, Math.max(...xs) + 10);
+            const y1 = Math.min(oH - 8, Math.max(...ys) + 10);
+            insetBoxPx = [x0, y0, Math.max(24, x1 - x0), Math.max(24, y1 - y0)];
+          }
+        } finally {
+          await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
+          mvsLoadingRef.current = false;
         }
-      } finally {
-        await primaryCoreRef.current.loadMVS(state.mvs_primary, state.spec.postprocessing, false, savedPose).catch(() => {});
-        mvsLoadingRef.current = false;
+      }
+    } finally {
+      if (needTempPost) {
+        primaryCoreRef.current.applyVisualStyle(state.spec.postprocessing, false);
       }
     }
 
@@ -803,15 +1019,9 @@ export function StudioApp() {
       projected_overview: projOv,
       inset_box_px: insetBoxPx,
       dpi_override: dpiTarget,
+      background_override: backgroundOverride ?? null,
     });
 
-    const off = document.createElement('canvas');
-    off.width = totalW;
-    off.height = totalH;
-    const ctx = off.getContext('2d');
-    if (!ctx) throw new Error('2D canvas unavailable');
-    ctx.fillStyle = state.spec.postprocessing.background || '#FFFFFF';
-    ctx.fillRect(0, 0, totalW, totalH);
     const loadImg = (src: string) =>
       new Promise<HTMLImageElement>((resolve, reject) => {
         const img = new Image();
@@ -819,12 +1029,30 @@ export function StudioApp() {
         img.onerror = reject;
         img.src = src;
       });
+
+    // Layer A: transparent 3D-only canvas (fed to Vector PDF exporter so text/2D stay 100% pure PDF vector!)
+    const off3d = document.createElement('canvas');
+    off3d.width = totalW;
+    off3d.height = totalH;
+    const ctx3d = off3d.getContext('2d');
+    if (!ctx3d) throw new Error('2D canvas unavailable');
     if (b64Ov && oBox) {
       const imgOv = await loadImg(`data:image/png;base64,${b64Ov}`);
-      ctx.drawImage(imgOv, Math.round(oBox[0] * scale), Math.round(oBox[1] * scale), Math.round(oBox[2] * scale), Math.round(oBox[3] * scale));
+      ctx3d.drawImage(imgOv, Math.round(oBox[0] * scale), Math.round(oBox[1] * scale), Math.round(oBox[2] * scale), Math.round(oBox[3] * scale));
     }
     const img3d = await loadImg(`data:image/png;base64,${b64}`);
-    ctx.drawImage(img3d, pX, pY, pW, pH);
+    ctx3d.drawImage(img3d, pX, pY, pW, pH);
+    const layer3dDataUrl = off3d.toDataURL('image/png');
+
+    // Composite A+B PNG
+    const off = document.createElement('canvas');
+    off.width = totalW;
+    off.height = totalH;
+    const ctx = off.getContext('2d');
+    if (!ctx) throw new Error('2D canvas unavailable');
+    ctx.fillStyle = backgroundOverride || state.spec.postprocessing.background || '#FFFFFF';
+    ctx.fillRect(0, 0, totalW, totalH);
+    ctx.drawImage(off3d, 0, 0);
     const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
     const svgUrl = URL.createObjectURL(svgBlob);
     try {
@@ -833,30 +1061,40 @@ export function StudioApp() {
     } finally {
       URL.revokeObjectURL(svgUrl);
     }
-    return { dataUrl: off.toDataURL('image/png'), svg };
+    return { dataUrl: off.toDataURL('image/png'), layer3dDataUrl, svg };
   };
 
-  const handleDownload3DAndSvg = async () => {
+  const handleDownloadPdf = async (includeSheet: boolean, transparentBg?: boolean, printWhite?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { dataUrl, svg } = await captureCompositeFigure(exportDpi);
-      const compA = document.createElement('a');
-      compA.href = dataUrl;
-      compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi.png`;
-      compA.click();
-
-      const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const b = document.createElement('a');
-      b.href = url;
-      b.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_annotations.svg`;
-      b.click();
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { layer3dDataUrl, svg } = await captureCompositeFigure(exportDpi, bgOver);
+      const base = state.inspect?.sha256.slice(0, 8) ?? 'figmol';
+      const tag = printWhite ? '_printwhite' : '';
+      const stem = includeSheet ? `${base}_manuscript_sheet${tag}` : `${base}_vector_${exportDpi}dpi${tag}`;
+      const pdfBlob = await studioApi.exportPdf({
+        layer_3d_png_base64: layer3dDataUrl,
+        svg,
+        stem,
+        include_sheet: includeSheet,
+        transparent_bg: transparentBg,
+        background_override: bgOver,
+      });
+      const url = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${stem}.pdf`;
+      a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       flash(
-        lang === 'zh'
-          ? `已导出完整 a+b 合成论文图 PNG + 同坐标矢量 SVG (${exportDpi} DPI)`
-          : `Exported complete a+b composite PNG + editable SVG (${exportDpi} DPI)`,
+        includeSheet
+          ? lang === 'zh'
+            ? `已导出 A4 论文审稿单 PDF（${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''} · 分页附表 S1 + 完整 Methods）`
+            : `Exported A4 Manuscript Review Sheet PDF (${stem}.pdf · ${exportDpi} DPI${printWhite ? ' · Print White' : ''})`
+          : lang === 'zh'
+            ? `已导出期刊矢量叠加 PDF (${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''} · Illustrator 分层可编辑)`
+            : `Exported Publication Vector PDF (${stem}.pdf · ${exportDpi} DPI${printWhite ? ' · Print White' : ''})`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -865,13 +1103,46 @@ export function StudioApp() {
     }
   };
 
-  const handleDownloadPptx = async () => {
+  const handleDownload3DAndSvg = async (printWhite?: boolean) => {
     if (!state?.loaded || !primaryCoreRef.current) return;
     setBusy(true);
     try {
-      const { dataUrl } = await captureCompositeFigure(220);
-      const stem = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_slides`;
-      const pptxBlob = await studioApi.exportPptx(dataUrl, stem);
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { dataUrl, svg } = await captureCompositeFigure(exportDpi, bgOver);
+      const tag = printWhite ? '_printwhite' : '';
+      const compA = document.createElement('a');
+      compA.href = dataUrl;
+      compA.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_composite_${exportDpi}dpi${tag}.png`;
+      compA.click();
+
+      const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const b = document.createElement('a');
+      b.href = url;
+      b.download = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_annotations${tag}.svg`;
+      b.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      flash(
+        lang === 'zh'
+          ? `已导出完整 a+b 合成论文图 PNG + 同坐标矢量 SVG (${exportDpi} DPI${printWhite ? ' · 印刷白底' : ''})`
+          : `Exported complete a+b composite PNG + editable SVG (${exportDpi} DPI${printWhite ? ' · Print White' : ''})`,
+      );
+    } catch (e: any) {
+      flash(t.exportFailed(e.message));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadPptx = async (printWhite?: boolean) => {
+    if (!state?.loaded || !primaryCoreRef.current) return;
+    setBusy(true);
+    try {
+      const bgOver = printWhite ? '#FFFFFF' : null;
+      const { dataUrl } = await captureCompositeFigure(220, bgOver);
+      const tag = printWhite ? '_printwhite' : '';
+      const stem = `${state.inspect?.sha256.slice(0, 8) ?? 'figmol'}_slides${tag}`;
+      const pptxBlob = await studioApi.exportPptx(dataUrl, stem, bgOver);
       const url = URL.createObjectURL(pptxBlob);
       const a = document.createElement('a');
       a.href = url;
@@ -880,8 +1151,8 @@ export function StudioApp() {
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       flash(
         lang === 'zh'
-          ? `已导出可编辑 PowerPoint (${stem}.pptx)，含矢量附表 S1 与 Methods 演讲者备注`
-          : `Exported editable PowerPoint (${stem}.pptx) with Table S1 & Methods notes`,
+          ? `已导出可编辑 PowerPoint (${stem}.pptx${printWhite ? ' · 印刷白底' : ''})，含矢量附表 S1 与 Methods 演讲者备注`
+          : `Exported editable PowerPoint (${stem}.pptx${printWhite ? ' · Print White' : ''}) with Table S1 & Methods notes`,
       );
     } catch (e: any) {
       flash(t.exportFailed(e.message));
@@ -1159,11 +1430,19 @@ export function StudioApp() {
   );
 
   /** Supplementary Table S1 of every detected contact — Markdown to clipboard or CSV download. */
+  const contactsDisabled = !state?.loaded || busy || !!pendingPair;
+  const contactsRequest = useRef<AbortController | null>(null);
+  // Discard an in-flight table if the structure, selected pair or history step changes.
+  useEffect(() => () => contactsRequest.current?.abort(), [revision, pendingPair, state?.history.cursor]);
+
   const handleContactsTable = async (fmt: 'markdown' | 'csv') => {
-    if (!state?.loaded) return;
+    if (contactsDisabled) return;
+    const request = new AbortController();
+    contactsRequest.current = request;
     setBusy(true);
     try {
-      const text = await studioApi.exportContactsTable(fmt);
+      const text = await studioApi.exportContactsTable(fmt, request.signal);
+      if (request.signal.aborted) return;
       if (fmt === 'markdown') {
         await navigator.clipboard.writeText(text);
         flash(lang === 'zh' ? '已复制 Markdown 互作表（可直接粘贴进 Notion / 飞书 / 论文附表）' : 'Copied Markdown contacts table');
@@ -1178,8 +1457,9 @@ export function StudioApp() {
         flash(lang === 'zh' ? '已下载 Supplementary Table S1 (CSV，Excel 直接打开)' : 'Downloaded Supplementary Table S1 (CSV)');
       }
     } catch (e: any) {
-      flash(t.exportFailed(e.message));
+      if (!request.signal.aborted) flash(t.exportFailed(e.message));
     } finally {
+      contactsRequest.current = null;
       setBusy(false);
     }
   };
@@ -1230,128 +1510,155 @@ export function StudioApp() {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleCopyHdPng, handleResetView, handlePocketFocus, flash, lang]);
 
-  const isDarkCanvas = isDarkHex(state?.spec.postprocessing.background);
+  const isDarkCanvas = state?.loaded ? isDarkHex(state.spec.postprocessing.background) : welcomeDark;
+  // The report resolves explicit chain lists and defaults. A blank PDB chain ('') is distinct from no chain.
+  const receptorChain = state?.interactions?.receptor_chain ?? null;
+  const partnerChain = state?.interactions?.partner_chain ?? null;
+  const chainLabel = (id: string) => (id === '' ? (lang === 'zh' ? '（空白）' : '(blank)') : id);
 
-  const showSplit2D =
-    state?.loaded &&
-    ['split_3d_2d', 'split_3d_pae', 'cyclic_detail'].includes(state.spec.layout.mode);
+  const handleToggleStudioTheme = () => {
+    if (state?.loaded) {
+      const nextBg = isDarkCanvas ? '#FFFFFF' : '#0F172A';
+      studioApi
+        .applyPatch(isDarkCanvas ? 'Light Porcelain Studio' : 'Dark Obsidian Studio', {
+          postprocessing: { background: nextBg },
+        })
+        .then(setState)
+        .catch(() => {});
+    } else {
+      setWelcomeDark((v) => !v);
+    }
+  };
+
+  const hasSplit2DLayout =
+    Boolean(state?.loaded) &&
+    ['split_3d_2d', 'split_3d_pae', 'cyclic_detail'].includes(state?.spec.layout.mode ?? '');
+  const showSplit2D = hasSplit2DLayout && !paperMode;
+  const paperHighlightedIn3d = Boolean(
+    (state?.spec.layers.custom_selections ?? []).some((s: any) => s.id === 'paper_companion_hl'),
+  );
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden bg-[#F8FAFC] flex flex-col"
+      data-theme={isDarkCanvas ? 'dark' : 'light'}
+      className="h-screen w-screen overflow-hidden bg-[var(--fm-bg-app)] text-[var(--fm-ink-primary)] flex flex-col transition-colors duration-200"
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
     >
-      {/* Clean docked Pro-App top bar (zero overlap with 3D/2D canvas, crisp alignment at 1280px–1920px!) */}
-      <header className="h-12 shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-2 z-30 select-none">
-        <div className="flex items-center gap-1 min-w-0">
-          <div className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-slate-200 shrink-0">
-            <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-600 to-teal-500 flex items-center justify-center text-white text-xs font-extrabold shadow-xs">
-              F
-            </div>
-            <span className="font-bold text-sm tracking-tight text-slate-900">FigMOL</span>
+      {/* Precision Editorial Top Bar (Archival Porcelain / Luminous Obsidian · zero collision at 1280px–1920px) */}
+      <header className="h-12 shrink-0 bg-[var(--fm-bg-chrome)] border-b border-[var(--fm-border-hairline)] px-3 flex items-center justify-between gap-2 z-30 select-none transition-colors duration-200">
+        <div className="flex items-center gap-0.5 min-w-0">
+          {/* Geometric Molecular-Hex F Monogram */}
+          <div className="flex items-center gap-2 pr-2.5 mr-1 border-r border-[var(--fm-border-hairline)] shrink-0">
+            <svg viewBox="0 0 28 28" className="w-6 h-6 shrink-0" aria-hidden="true">
+              <rect width="28" height="28" rx="7" fill={isDarkCanvas ? '#182338' : '#141518'} />
+              <polygon
+                points="14,3.8 22.8,8.9 22.8,19.1 14,24.2 5.2,19.1 5.2,8.9"
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth="1.25"
+                strokeOpacity="0.65"
+              />
+              <circle cx="22.8" cy="8.9" r="1.9" fill="#38BDF8" />
+              <text x="14" y="18.6" textAnchor="middle" fontFamily="Inter,Arial,sans-serif" fontSize="13.5" fontWeight="800" fill="#FFFFFF">
+                F
+              </text>
+            </svg>
+            <span className="font-semibold text-[13.5px] tracking-[-0.025em] text-[var(--fm-ink-primary)]">FigMOL</span>
           </div>
 
-          <button
-            data-testid="btn-import"
-            onClick={() => setDrawer(drawer === 'import' ? null : 'import')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'import' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '导入' : 'Open'}
-          </button>
-
-          <button
-            data-testid="btn-style"
-            onClick={() => setDrawer(drawer === 'style' ? null : 'style')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'style' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '外观' : 'Style'}
-          </button>
-
-          <button
-            data-testid="btn-templates"
-            onClick={() => setDrawer(drawer === 'templates' ? null : 'templates')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'templates' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <LayoutGrid className="w-3.5 h-3.5" />
-            <span>{lang === 'zh' ? '母版' : 'Templates'}</span>
-            {state?.loaded && (
-              <span
-                className={`px-1 py-0.5 rounded text-[10px] font-bold ${
-                  drawer === 'templates' ? 'bg-white/20 text-white' : 'bg-sky-50 text-sky-700 border border-sky-200/80'
+          {(
+            [
+              ['import', 'btn-import', Upload, lang === 'zh' ? '导入' : 'Open', null],
+              ['style', 'btn-style', SlidersHorizontal, lang === 'zh' ? '外观' : 'Style', null],
+              [
+                'templates',
+                'btn-templates',
+                LayoutGrid,
+                lang === 'zh' ? '母版' : 'Templates',
+                state?.loaded ? state.spec.template_id.split('_')[0] : null,
+              ],
+              ['science', 'btn-science', FlaskConical, lang === 'zh' ? '互作' : 'Science', null],
+              ['triage', 'btn-triage', FolderSearch, lang === 'zh' ? '选片' : 'Triage', null],
+              ['studio', 'btn-studio-tools', ShieldCheck, lang === 'zh' ? '工具' : 'Studio', null],
+            ] as Array<[ActiveDrawer, string, any, string, string | null]>
+          ).map(([key, tid, Icon, lbl, badge]) => {
+            const active = drawer === key;
+            return (
+              <button
+                key={tid}
+                data-testid={tid}
+                onClick={() => {
+                  const next = active ? null : key;
+                  setDrawer(next);
+                }}
+                className={`px-2 py-1.5 rounded-lg text-[12px] flex items-center gap-1 transition cursor-pointer shrink-0 ${
+                  active
+                    ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] ring-1 ring-inset ring-[var(--fm-accent)]/25 font-semibold'
+                    : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] font-medium'
                 }`}
               >
-                {state.spec.template_id.split('_')[0]}
-              </span>
-            )}
-          </button>
+                <Icon className="w-3.5 h-3.5" />
+                <span>{lbl}</span>
+                {badge && (
+                  <span
+                    className={`px-1 py-0.25 rounded text-[9.5px] fm-mono fm-num font-bold ${
+                      active
+                        ? 'bg-[var(--fm-accent)] text-white'
+                        : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] border border-[var(--fm-border-hairline)]'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
+          {/* Paper PDF Companion Atelier Toggle */}
           <button
-            data-testid="btn-science"
-            onClick={() => setDrawer(drawer === 'science' ? null : 'science')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'science' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
+            data-testid="btn-paper-companion"
+            onClick={() => {
+              const next = !paperMode;
+              setPaperMode(next);
+              if (next) setDrawer(null);
+            }}
+            className={`px-2 py-1.5 rounded-lg text-[12px] flex items-center gap-1 transition cursor-pointer shrink-0 ${
+              paperMode
+                ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] ring-1 ring-inset ring-[var(--fm-accent)]/25 font-semibold'
+                : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] font-medium'
             }`}
           >
-            <FlaskConical className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '互作与修饰' : 'Science'}
-          </button>
-
-          <button
-            data-testid="btn-triage"
-            onClick={() => setDrawer(drawer === 'triage' ? null : 'triage')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'triage' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <FolderSearch className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '选片台' : 'Triage'}
-          </button>
-
-          <button
-            data-testid="btn-studio-tools"
-            onClick={() => setDrawer(drawer === 'studio' ? null : 'studio')}
-            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
-              drawer === 'studio' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '体检·工具' : 'Studio'}
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>{lang === 'zh' ? '论文伴读' : 'Paper'}</span>
+            {paperData && <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-ok-ink)] shrink-0" />}
           </button>
         </div>
 
-        {/* Right status chips, controls & primary Export CTA */}
-        <div className="flex items-center gap-1 min-w-0 shrink-0">
-          {busy && <Loader2 className="w-3.5 h-3.5 text-sky-600 animate-spin" />}
+        {/* Right status chips, grouped utility capsule & sole Cobalt Primary Export CTA */}
+        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+          {busy && <Loader2 className="w-3.5 h-3.5 text-[var(--fm-accent-ink)] animate-spin" />}
           {state?.loaded && state.inspect && (
-            <div className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-slate-200 text-xs">
-              <span className="hidden xl:inline font-semibold text-slate-800 max-w-[96px] truncate">
+            <div className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-[var(--fm-border-hairline)] text-xs">
+              <span className="hidden xl:inline fm-mono text-[11.5px] font-medium text-[var(--fm-ink-primary)] max-w-[96px] truncate">
                 {state.inspect.source_path.split(/[\\/]/).pop()}
               </span>
               <span
                 className={`hidden 2xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
                   state.inspect.source_kind === 'predicted'
-                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                    : 'bg-slate-100 text-slate-600'
+                    ? 'bg-[var(--fm-warn-bg)] text-[var(--fm-warn-ink)] border border-[var(--fm-warn-border)]'
+                    : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)]'
                 }`}
               >
-                {state.inspect.source_kind === 'predicted' ? (lang === 'zh' ? 'AI 预测' : 'AI') : lang === 'zh' ? '实验结构' : 'Exp'}
+                {state.inspect.source_kind === 'predicted' ? (lang === 'zh' ? 'AI 预测' : 'AI') : lang === 'zh' ? '实验' : 'Exp'}
               </span>
               {typeof state.interactions?.buried_area_a2 === 'number' && state.interactions.buried_area_a2 > 0 && (
-                <span className="hidden 2xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80">
+                <span className="hidden 2xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] fm-mono fm-num font-semibold bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] border border-[var(--fm-border-hairline)]">
                   ΔSASA {state.interactions.buried_area_a2.toFixed(0)} Å²
                 </span>
               )}
               {(state.interactions?.steric_clashes?.length ?? 0) > 0 && (
-                <span className="hidden xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                <span className="hidden xl:inline-flex px-1.5 py-0.5 rounded-md text-[10px] fm-num font-semibold bg-[var(--fm-danger-bg)] text-[var(--fm-danger-ink)] border border-[var(--fm-danger-border)]">
                   ⚠ {state.interactions!.steric_clashes!.length}
                 </span>
               )}
@@ -1369,10 +1676,10 @@ export function StudioApp() {
                       ? '切换晶体不对称单元 (ASU) 与生物组装 (BioAssembly 1)'
                       : 'Toggle Asymmetric Unit (ASU) vs Biological Assembly 1'
                   }
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer transition shrink-0 ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] fm-num font-semibold border cursor-pointer transition shrink-0 ${
                     state.inspect.active_assembly_mode === 'bioassembly'
-                      ? 'bg-violet-600 text-white border-violet-600'
-                      : 'bg-violet-50 text-violet-800 border-violet-200 hover:border-violet-400'
+                      ? 'bg-[var(--fm-special-bg)] text-[var(--fm-special-ink)] border-[var(--fm-special-border)] ring-1 ring-[var(--fm-special-ink)]/25'
+                      : 'bg-[var(--fm-bg-subtle)] text-[var(--fm-ink-secondary)] border-[var(--fm-border-hairline)] hover:border-[var(--fm-special-border)] hover:text-[var(--fm-special-ink)]'
                   }`}
                 >
                   <Layers className="w-3 h-3" />
@@ -1384,204 +1691,333 @@ export function StudioApp() {
             </div>
           )}
 
+          {/* Theme + Language Pair */}
+          <button
+            data-testid="btn-theme-toggle"
+            title={isDarkCanvas ? (lang === 'zh' ? '切换瓷白浅色模式' : 'Switch to Archival Porcelain Light') : lang === 'zh' ? '切换曜石暗夜模式' : 'Switch to Luminous Obsidian Dark'}
+            onClick={handleToggleStudioTheme}
+            className="p-1.5 rounded-lg text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] cursor-pointer transition"
+          >
+            {isDarkCanvas ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
           <button
             title="Switch Chinese / English UI"
             onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-            className="px-1.5 py-1 rounded-lg text-[11px] font-semibold text-slate-600 hover:bg-slate-100 flex items-center gap-1 cursor-pointer"
+            className="px-1.5 py-1 rounded-lg text-[11px] font-semibold text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] flex items-center gap-1 cursor-pointer transition"
           >
             <Globe className="w-3.5 h-3.5" />
             {lang === 'zh' ? 'EN' : '中文'}
           </button>
-          <button
-            title={t.undoTip(activeHistoryItem?.reason ?? null)}
-            data-testid="btn-undo"
-            disabled={!state?.history.can_undo}
-            onClick={() => studioApi.undo().then(setState)}
-            className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            title={t.redoTip(redoHistoryItem?.reason ?? null)}
-            data-testid="btn-redo"
-            disabled={!state?.history.can_redo}
-            onClick={() => studioApi.redo().then(setState)}
-            className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-          </button>
-          <div className="relative">
+
+          {/* Grouped Utility Hairline Capsule: Undo / Redo / History / Shortcuts / Reset */}
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--fm-bg-subtle)]/80 border border-[var(--fm-border-hairline)]">
             <button
-              data-testid="btn-history"
-              title={t.historyTitle}
-              disabled={!state?.loaded}
-              onClick={() => {
-                setHistoryOpen((v) => !v);
-                setShortcutsOpen(false);
-              }}
-              className={`p-1.5 rounded-lg cursor-pointer disabled:opacity-30 transition-colors ${
-                historyOpen ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-              }`}
+              title={t.undoTip(activeHistoryItem?.reason ?? null)}
+              data-testid="btn-undo"
+              disabled={!state?.history.can_undo}
+              onClick={() => stepHistory('undo')}
+              className="p-1 rounded-md text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-surface)] disabled:opacity-30 cursor-pointer transition"
             >
-              <History className="w-3.5 h-3.5" />
+              <Undo2 className="w-3.5 h-3.5" />
             </button>
-            {historyOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setHistoryOpen(false)} />
-                <div
-                  data-testid="history-popover"
-                  className="absolute right-0 top-[calc(100%+8px)] z-50 w-[286px] max-h-[62vh] overflow-y-auto rounded-xl bg-white border border-slate-200 shadow-xl p-1.5 figmol-fade-in"
-                >
-                  <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-slate-400">
-                    {t.historyTitle}
+            <button
+              title={t.redoTip(redoHistoryItem?.reason ?? null)}
+              data-testid="btn-redo"
+              disabled={!state?.history.can_redo}
+              onClick={() => stepHistory('redo')}
+              className="p-1 rounded-md text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-surface)] disabled:opacity-30 cursor-pointer transition"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <div className="relative">
+              <button
+                data-testid="btn-history"
+                title={t.historyTitle}
+                disabled={!state?.loaded || !!pendingPair}
+                onClick={() => {
+                  setHistoryOpen((v) => !v);
+                  setShortcutsOpen(false);
+                }}
+                className={`p-1 rounded-md cursor-pointer disabled:opacity-30 transition-colors ${
+                  historyOpen
+                    ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                    : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-surface)]'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+              </button>
+              {historyOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setHistoryOpen(false)} />
+                  <div
+                    data-testid="history-popover"
+                    className="fm-popover absolute right-0 top-[calc(100%+8px)] z-50 w-[286px] max-h-[62vh] overflow-y-auto rounded-xl p-1.5 figmol-fade-in"
+                  >
+                    <div className="fm-eyebrow px-2 py-1">{t.historyTitle}</div>
+                    {historyItems.length === 0 ? (
+                      <p className="px-2 py-3 text-[11px] text-[var(--fm-ink-muted)]">{t.historyEmpty}</p>
+                    ) : (
+                      [...historyItems].reverse().map((h) => (
+                        <button
+                          key={h.index}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            void handleHistoryJump(h.index);
+                          }}
+                          title={t.historyJump}
+                          className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-[11.5px] cursor-pointer transition ${
+                            h.active
+                              ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] font-semibold'
+                              : 'text-[var(--fm-ink-secondary)] hover:bg-[var(--fm-bg-hover)] hover:text-[var(--fm-ink-primary)]'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${h.active ? 'bg-[var(--fm-accent)]' : 'bg-[var(--fm-border-strong)]'}`}
+                          />
+                          <span className="truncate flex-1">{h.reason}</span>
+                          <span className="text-[9.5px] text-[var(--fm-ink-muted)] shrink-0 fm-mono fm-num">
+                            {h.timestamp.slice(11, 16)}
+                          </span>
+                        </button>
+                      ))
+                    )}
                   </div>
-                  {historyItems.length === 0 ? (
-                    <p className="px-2 py-3 text-[11px] text-slate-400">{t.historyEmpty}</p>
-                  ) : (
-                    [...historyItems].reverse().map((h) => (
+                </>
+              )}
+            </div>
+            <div className="relative">
+              <button
+                data-testid="btn-shortcuts"
+                title={`${t.shortcutsTitle} (?)`}
+                onClick={() => {
+                  setShortcutsOpen((v) => !v);
+                  setHistoryOpen(false);
+                }}
+                className={`p-1 rounded-md cursor-pointer transition-colors ${
+                  shortcutsOpen
+                    ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)]'
+                    : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-surface)]'
+                }`}
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+              </button>
+              {shortcutsOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setShortcutsOpen(false)} />
+                  <div
+                    data-testid="shortcuts-popover"
+                    className="fm-popover absolute right-0 top-[calc(100%+8px)] z-50 w-[328px] rounded-xl p-3 figmol-fade-in"
+                  >
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-semibold text-[var(--fm-ink-primary)]">{t.shortcutsTitle}</span>
                       <button
-                        key={h.index}
-                        onClick={() => {
-                          setHistoryOpen(false);
-                          void handleHistoryJump(h.index);
-                        }}
-                        title={t.historyJump}
-                        className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-[11.5px] cursor-pointer transition ${
-                          h.active ? 'bg-sky-50 text-sky-900 font-semibold' : 'text-slate-600 hover:bg-slate-50'
-                        }`}
+                        onClick={() => setShortcutsOpen(false)}
+                        className="p-0.5 rounded text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer"
                       >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${h.active ? 'bg-sky-500' : 'bg-slate-300'}`}
-                        />
-                        <span className="truncate flex-1">{h.reason}</span>
-                        <span className="text-[9.5px] text-slate-400 shrink-0 font-mono">
-                          {h.timestamp.slice(11, 16)}
-                        </span>
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    ))
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-          <div className="relative">
-            <button
-              data-testid="btn-shortcuts"
-              title={`${t.shortcutsTitle} (?)`}
-              onClick={() => {
-                setShortcutsOpen((v) => !v);
-                setHistoryOpen(false);
-              }}
-              className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
-                shortcutsOpen ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Keyboard className="w-3.5 h-3.5" />
-            </button>
-            {shortcutsOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setShortcutsOpen(false)} />
-                <div
-                  data-testid="shortcuts-popover"
-                  className="absolute right-0 top-[calc(100%+8px)] z-50 w-[324px] rounded-xl bg-white border border-slate-200 shadow-xl p-3 figmol-fade-in"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-slate-900">{t.shortcutsTitle}</span>
-                    <button
-                      onClick={() => setShortcutsOpen(false)}
-                      className="p-0.5 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  {[
-                    {
-                      title: t.mouseTitle,
-                      rows: [
-                        [lang === 'zh' ? '左键拖拽' : 'Left drag', lang === 'zh' ? '旋转视角' : 'Orbit'],
-                        [lang === 'zh' ? '右键 / 中键拖拽' : 'Right / middle drag', lang === 'zh' ? '平移' : 'Pan'],
-                        [lang === 'zh' ? '滚轮' : 'Scroll', lang === 'zh' ? '缩放（2D 图同样支持）' : 'Zoom (2D map too)'],
-                        [lang === 'zh' ? '单击原子' : 'Click atom', lang === 'zh' ? '选中残基 + 快捷操作条' : 'Select residue + action pill'],
-                      ],
-                    },
-                    {
-                      title: t.keyboardTitle,
-                      rows: [
-                        ['F', lang === 'zh' ? '聚焦结合口袋' : 'Focus binding pocket'],
-                        ['R', lang === 'zh' ? '重置为自动取景' : 'Reset auto-framed view'],
-                        ['M', lang === 'zh' ? '两点测距模式' : 'Two-point measure mode'],
-                        ['1 – 8', lang === 'zh' ? '切换 T1–T8 论文母版' : 'Switch T1–T8 templates'],
-                        ['J / K', lang === 'zh' ? '批量分诊上一个 / 下一个' : 'Prev / next triage pose'],
-                        [SHORTCUT_KEY, lang === 'zh' ? '聚焦口语指令栏' : 'Focus the prompt bar'],
-                        [IS_MAC ? '⌘⇧C' : 'Ctrl+Shift+C', lang === 'zh' ? '复制 2× 高清图' : 'Copy 2× HD PNG'],
-                        [IS_MAC ? '⌘Z / ⌘⇧Z' : 'Ctrl+Z / Ctrl+Y', lang === 'zh' ? '撤销 / 重做' : 'Undo / redo'],
-                        ['?', lang === 'zh' ? '打开本速查表' : 'Open this cheat-sheet'],
-                        ['Esc', lang === 'zh' ? '退出测距 / 关闭面板' : 'Exit measure / close panels'],
-                      ],
-                    },
-                  ].map((grp) => (
-                    <div key={grp.title} className="mb-2 last:mb-0">
-                      <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400 mb-1">
-                        {grp.title}
-                      </div>
-                      <div className="space-y-0.5">
-                        {grp.rows.map(([k, v]) => (
-                          <div key={k} className="flex items-center gap-2 text-[11.5px]">
-                            <kbd className="shrink-0 min-w-[52px] text-center px-1.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-[10.5px] font-semibold text-slate-700">
-                              {k}
-                            </kbd>
-                            <span className="text-slate-600 truncate">{v}</span>
-                          </div>
-                        ))}
-                      </div>
                     </div>
-                  ))}
-                </div>
-              </>
-            )}
+                    {[
+                      {
+                        title: t.mouseTitle,
+                        rows: [
+                          [lang === 'zh' ? '左键拖拽' : 'Left drag', lang === 'zh' ? '旋转视角' : 'Orbit'],
+                          [lang === 'zh' ? '右键 / 中键拖拽' : 'Right / middle drag', lang === 'zh' ? '平移' : 'Pan'],
+                          [lang === 'zh' ? '滚轮' : 'Scroll', lang === 'zh' ? '缩放（2D 图同样支持）' : 'Zoom (2D map too)'],
+                          [lang === 'zh' ? '单击原子' : 'Click atom', lang === 'zh' ? '选中残基 + 快捷操作条' : 'Select residue + action pill'],
+                        ],
+                      },
+                      {
+                        title: t.keyboardTitle,
+                        rows: [
+                          ['F', lang === 'zh' ? '聚焦结合口袋' : 'Focus binding pocket'],
+                          ['R', lang === 'zh' ? '重置为自动取景' : 'Reset auto-framed view'],
+                          ['M', lang === 'zh' ? '两点测距模式' : 'Two-point measure mode'],
+                          ['1 – 8', lang === 'zh' ? '切换 T1–T8 论文母版' : 'Switch T1–T8 templates'],
+                          ['J / K', lang === 'zh' ? '批量分诊上一个 / 下一个' : 'Prev / next triage pose'],
+                          [SHORTCUT_KEY, lang === 'zh' ? '聚焦口语指令栏' : 'Focus the prompt bar'],
+                          [IS_MAC ? '⌘⇧C' : 'Ctrl+Shift+C', lang === 'zh' ? '复制 2× 高清图' : 'Copy 2× HD PNG'],
+                          [IS_MAC ? '⌘Z / ⌘⇧Z' : 'Ctrl+Z / Ctrl+Y', lang === 'zh' ? '撤销 / 重做' : 'Undo / redo'],
+                          ['?', lang === 'zh' ? '打开本速查表' : 'Open this cheat-sheet'],
+                          ['Esc', lang === 'zh' ? '退出测距 / 关闭面板' : 'Exit measure / close panels'],
+                        ],
+                      },
+                    ].map((grp) => (
+                      <div key={grp.title} className="mb-2.5 last:mb-0">
+                        <div className="fm-eyebrow mb-1">{grp.title}</div>
+                        <div className="space-y-1">
+                          {grp.rows.map(([k, v]) => (
+                            <div key={k} className="flex items-center gap-2 text-[11.5px]">
+                              <kbd className="shrink-0 min-w-[54px] text-center px-1.5 py-0.5 rounded-md bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] fm-mono text-[10px] font-semibold text-[var(--fm-ink-primary)]">
+                                {k}
+                              </kbd>
+                              <span className="text-[var(--fm-ink-secondary)] truncate">{v}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+            <button
+              title={lang === 'zh' ? '重置为自动取景视角 (R)' : 'Reset to auto-framed view (R)'}
+              onClick={handleResetView}
+              className="p-1 rounded-md text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-surface)] cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <button
-            title={lang === 'zh' ? '重置为自动取景视角 (R)' : 'Reset to auto-framed view (R)'}
-            onClick={handleResetView}
-            className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 cursor-pointer transition-colors"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
+
           <button
             data-testid="btn-copy-hd"
             disabled={!state?.loaded}
             title={lang === 'zh' ? '复制当前 3D 视角 2× 高清图到剪贴板 (Ctrl+Shift+C)' : 'Copy 2× HD view to clipboard (Ctrl+Shift+C)'}
             onClick={handleCopyHdPng}
-            className="px-2 py-1.5 mr-1 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-30 flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)] hover:bg-[var(--fm-bg-hover)] disabled:opacity-30 flex items-center gap-1 cursor-pointer transition-colors"
           >
             <Camera className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">{lang === 'zh' ? '复制高清图' : 'Copy HD'}</span>
+            <span className="hidden xl:inline">{lang === 'zh' ? '高清图' : 'Copy'}</span>
           </button>
 
           <button
             data-testid="btn-export"
-            onClick={() => setDrawer(drawer === 'export' ? null : 'export')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-2xs ${
-              drawer === 'export'
-                ? 'bg-sky-700 text-white'
-                : 'bg-sky-600 text-white hover:bg-sky-700'
-            }`}
+            onClick={() => {
+              const next = drawer === 'export' ? null : 'export';
+              setDrawer(next);
+            }}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white shadow-[var(--fm-shadow-xs)]"
           >
             <Download className="w-3.5 h-3.5" />
-            {lang === 'zh' ? '导出论文图' : 'Export'}
+            {lang === 'zh' ? '导出' : 'Export'}
           </button>
         </div>
       </header>
 
-      {/* Main Docked Stage: [3D | 2D] + Collapsible 1D Sequence Strip + Flush Right Drawer */}
-      <main className="flex-1 min-h-0 w-full flex overflow-hidden">
+      {/* Main Docked Stage: [Optional Paper PDF Companion | 3D & 2D Stage + 1D Ruler | Contextual Right Drawer] */}
+      <main ref={mainStageRef} className="flex-1 min-h-0 w-full flex overflow-hidden">
+        {paperMode && (
+          <>
+            <div className="h-full min-w-0 shrink-0" style={{ width: `${paperSplitPct}%` }}>
+              <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入论文伴读…' : 'Loading Paper Companion…'}</div>}>
+                <PaperCompanionPane
+                  lang={lang}
+                  paper={paperData}
+                  docSeq={paperDocSeq}
+                  curatedPapers={curatedPapers}
+                  pdfBlobUrl={pdfBlobUrl}
+                  busy={paperBusy}
+                  highlightedIn3d={paperHighlightedIn3d}
+                  onUploadPdf={(f) => void handleUploadPaperPdf(f)}
+                  onAnalyzeText={(txt, title) => void handleAnalyzePaperText(txt, title)}
+                  onOpenCurated={(pid) => void handleOpenCuratedPaper(pid)}
+                  onOpenPdbId={(pid) => void handleOpen(pid)}
+                  onFocusResidue={(ch, seq, coord, ic) => void handleFocusResidue(ch, seq, coord, ic)}
+                  onHoverResidue={handleHoverResidueSync}
+                  onHighlightResidues={(residues, label) => {
+                    if (!state?.loaded) return;
+                    const existing = state.spec.layers.custom_selections ?? [];
+                    const nextSel = [
+                      ...existing.filter((s: any) => s.id !== 'paper_companion_hl'),
+                      {
+                        id: 'paper_companion_hl',
+                        name: label,
+                        residues,
+                        representation: 'ball_and_stick',
+                        color: '#7C3AED',
+                        opacity: 1.0,
+                        visible: true,
+                      },
+                    ];
+                    studioApi
+                      .applyPatch('Highlight paper residues in 3D', { layers: { custom_selections: nextSel } })
+                      .then((next) => {
+                        setState(next);
+                        flash(lang === 'zh' ? `已在 3D 中标出 ${residues.length} 个论文关键残基` : `Highlighted ${residues.length} paper residues in 3D`);
+                      })
+                      .catch((e) => flash(e.message));
+                  }}
+                  onClearHighlight={() => {
+                    if (!state?.loaded) return;
+                    const nextSel = (state.spec.layers.custom_selections ?? []).filter((s: any) => s.id !== 'paper_companion_hl');
+                    studioApi
+                      .applyPatch('Clear paper residue highlight', { layers: { custom_selections: nextSel } })
+                      .then(setState)
+                      .catch(() => {});
+                  }}
+                  onInspectSiteTool={(res, tool) => {
+                    if (res.chain && res.auth_seq_id !== null && res.auth_seq_id !== undefined) {
+                      void handleFocusResidue(res.chain, res.auth_seq_id, res.coord ?? undefined, res.icode);
+                    }
+                    if (tool === 'mod' && res.chain && res.auth_seq_id !== null && res.auth_seq_id !== undefined) {
+                      setDrawer('science');
+                      void runModAdvisor(res.chain, res.auth_seq_id);
+                    } else if (tool === 'lint' || tool === 'dev') {
+                      setStudioTab(tool);
+                      autoRunSeqRef.current += 1;
+                      setStudioAutoRunReq({ id: autoRunSeqRef.current, tab: tool, chain: res.chain ?? null });
+                      setDrawer('studio');
+                    }
+                  }}
+                  onClose={() => setPaperMode(false)}
+                />
+              </Suspense>
+            </div>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={lang === 'zh' ? '调节论文伴读栏宽度' : 'Resize Paper Companion pane'}
+              tabIndex={0}
+              onPointerDown={() => {
+                resizingPaperRef.current = true;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') setPaperSplitPct((v) => Math.max(24, v - 2));
+                if (e.key === 'ArrowRight') setPaperSplitPct((v) => Math.min(62, v + 2));
+              }}
+              title={lang === 'zh' ? '拖拽或按左右键调节论文伴读栏宽度' : 'Drag or press Left/Right arrows to resize Paper pane'}
+              className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 focus-visible:outline-none focus-visible:bg-[var(--fm-accent)]/35 relative shrink-0 z-20 transition-colors"
+            >
+              <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-[var(--fm-border-hairline)]" />
+            </div>
+          </>
+        )}
+
         <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+          {/* Anti-clutter toggle when both Paper Companion AND a 2D split template (T2/T5/T6) are active */}
+          {paperMode && hasSplit2DLayout && (
+            <div className="shrink-0 px-3 py-1 bg-[var(--fm-bg-chrome)] border-b border-[var(--fm-border-hairline)] flex items-center justify-center">
+              <div className="inline-flex p-0.5 rounded-lg bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] text-[11px] font-semibold">
+                {(['3d', '2d'] as const).map((v) => (
+                  <button
+                    key={v}
+                    onClick={() => setPaperRightView(v)}
+                    className={`px-3 py-0.5 rounded-md cursor-pointer transition ${
+                      paperRightView === v
+                        ? 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-primary)] shadow-[var(--fm-shadow-xs)]'
+                        : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink-primary)]'
+                    }`}
+                  >
+                    {v === '3d' ? (lang === 'zh' ? '3D 结构视图' : '3D Structure') : lang === 'zh' ? '2D 矢量互作图' : '2D Vector Map'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div ref={splitStageRef} className="flex-1 min-h-0 w-full flex overflow-hidden">
             <div
-              className="relative h-full min-w-0 overflow-hidden transition-colors duration-200"
+              className={`relative h-full min-w-0 overflow-hidden transition-colors duration-200 ${
+                paperMode && hasSplit2DLayout && paperRightView === '2d' ? 'hidden' : ''
+              }`}
               style={{
                 width: showSplit2D ? `${splitPct}%` : '100%',
-                backgroundColor: state?.loaded ? state.spec.postprocessing.background || '#FFFFFF' : '#FFFFFF',
+                backgroundColor: state?.loaded
+                  ? state.spec.postprocessing.background || '#FFFFFF'
+                  : isDarkCanvas
+                    ? '#080D16'
+                    : '#F6F5F0',
               }}
             >
               <div ref={primaryHostRef} className="molstar-host absolute inset-0 w-full h-full" />
@@ -1636,6 +2072,19 @@ export function StudioApp() {
             {webglLost && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold shadow-md">
                 {lang === 'zh' ? 'WebGL 上下文短暂中断，正在自动恢复 3D 视图…' : 'WebGL context interrupted — restoring 3D view…'}
+              </div>
+            )}
+
+            {/* Non-Blocking Frosted Status Toast anchored top-center inside the 3D viewport (100% clear of 2D legend bar, 1D sequence strip & right drawer!) */}
+            {toast && state?.loaded && (
+              <div
+                data-testid="studio-toast"
+                className={`fm-glass absolute left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-24px)] px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap truncate flex items-center gap-2 ${
+                  webglLost ? 'top-12' : 'top-3'
+                }`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-accent)] shrink-0" />
+                <span className="truncate">{toast}</span>
               </div>
             )}
 
@@ -1791,52 +2240,53 @@ export function StudioApp() {
               />
             )}
 
-            {/* Clean Welcome Overlay when no structure loaded yet */}
+            {/* Archival Drafting Plate Welcome Stage */}
             {!state?.loaded && (
               <div className="figmol-welcome absolute inset-0 z-20 flex flex-col items-center justify-center px-6">
                 <div className="max-w-xl w-full text-center space-y-5 figmol-fade-in">
-                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/80 border border-sky-200/80 text-sky-700 text-[11.5px] font-medium shadow-2xs backdrop-blur-sm">
-                    <ShieldCheck className="w-3.5 h-3.5" />
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] text-[var(--fm-ink-secondary)] text-[11.5px] font-medium shadow-[var(--fm-shadow-xs)]">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-ok-ink)] shrink-0" />
                     {lang === 'zh'
-                      ? '坐标与序列纯本地处理 · 绝不上传云端（输入 4 位 PDB ID 时仅请求该公开编号）'
-                      : 'Coordinates stay 100% local — only a 4-char public PDB ID is ever fetched'}
+                      ? '坐标与论文 PDF 100% 本地处理 · 绝不上传云端'
+                      : 'Coordinates & Paper PDFs stay 100% local on 127.0.0.1'}
                   </div>
-                  <h1 className="text-[2rem] leading-[1.18] font-semibold tracking-[-0.02em] text-slate-900 text-balance">
-                    {lang === 'zh' ? '拖入蛋白结构，一句口语直出顶刊配图' : 'Drop a structure. Speak one sentence. Get a journal figure.'}
+                  <h1 className="text-[2.1rem] leading-[1.15] font-semibold tracking-[-0.03em] text-[var(--fm-ink-primary)] text-balance">
+                    {lang === 'zh' ? '拖入蛋白结构或论文 PDF，直出顶刊矢量图' : 'Drop a structure or paper PDF. Get a journal vector figure.'}
                   </h1>
-                  <p className="text-[13px] text-slate-500 leading-relaxed max-w-lg mx-auto">
+                  <p className="text-[13px] text-[var(--fm-ink-secondary)] leading-relaxed max-w-lg mx-auto">
                     {lang === 'zh'
-                      ? '支持 PDB / mmCIF / Boltz-2 / AlphaFold 3，内置 8 套 Nature · JMC 论文母版、3D+2D 联动矢量互作图、结合表位表面、可写 YAML 模板与 WorkBuddy MCP 直连。'
-                      : 'PDB / mmCIF / Boltz-2 / AlphaFold 3 · 8 Nature-grade templates · linked 3D+2D vector interaction maps · epitope footprint surfaces · YAML recipes · MCP.'}
+                      ? '支持 PDB / mmCIF / Boltz-2 / AF3，内置 8 套 Nature · JMC 母版、纯矢量 PDF 与可编辑 PPTX 导出、论文 PDF 伴读验真与 19 工具 MCP。'
+                      : 'PDB / mmCIF / Boltz-2 / AF3 · 8 journal templates · native Vector PDF & editable PPTX · Paper PDF Companion · 19-tool MCP.'}
                   </p>
 
-                  <div className="flex items-center justify-center gap-2 pt-2">
+                  {/* Unified Spotlight Open Capsule */}
+                  <div className="max-w-lg mx-auto p-1.5 rounded-2xl bg-[var(--fm-bg-surface)] border border-[var(--fm-border-strong)] shadow-[var(--fm-shadow-float)] flex items-center gap-1.5">
                     <input
                       value={pdbInput}
                       onChange={(e) => setPdbInput(e.target.value)}
-                      placeholder={lang === 'zh' ? '输入本地 .cif/.pdb 路径，或 4 位公开 PDB ID...' : 'Local .cif/.pdb path, or a 4-char PDB ID...'}
-                      className="w-76 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white/90 text-sm shadow-2xs transition focus:outline-none focus:border-sky-400 focus:ring-4 focus:ring-sky-500/12"
+                      placeholder={lang === 'zh' ? '输入本地 .cif/.pdb 路径，或 4 位公开 PDB ID…' : 'Local .cif/.pdb path, or 4-char PDB ID…'}
+                      className="flex-1 px-3 py-2 bg-transparent text-sm text-[var(--fm-ink-primary)] placeholder:text-[var(--fm-ink-muted)] focus:outline-none min-w-0"
                       onKeyDown={(e) => e.key === 'Enter' && pdbInput.trim() && handleOpen(pdbInput.trim())}
                     />
                     <button
                       onClick={() => pdbInput.trim() && handleOpen(pdbInput.trim())}
-                      className="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-sm font-medium shadow-2xs hover:bg-slate-800 active:scale-[0.985] transition cursor-pointer"
+                      className="px-4 py-2 rounded-xl bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white text-sm font-semibold shadow-[var(--fm-shadow-xs)] active:scale-[0.985] transition cursor-pointer shrink-0"
                     >
                       {lang === 'zh' ? '秒开查看' : 'Open'}
                     </button>
                   </div>
 
                   {benchmarks.length > 0 && (
-                    <div className="pt-3">
-                      <div className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-slate-400 mb-2.5">
-                        {lang === 'zh' ? '本地预置金标准算例（纯离线，零联网）' : 'Bundled gold-standard benchmarks (fully offline)'}
+                    <div className="pt-2 space-y-2.5">
+                      <div className="fm-eyebrow">
+                        {lang === 'zh' ? '本地预置金标准算例（纯离线，零联网）' : 'Bundled gold-standard benchmarks (offline)'}
                       </div>
                       <div className="flex flex-wrap justify-center gap-2">
                         {benchmarks.map((b) => (
                           <button
                             key={b.name}
                             onClick={() => handleOpen(b.path)}
-                            className="px-3 py-1.5 rounded-xl bg-white/90 border border-slate-200 hover:border-sky-400 hover:text-sky-700 hover:-translate-y-px text-xs font-medium text-slate-700 shadow-2xs transition cursor-pointer"
+                            className="px-3 py-1.5 rounded-xl bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent-ink)] hover:-translate-y-0.5 text-[11.5px] fm-mono font-semibold text-[var(--fm-ink-primary)] shadow-[var(--fm-shadow-xs)] transition cursor-pointer"
                           >
                             {b.name}
                           </button>
@@ -1845,10 +2295,22 @@ export function StudioApp() {
                     </div>
                   )}
 
-                  <div className="pt-1 text-[10.5px] text-slate-400">
-                    {lang === 'zh'
-                      ? `快捷键：${SHORTCUT_KEY} 口语改图 · 1–8 切母版 · R 重置视角 · F 聚焦口袋 · M 测距`
-                      : `Shortcuts: ${SHORTCUT_KEY} prompt · 1–8 templates · R reset · F focus pocket · M measure`}
+                  <div className="pt-1 flex flex-col items-center gap-2">
+                    <button
+                      onClick={() => {
+                        setPaperMode(true);
+                        setDrawer(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] border border-[var(--fm-accent)]/25 text-[11.5px] font-semibold hover:brightness-95 cursor-pointer transition"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      {lang === 'zh' ? '或拖入一篇论文 PDF，体验「论文伴读 ↔ 3D 一键验真」 →' : 'Or drop a Paper PDF for side-by-side 3D fact-checking →'}
+                    </button>
+                    <div className="text-[10.5px] text-[var(--fm-ink-muted)] fm-mono">
+                      {lang === 'zh'
+                        ? `${SHORTCUT_KEY} 口语改图 · 1–8 切母版 · R 重置视角 · F 聚焦口袋 · M 测距`
+                        : `${SHORTCUT_KEY} prompt · 1–8 templates · R reset · F focus · M measure`}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1856,16 +2318,28 @@ export function StudioApp() {
           </div>
 
           {/* Crisp Draggable Split Divider + Right Split Interactive 2D Vector Diagram / PAE Matrix */}
-          {showSplit2D && state && (
+          {(showSplit2D || (paperMode && hasSplit2DLayout && paperRightView === '2d')) && state && (
             <>
-              <div
-                onPointerDown={() => {
-                  resizingSplitRef.current = true;
-                }}
-                title={lang === 'zh' ? '拖拽调节 3D/2D 分屏宽度' : 'Drag to resize 3D/2D split'}
-                className="w-[5px] h-full cursor-col-resize bg-slate-200/70 hover:bg-sky-400/70 transition-colors shrink-0 z-20"
-              />
-              <div className="h-full min-w-0" style={{ width: `${100 - splitPct}%` }}>
+              {showSplit2D && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={lang === 'zh' ? '调节 3D/2D 分屏宽度' : 'Resize 3D/2D split'}
+                  tabIndex={0}
+                  onPointerDown={() => {
+                    resizingSplitRef.current = true;
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowLeft') setSplitPct((v) => Math.max(32, v - 2));
+                    if (e.key === 'ArrowRight') setSplitPct((v) => Math.min(76, v + 2));
+                  }}
+                  title={lang === 'zh' ? '拖拽或按左右键调节 3D/2D 分屏宽度' : 'Drag or press Left/Right arrows to resize 3D/2D split'}
+                  className="w-[5px] h-full cursor-col-resize bg-transparent hover:bg-[var(--fm-accent)]/25 focus-visible:outline-none focus-visible:bg-[var(--fm-accent)]/35 relative shrink-0 z-20 transition-colors"
+                >
+                  <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-[var(--fm-border-hairline)]" />
+                </div>
+              )}
+              <div className="h-full min-w-0" style={{ width: showSplit2D ? `${100 - splitPct}%` : '100%' }}>
                 <Interactive2DPanel
                   state={state}
                   lang={lang}
@@ -1902,12 +2376,18 @@ export function StudioApp() {
           )}
         </div>
 
-        {/* Flush-Docked Contextual Side Panel (aligned crisply between header & bottom bar!) */}
+        {/* Contextual Side Panel: docks flush on wide screens, overlays cleanly when Paper Companion is open so reading context is NEVER discarded! */}
         {drawer && (
-          <aside className="w-[356px] max-w-[34vw] shrink-0 h-full border-l border-slate-200 bg-white z-20 flex flex-col overflow-hidden">
+          <aside
+            className={
+              paperMode
+                ? 'fixed right-0 top-12 bottom-12 w-[356px] max-w-[85vw] border-l border-[var(--fm-border-hairline)] bg-[var(--fm-bg-chrome)] shadow-[var(--fm-shadow-popover)] z-40 flex flex-col overflow-hidden'
+                : 'w-[356px] max-w-[34vw] shrink-0 h-full border-l border-[var(--fm-border-hairline)] bg-[var(--fm-bg-chrome)] z-20 flex flex-col overflow-hidden'
+            }
+          >
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {drawer === 'triage' ? (
-            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Batch Triage…</div>}>
+            <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入批量选片台…' : 'Loading Batch Triage…'}</div>}>
               <BatchTriageDrawer
                 lang={lang}
                 triageData={triageData}
@@ -1921,7 +2401,13 @@ export function StudioApp() {
                     return next;
                   })
                 }
-                onResult={(res) => setTriageData(res)}
+                onResult={(res) => {
+                  visibleTriageRef.current = null;
+                  setTriageData(res);
+                }}
+                onVisibleCandidatesChange={(vis) => {
+                  visibleTriageRef.current = vis;
+                }}
                 onSelectCandidate={handleSelectTriageCandidate}
                 onSuperposeCandidate={handleSuperposeCandidate}
                 onDiffCandidate={(cand) => {
@@ -1933,12 +2419,14 @@ export function StudioApp() {
               />
             </Suspense>
           ) : drawer === 'studio' && state ? (
-            <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading Studio Tools…</div>}>
+            <Suspense fallback={<div className="p-4 text-xs text-[var(--fm-ink-muted)]">{lang === 'zh' ? '正在载入科学工具箱…' : 'Loading Studio Tools…'}</div>}>
               <StudioToolsDrawer
                 state={state}
                 lang={lang}
                 initialTab={studioTab}
                 initialDiffTarget={studioDiffTarget}
+                autoRunRequest={studioAutoRunReq}
+                onAutoRunConsumed={(id) => setStudioAutoRunReq((cur) => (cur?.id === id ? null : cur))}
                 benchmarks={benchmarks}
                 onFocusResidue={(ch, seq, coord) => handleFocusResidue(ch, seq, coord)}
                 onStateChange={setState}
@@ -1990,7 +2478,7 @@ export function StudioApp() {
               {drawer === 'science' && t.titleScience}
               {drawer === 'export' && t.titleExport}
             </h2>
-            <button onClick={() => setDrawer(null)} className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
+            <button onClick={() => setDrawer(null)} className="p-1 rounded-lg hover:bg-[var(--fm-bg-hover)] text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-primary)] cursor-pointer">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -2156,28 +2644,30 @@ export function StudioApp() {
                         }}
                         className={`group text-left p-2 rounded-xl border transition cursor-pointer ${
                           active
-                            ? 'bg-sky-50/70 border-sky-500 ring-1 ring-sky-500/25'
-                            : 'bg-white border-slate-200 hover:border-sky-300 hover:-translate-y-px hover:shadow-2xs'
+                            ? 'bg-[var(--fm-bg-active-soft)] border-[var(--fm-accent)] ring-1 ring-[var(--fm-accent)]/25'
+                            : 'bg-[var(--fm-bg-surface)] border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)]/60 hover:-translate-y-px hover:shadow-[var(--fm-shadow-xs)]'
                         }`}
                       >
-                        <div className="rounded-lg overflow-hidden bg-white border border-slate-100 mb-1.5">
-                          <TemplateThumb kind={kind} active={active} />
-                        </div>
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="relative rounded-lg overflow-hidden bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] mb-1.5">
+                          <TemplateThumb kind={kind} active={active} dark={isDarkCanvas} />
                           <span
-                            className={`shrink-0 px-1 py-0.5 rounded text-[9.5px] font-extrabold tracking-wide ${
-                              active ? 'bg-sky-600 text-white' : 'bg-slate-100 text-slate-500'
+                            className={`absolute top-1 left-1 px-1 py-0.25 rounded text-[9px] fm-mono font-bold tracking-wide ${
+                              active ? 'bg-[var(--fm-accent)] text-white' : 'bg-[var(--fm-bg-surface)]/90 text-[var(--fm-ink-secondary)] border border-[var(--fm-border-hairline)]'
                             }`}
                           >
                             {code}
                           </span>
+                        </div>
+                        <div className="min-w-0">
                           <span
-                            className={`text-[11.5px] font-semibold truncate ${active ? 'text-sky-950' : 'text-slate-800'}`}
+                            className={`block text-[11.5px] font-semibold truncate ${
+                              active ? 'text-[var(--fm-accent-ink)]' : 'text-[var(--fm-ink-primary)]'
+                            }`}
                           >
                             {(lang === 'zh' ? tpl.name_zh : tpl.name).replace(/^T\d+\s*[·.\-]?\s*/, '')}
                           </span>
                         </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5 leading-snug line-clamp-2">{desc}</p>
+                        <p className="text-[10px] text-[var(--fm-ink-muted)] mt-0.5 leading-snug line-clamp-2">{desc}</p>
                       </button>
                     );
                   })}
@@ -2253,7 +2743,7 @@ export function StudioApp() {
 
                 {/* Receptor / Partner / Ligand analysis-pair switcher (multi-chain & ternary complexes!) */}
                 {(state.inspect?.chains?.length ?? 0) > 0 && (
-                  <div className="space-y-2 p-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70">
+                  <div aria-busy={!!pendingPair} className="space-y-2 p-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-800">
                         {lang === 'zh' ? '分析对象：受体 / 配体对' : 'Analysis pair: receptor / partner'}
@@ -2271,32 +2761,36 @@ export function StudioApp() {
                         {state.inspect!.chains
                           .filter((ch) => ch.polymer_length > 0)
                           .map((ch) => {
-                            const active = (state.spec.receptor_chain ?? '') === ch.auth_asym_id;
+                            const active = receptorChain === ch.auth_asym_id;
+                            const label = chainLabel(ch.auth_asym_id);
                             return (
                               <button
                                 key={`rec-${ch.auth_asym_id}`}
                                 data-testid={`receptor-${ch.auth_asym_id}`}
-                                onClick={() => {
+                                aria-pressed={active}
+                                onClick={() => enqueuePairEdit((view) => {
                                   // A chain can never be its own binding partner: swap the roles instead.
-                                  const updates: Record<string, any> = { receptor_chain: ch.auth_asym_id };
-                                  if (!state.spec.partner_resname && state.spec.partner_chain === ch.auth_asym_id) {
-                                    updates.partner_chain = state.spec.receptor_chain;
+                                  const updates: Partial<StudioStatePayload['spec']> = {
+                                    receptor_chain: ch.auth_asym_id,
+                                    receptor_chains: [ch.auth_asym_id],
+                                  };
+                                  if (!view.spec.partner_resname && view.interactions?.partner_chain === ch.auth_asym_id) {
+                                    const previous = view.interactions.receptor_chain;
+                                    updates.partner_chain = previous;
+                                    updates.partner_chains = previous === null ? [] : [previous];
                                   }
-                                  studioApi
-                                    .applyPatch(`Receptor chain ${ch.auth_asym_id}`, updates)
-                                    .then((s) => {
-                                      setState(s);
-                                      flash(lang === 'zh' ? `受体切换为链 ${ch.auth_asym_id}` : `Receptor → chain ${ch.auth_asym_id}`);
-                                    })
-                                    .catch((e) => flash(e.message));
-                                }}
+                                  return {
+                                    response: studioApi.applyPatch(`Receptor chain ${label}`, updates, view.structure_revision),
+                                    message: lang === 'zh' ? `受体切换为链 ${label}` : `Receptor → chain ${label}`,
+                                  };
+                                })}
                                 className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition ${
                                   active
                                     ? 'bg-slate-900 text-white border-slate-900'
                                     : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                                 }`}
                               >
-                                {ch.auth_asym_id}
+                                {label}
                                 <span className={`ml-1 font-normal ${active ? 'text-white/60' : 'text-slate-400'}`}>{ch.polymer_length}</span>
                               </button>
                             );
@@ -2312,50 +2806,50 @@ export function StudioApp() {
                         {state.inspect!.chains
                           .filter((ch) => ch.polymer_length > 0)
                           .map((ch) => {
-                            const active =
-                              (state.spec.partner_chain ?? '') === ch.auth_asym_id && !state.spec.partner_resname;
+                            const active = partnerChain === ch.auth_asym_id && !state.spec.partner_resname;
+                            const label = chainLabel(ch.auth_asym_id);
                             return (
                               <button
                                 key={`par-${ch.auth_asym_id}`}
                                 data-testid={`partner-${ch.auth_asym_id}`}
-                                onClick={() => {
-                                  const updates: Record<string, any> = {
+                                aria-pressed={active}
+                                onClick={() => enqueuePairEdit((view) => {
+                                  const updates: Partial<StudioStatePayload['spec']> = {
                                     partner_chain: ch.auth_asym_id,
+                                    partner_chains: [ch.auth_asym_id],
                                     partner_resname: null,
                                   };
-                                  if (state.spec.receptor_chain === ch.auth_asym_id) {
+                                  if (view.interactions?.receptor_chain === ch.auth_asym_id) {
                                     // Swap roles rather than analysing a chain against itself.
+                                    const previous = view.interactions.partner_chain;
                                     const fallback =
-                                      (state.spec.partner_chain && state.spec.partner_chain !== ch.auth_asym_id
-                                        ? state.spec.partner_chain
-                                        : state.inspect?.chains.find(
+                                      previous !== null && previous !== ch.auth_asym_id
+                                        ? previous
+                                        : view.inspect?.chains.find(
                                             (o) => o.polymer_length > 0 && o.auth_asym_id !== ch.auth_asym_id,
-                                          )?.auth_asym_id) ?? null;
-                                    if (!fallback) {
+                                          )?.auth_asym_id;
+                                    if (fallback === undefined) {
                                       flash(lang === 'zh' ? '该结构只有一条多肽链，无法自我配对' : 'Single-chain structure: no partner available');
                                       return;
                                     }
                                     updates.receptor_chain = fallback;
+                                    updates.receptor_chains = [fallback];
                                   }
-                                  studioApi
-                                    .applyPatch(`Partner chain ${ch.auth_asym_id}`, updates)
-                                    .then((s) => {
-                                      setState(s);
-                                      flash(
-                                        lang === 'zh'
-                                          ? `伙伴切换为链 ${ch.auth_asym_id}${updates.receptor_chain ? ` · 受体自动改为链 ${updates.receptor_chain}` : ''}`
-                                          : `Partner → chain ${ch.auth_asym_id}${updates.receptor_chain ? ` · receptor → ${updates.receptor_chain}` : ''}`,
-                                      );
-                                    })
-                                    .catch((e) => flash(e.message));
-                                }}
+                                  const swapped = updates.receptor_chain == null ? null : chainLabel(updates.receptor_chain);
+                                  return {
+                                    response: studioApi.applyPatch(`Partner chain ${label}`, updates, view.structure_revision),
+                                    message: lang === 'zh'
+                                      ? `伙伴切换为链 ${label}${swapped ? ` · 受体自动改为链 ${swapped}` : ''}`
+                                      : `Partner → chain ${label}${swapped ? ` · receptor → ${swapped}` : ''}`,
+                                  };
+                                })}
                                 className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition ${
                                   active
                                     ? 'bg-sky-600 text-white border-sky-600'
                                     : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                                 }`}
                               >
-                                {lang === 'zh' ? '链' : 'Chain'} {ch.auth_asym_id}
+                                {lang === 'zh' ? '链' : 'Chain'} {label}
                               </button>
                             );
                           })}
@@ -2379,24 +2873,17 @@ export function StudioApp() {
                               <button
                                 key={`lig-${ch.auth_asym_id}-${lg.resname}-${lg.auth_seq_id}${ic}`}
                                 data-testid={`ligand-${lg.resname}-${lg.auth_seq_id}${ic}`}
-                                onClick={() =>
-                                  studioApi
-                                    .applyPatch(`Partner ligand ${lg.resname} ${lg.auth_seq_id}${ic}`, {
-                                      partner_chain: ch.auth_asym_id,
-                                      partner_resname: lg.resname,
-                                      partner_auth_seq: lg.auth_seq_id,
-                                      partner_icode: ic,
-                                    })
-                                    .then((st) => {
-                                      setState(st);
-                                      flash(
-                                        lang === 'zh'
-                                          ? `配体切换为 ${display} (链 ${ch.auth_asym_id})`
-                                          : `Ligand → ${display} (chain ${ch.auth_asym_id})`,
-                                      );
-                                    })
-                                    .catch((e) => flash(e.message))
-                                }
+                                onClick={() => enqueuePairEdit((view) => ({
+                                  response: studioApi.applyPatch(`Partner ligand ${lg.resname} ${lg.auth_seq_id}${ic}`, {
+                                    partner_chain: ch.auth_asym_id,
+                                    partner_resname: lg.resname,
+                                    partner_auth_seq: lg.auth_seq_id,
+                                    partner_icode: ic,
+                                  }, view.structure_revision),
+                                  message: lang === 'zh'
+                                    ? `配体切换为 ${display} (链 ${ch.auth_asym_id})`
+                                    : `Ligand → ${display} (chain ${ch.auth_asym_id})`,
+                                }))}
                                 className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition ${
                                   active
                                     ? 'bg-teal-600 text-white border-teal-600'
@@ -2521,7 +3008,7 @@ export function StudioApp() {
                             onClick={() => handleFocusResidue(cand.chain, cand.auth_seq_id)}
                             className="px-2 py-0.5 rounded-full bg-white border border-amber-300 hover:border-amber-500 text-[10px] font-semibold text-amber-900 cursor-pointer"
                           >
-                            N-Me 候选: {cand.resname}{cand.auth_seq_id} ({cand.free_nh_sasa_a2} Å²)
+                            {lang === 'zh' ? 'N-Me 候选' : 'N-Me site'}: {cand.resname}{cand.auth_seq_id} ({cand.free_nh_sasa_a2} Å²)
                           </button>
                         ))}
                       </div>
@@ -2538,7 +3025,7 @@ export function StudioApp() {
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         data-testid="btn-contacts-md"
-                        disabled={busy}
+                        disabled={contactsDisabled}
                         onClick={() => handleContactsTable('markdown')}
                         title={lang === 'zh' ? '复制 Markdown 互作表 (Notion / 飞书 / 论文附表)' : 'Copy Markdown contacts table'}
                         className="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:border-sky-400 hover:text-sky-700 text-[10.5px] font-semibold text-slate-600 flex items-center gap-1 disabled:opacity-40 cursor-pointer transition"
@@ -2548,7 +3035,7 @@ export function StudioApp() {
                       </button>
                       <button
                         data-testid="btn-contacts-csv"
-                        disabled={busy}
+                        disabled={contactsDisabled}
                         onClick={() => handleContactsTable('csv')}
                         title={lang === 'zh' ? '下载 Supplementary Table S1 (CSV)' : 'Download Supplementary Table S1 (CSV)'}
                         className="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:border-sky-400 hover:text-sky-700 text-[10.5px] font-semibold text-slate-600 flex items-center gap-1 disabled:opacity-40 cursor-pointer transition"
@@ -2604,7 +3091,7 @@ export function StudioApp() {
                         <div className="font-semibold flex items-center gap-1 mb-0.5">
                           <AlertTriangle className="w-3.5 h-3.5" />
                           {modResult.residue.chain}:{modResult.residue.resname}
-                          {modResult.residue.auth_seq_id}（{t.modRisk(modResult.risk_level)}）
+                          {modResult.residue.auth_seq_id} ({t.modRisk(modResult.risk_level)})
                         </div>
                         {modResult.interface_warning}
                       </div>
@@ -2612,7 +3099,9 @@ export function StudioApp() {
                         {(modResult.recommendations ?? []).slice(0, 4).map((m: any) => (
                           <div key={m.mod_id} className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-slate-900">{m.method_name_zh}</span>
+                              <span className="font-semibold text-slate-900">
+                                {lang === 'zh' ? m.method_name_zh : m.method_name_en || m.method_name_zh}
+                              </span>
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 shrink-0">
                                 {m.validation_level}
                               </span>
@@ -2663,10 +3152,12 @@ export function StudioApp() {
                     studioApi.applyPatch(`DPI ${d}`, { layout: { dpi: d } }).then(setState).catch(() => {});
                   }
                 }}
-                onDownload3DAndSvg={handleDownload3DAndSvg}
-                onDownloadPptx={handleDownloadPptx}
+                onDownload3DAndSvg={(printWhite) => void handleDownload3DAndSvg(printWhite)}
+                onDownloadPdf={(sheet, transparentBg, printWhite) => void handleDownloadPdf(sheet, transparentBg, printWhite)}
+                onDownloadPptx={(printWhite) => void handleDownloadPptx(printWhite)}
                 onRecordTurntable={handleRecordTurntable}
                 onDownloadStandaloneHtml={handleDownloadStandaloneHtml}
+                contactsDisabled={contactsDisabled}
                 onContactsTable={handleContactsTable}
                 onDownloadEscapeHatch={handleDownloadEscapeHatch}
                 onCopyText={copyText}
@@ -2680,12 +3171,12 @@ export function StudioApp() {
         )}
       </main>
 
-      {/* Clean Full-Width Docked AI Natural-Language Command Bar (ZERO overlap, ZERO dead white space!) */}
-      <footer className="relative h-11 shrink-0 bg-white border-t border-slate-200 px-3.5 flex items-center gap-2.5 z-30">
-        {/* Quick-prompt chips: discoverable natural-language starters, zero permanent clutter */}
+      {/* Integrated Linear/Raycast Bottom AI Natural-Language Command Dock */}
+      <footer className="relative h-12 shrink-0 bg-[var(--fm-bg-chrome)] border-t border-[var(--fm-border-hairline)] px-3.5 flex items-center gap-2.5 z-30 transition-colors duration-200">
+        {/* Quick-prompt chips: frosted glass popover */}
         {nlFocused && !nlText.trim() && (
-          <div className="absolute bottom-[calc(100%+8px)] left-3.5 max-w-[calc(100%-28px)] z-40 inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/96 backdrop-blur-md border border-slate-200/90 shadow-lg figmol-fade-in">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 mr-0.5">
+          <div className="fm-glass absolute bottom-[calc(100%+8px)] left-3.5 max-w-[calc(100%-28px)] z-40 inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl figmol-fade-in">
+            <span className="fm-eyebrow mr-0.5">
               {lang === 'zh' ? '常用指令' : 'Try'}
             </span>
             {QUICK_PROMPTS.map((q) => (
@@ -2697,16 +3188,16 @@ export function StudioApp() {
                   setNlText(lang === 'zh' ? q.zh : q.en);
                   document.getElementById('figmol-nl-input')?.focus();
                 }}
-                className="px-2.5 py-1 rounded-full bg-slate-50 border border-slate-200 hover:border-sky-400 hover:bg-sky-50 hover:text-sky-700 text-[11px] font-medium text-slate-700 transition cursor-pointer"
+                className="px-2.5 py-1 rounded-full bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent-ink)] text-[11px] font-medium text-[var(--fm-ink-secondary)] transition cursor-pointer"
               >
                 {lang === 'zh' ? q.zh : q.en}
               </button>
             ))}
           </div>
         )}
-        <form onSubmit={handleNlSubmit} className="flex-1 flex items-center gap-2 min-w-0">
-          <div className="flex-1 flex items-center gap-2 bg-slate-50 border border-slate-200 focus-within:border-sky-400 focus-within:bg-white focus-within:ring-4 focus-within:ring-sky-500/10 rounded-lg px-2.5 py-1 transition min-w-0">
-            <Sparkles className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+        <form onSubmit={handleNlSubmit} className="flex-1 flex items-center min-w-0">
+          <div className="flex-1 flex items-center gap-2 h-8 bg-[var(--fm-bg-subtle)] border border-[var(--fm-border-hairline)] focus-within:border-[var(--fm-accent)] focus-within:bg-[var(--fm-bg-surface)] focus-within:ring-3 focus-within:ring-[var(--fm-accent-ring)] rounded-xl pl-3 pr-1 transition min-w-0">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--fm-accent-ink)] shrink-0" />
             <input
               id="figmol-nl-input"
               data-testid="nl-input"
@@ -2729,48 +3220,54 @@ export function StudioApp() {
               }}
               placeholder={
                 lang === 'zh'
-                  ? `口语直接改图（${SHORTCUT_KEY}）：如 "切换为 T6 环肽特写，600 DPI" 或 "Goodsell 插画风"`
-                  : `Natural language edit (${SHORTCUT_KEY}): e.g. "Switch to T6 cyclic detail, 600 DPI"`
+                  ? `口语直接改图：如 "切换为 T6 环肽特写，600 DPI" 或 "Goodsell 插画风"`
+                  : `Natural language edit: e.g. "Switch to T6 cyclic detail, 600 DPI"`
               }
-              className="flex-1 bg-transparent text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none min-w-0"
+              className="flex-1 bg-transparent text-xs text-[var(--fm-ink-primary)] placeholder:text-[var(--fm-ink-muted)] focus:outline-none min-w-0"
             />
+            {nlText.trim() ? (
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-6 px-2.5 rounded-lg bg-[var(--fm-accent)] hover:bg-[var(--fm-accent-hover)] text-white text-[11px] font-semibold disabled:opacity-40 transition cursor-pointer shrink-0"
+              >
+                {lang === 'zh' ? '↵ 执行' : '↵ Run'}
+              </button>
+            ) : (
+              <kbd className="px-1.5 py-0.5 mr-1 rounded-md bg-[var(--fm-bg-surface)] border border-[var(--fm-border-hairline)] fm-mono text-[10px] font-semibold text-[var(--fm-ink-muted)] shrink-0">
+                {SHORTCUT_KEY}
+              </kbd>
+            )}
           </div>
-          <button
-            type="submit"
-            disabled={busy || !nlText.trim()}
-            className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-35 transition cursor-pointer shrink-0"
-          >
-            {lang === 'zh' ? '执行' : 'Run'}
-          </button>
         </form>
 
         {state?.loaded && (
-          <div className="hidden md:flex items-center gap-1.5 pl-2 border-l border-slate-200 shrink-0">
+          <div className="hidden md:flex items-center gap-2 pl-2.5 border-l border-[var(--fm-border-hairline)] shrink-0">
             <button
               onClick={() => setShowSeqStrip((v) => !v)}
               className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
                 showSeqStrip
-                  ? 'bg-sky-50 text-sky-700 border-sky-200'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  ? 'bg-[var(--fm-bg-active-soft)] text-[var(--fm-accent-ink)] border-[var(--fm-accent)]/25'
+                  : 'bg-[var(--fm-bg-surface)] text-[var(--fm-ink-secondary)] border-[var(--fm-border-hairline)] hover:text-[var(--fm-ink-primary)]'
               }`}
             >
               {lang === 'zh' ? '1D 序列' : '1D Seq'}
             </button>
-            <span className="text-[10.5px] text-slate-400">
-              {lang === 'zh' ? '1–8 切母版 · J/K 切分诊 · R/F/M 视角与测距' : '1–8 templates · J/K triage · R/F/M view & measure'}
+            <span className="hidden lg:inline text-[10.5px] text-[var(--fm-ink-muted)] fm-mono">
+              {lang === 'zh' ? '1–8 母版 · J/K 分诊 · R/F/M 视角' : '1–8 tpl · J/K triage · R/F/M'}
             </span>
           </div>
         )}
       </footer>
 
-      {/* Crisp Status Toast (centered over the active canvas so it NEVER overlaps Overview PiP, Δ-Diff badge, or right drawer!) */}
-      {toast && (
+      {/* Fallback Frosted Status Toast when Welcome Screen or 2D-only Paper subview is active (3D canvas hidden) */}
+      {toast && (!state?.loaded || (paperMode && hasSplit2DLayout && paperRightView === '2d')) && (
         <div
-          className={`fixed top-14 -translate-x-1/2 z-40 px-3.5 py-2 rounded-xl bg-slate-900/92 text-white text-xs font-medium shadow-lg pointer-events-none figmol-fade-in whitespace-nowrap ${
-            drawer ? 'left-[calc(50%-178px)]' : 'left-1/2'
-          }`}
+          data-testid="studio-toast"
+          className="fm-glass fixed top-[60px] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-48px)] px-3 py-1.5 rounded-xl text-[var(--fm-ink-primary)] text-[11.5px] font-medium pointer-events-none figmol-fade-in whitespace-nowrap truncate flex items-center gap-2"
         >
-          {toast}
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--fm-accent)] shrink-0" />
+          <span className="truncate">{toast}</span>
         </div>
       )}
     </div>

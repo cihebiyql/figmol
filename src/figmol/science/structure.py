@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
+import math
 import os
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +140,7 @@ class ResidueRecord:
     resname: str
     is_polymer: bool
     is_nonstandard: bool
-    b_factor_mean: float
+    b_factor_mean: float | None
     ca_coord: list[float] | None
     centroid: list[float]
     chirality: str = "L"  # L | D | achiral | unknown
@@ -162,6 +165,8 @@ class CovalentBondRecord:
     distance: float
     repaired: bool = False
     confidence: str = "annotated"  # annotated | high
+    icode1: str = ""
+    icode2: str = ""
 
 
 @dataclass
@@ -177,7 +182,7 @@ class ChainSummary:
     water_count: int
     is_cyclic: bool
     cyclic_bonds: list[dict[str, Any]]
-    mean_bfactor: float
+    mean_bfactor: float | None
     sequence: str
     cdr_regions: list[dict[str, Any]] = field(default_factory=list)
     sequence_residues: list[dict[str, Any]] = field(default_factory=list)
@@ -232,7 +237,8 @@ class CanonicalComplex:
                     self._residue_index_no_icode[(r.chain_auth, r.auth_seq_id)] = r
 
     def to_inspect_dict(self) -> dict[str, Any]:
-        return {
+        # Copy the public fields only. Parsed chains, residues and Gemmi objects stay cached.
+        return deepcopy({
             "sha256": self.sha256[:16],
             "source_name": self.source_path.name,
             "source_path": str(self.source_path),
@@ -268,7 +274,7 @@ class CanonicalComplex:
                     "water_count": c.water_count,
                     "is_cyclic": c.is_cyclic,
                     "cyclic_bonds": c.cyclic_bonds,
-                    "mean_bfactor": round(c.mean_bfactor, 2),
+                    "mean_bfactor": round(c.mean_bfactor, 2) if c.mean_bfactor is not None else None,
                     "cdr_regions": c.cdr_regions,
                     "sequence_residues": c.sequence_residues,
                 }
@@ -277,10 +283,10 @@ class CanonicalComplex:
             "repaired_cyclic_bonds": [
                 {
                     "chain1": b.chain1,
-                    "res1": f"{b.resname1}{b.auth_seq1}",
+                    "res1": f"{b.resname1}{b.auth_seq1}{b.icode1}",
                     "atom1": b.atom1,
                     "chain2": b.chain2,
-                    "res2": f"{b.resname2}{b.auth_seq2}",
+                    "res2": f"{b.resname2}{b.auth_seq2}{b.icode2}",
                     "atom2": b.atom2,
                     "distance_angstrom": round(b.distance, 2),
                     "repaired": b.repaired,
@@ -292,7 +298,7 @@ class CanonicalComplex:
             "glycosylation_sequons": self.glycosylation_sequons,
             "superposition_info": self.superposition_info,
             "numbering_note": "Supports both auth_seq_id (paper numbering) and label_seq_id (AF3/Boltz sequential numbering).",
-        }
+        })
 
     def lookup_residue(self, chain: str, auth_seq: int, icode: str = "") -> ResidueRecord | None:
         ic = icode.strip()
@@ -307,7 +313,7 @@ class CanonicalComplex:
         if not self.plddt_detected:
             return None
         r = self.lookup_residue(chain, auth_seq, icode=icode)
-        if r is None:
+        if r is None or r.b_factor_mean is None:
             return None
         return r.b_factor_mean * (1.0 if self.plddt_scale_100 else 100.0)
 
@@ -393,8 +399,22 @@ def _detect_sidecar_confidence(path: Path) -> tuple[dict[str, Any], list[list[fl
         if isinstance(data, dict):
             for k in (
                 "iptm", "ptm", "ipsae", "ranking_score", "confidence_score",
-                "fraction_disordered", "has_clash", "chain_iptm", "chain_ptm", "model_name",
+                "fraction_disordered",
             ):
+                if k in data and not isinstance(data[k], bool):
+                    try:
+                        fv = float(data[k])
+                        if np.isfinite(fv):
+                            metrics[k] = fv
+                    except Exception:
+                        pass
+            if "has_clash" in data:
+                hc = data["has_clash"]
+                if isinstance(hc, bool):
+                    metrics["has_clash"] = hc
+                elif isinstance(hc, (int, float)) and np.isfinite(float(hc)) and float(hc) in (0.0, 1.0):
+                    metrics["has_clash"] = bool(int(hc))
+            for k in ("chain_iptm", "chain_ptm", "model_name"):
                 if k in data:
                     metrics[k] = data[k]
             if "pae" in data and isinstance(data["pae"], list):
@@ -474,12 +494,14 @@ def _detect_repaired_cyclic_bonds(
                                     chain1=ch.name,
                                     resname1=r1.name,
                                     auth_seq1=r1.seqid.num,
+                                    icode1=ic1,
                                     label_seq1=label_map.get((ch.name, r1.seqid.num, ic1), i + 1),
                                     atom1=a1.name,
                                     coord1=[round(a1.pos.x, 3), round(a1.pos.y, 3), round(a1.pos.z, 3)],
                                     chain2=ch.name,
                                     resname2=r2.name,
                                     auth_seq2=r2.seqid.num,
+                                    icode2=ic2,
                                     label_seq2=label_map.get((ch.name, r2.seqid.num, ic2), j + 1),
                                     atom2=a2.name,
                                     coord2=[round(a2.pos.x, 3), round(a2.pos.y, 3), round(a2.pos.z, 3)],
@@ -552,12 +574,14 @@ def _detect_covalent_warheads(
                     chain1=l_ch,
                     resname1=l_r.name,
                     auth_seq1=int(l_r.seqid.num),
+                    icode1=l_ic,
                     label_seq1=label_map.get((l_ch, int(l_r.seqid.num), l_ic), int(l_r.seqid.num)),
                     atom1=l_a.name,
                     coord1=[round(l_a.pos.x, 3), round(l_a.pos.y, 3), round(l_a.pos.z, 3)],
                     chain2=n_ch,
                     resname2=n_r.name,
                     auth_seq2=int(n_r.seqid.num),
+                    icode2=n_ic,
                     label_seq2=label_map.get((n_ch, int(n_r.seqid.num), n_ic), int(n_r.seqid.num)),
                     atom2=n_a.name,
                     coord2=[round(n_a.pos.x, 3), round(n_a.pos.y, 3), round(n_a.pos.z, 3)],
@@ -569,6 +593,25 @@ def _detect_covalent_warheads(
     return warheads
 
 
+def _ensure_blank_chain_entity(st: gemmi.Structure) -> None:
+    """Give Mol* a nonempty polymer entity ID without changing the PDB author chain ID."""
+    chain = st[0].find_chain("")
+    if chain is None or not (polymer := chain.get_polymer()):
+        return
+    # Gemmi normally derives the entity ID from the chain name. For a blank chain
+    # it may omit the entity entirely or retain an unnamed entity from SEQRES.
+    entity = st.get_entity_of(polymer)
+    entity_id = f"polymer_{polymer.subchain_id()}"
+    if entity is None:
+        entity = gemmi.Entity(entity_id)
+        entity.entity_type = gemmi.EntityType.Polymer
+        entity.polymer_type = polymer.check_polymer_type()
+        entity.subchains = [polymer.subchain_id()]
+        st.entities.append(entity)
+    elif not entity.name:
+        entity.name = entity_id
+
+
 def _inject_repaired_connections(st: gemmi.Structure, repaired: list[CovalentBondRecord]) -> gemmi.Structure:
     """Clone structure and inject repaired covalent links into the internal Mol* display copy only (never mutates user file)."""
     clone = st.clone()
@@ -576,11 +619,78 @@ def _inject_repaired_connections(st: gemmi.Structure, repaired: list[CovalentBon
         conn = gemmi.Connection()
         conn.name = f"ps_cov_{idx}"
         conn.type = gemmi.ConnectionType.Disulf if b.bond_type == "Disulf" else gemmi.ConnectionType.Covale
-        conn.partner1 = gemmi.AtomAddress(b.chain1, gemmi.SeqId(b.auth_seq1, " "), b.resname1, b.atom1)
-        conn.partner2 = gemmi.AtomAddress(b.chain2, gemmi.SeqId(b.auth_seq2, " "), b.resname2, b.atom2)
+        conn.partner1 = gemmi.AtomAddress(b.chain1, gemmi.SeqId(b.auth_seq1, b.icode1 or " "), b.resname1, b.atom1)
+        conn.partner2 = gemmi.AtomAddress(b.chain2, gemmi.SeqId(b.auth_seq2, b.icode2 or " "), b.resname2, b.atom2)
         conn.reported_distance = b.distance
         clone.connections.append(conn)
     return clone
+
+
+def _mark_missing_b(st: gemmi.Structure, doc: gemmi.cif.Document, data: bytes) -> bool:
+    """Keep raw B-field presence through chain merging, altloc selection and assembly copies.
+
+    Gemmi fills absent B values with 20 (or 0 for padded PDB blanks). Only for
+    incomplete inputs, parse a mask with the same reader so atom IDs, order and
+    repeated serials across models need no assumptions. Leave the original B's intact.
+    """
+    if st.input_format == gemmi.CoorFormat.Mmcif:
+        col = doc[0].find_values("_atom_site.B_iso_or_equiv")
+        if not col:
+            for cra in st[0].all():
+                cra.atom.flag = "?"
+            return True
+        missing = [i for i, value in enumerate(col) if not math.isfinite(gemmi.cif.as_number(value))]
+        if not missing:
+            return False
+        for i in missing:
+            col[i] = "nan"
+        mask = gemmi.make_structure_from_block(doc[0])
+    elif st.input_format == gemmi.CoorFormat.Pdb:
+        lines = (gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data).splitlines()
+        changed = False
+        for i, line in enumerate(lines):
+            if line.startswith((b"ATOM  ", b"HETATM")) and line[60:66].strip() in (b"", b"?", b"."):
+                lines[i] = line[:60].ljust(60) + b"   nan" + line[66:]
+                changed = True
+        if not changed:
+            return False
+        mask = gemmi.read_pdb_string(b"\n".join(lines))
+    else:
+        return False
+    mask.merge_chain_parts()
+    for original, marked in zip(st[0].all(), mask[0].all(), strict=True):
+        if not math.isfinite(marked.atom.b_iso):
+            original.atom.flag = "?"
+    return True
+
+
+def _write_display_cif(st: gemmi.Structure, path: Path) -> None:
+    doc = st.make_mmcif_document()
+    col = doc.sole_block().find_values("_atom_site.B_iso_or_equiv")
+    for i, cra in enumerate(st[0].all()):
+        if cra.atom.flag == "?":
+            col[i] = "?"
+    doc.write_file(str(path))
+
+
+def _uses_100_scale(residues: list[ResidueRecord]) -> bool:
+    return any(r.is_polymer and r.b_factor_mean is not None and r.b_factor_mean > 1.5 for r in residues)
+
+
+@dataclass
+class _GeomCacheEntry:
+    """Path-independent parsed geometry cached by `(sha256, assembly_mode, name_hint)`.
+
+    Sidecar confidence metrics, PAE matrices, and path-derived metadata are intentionally excluded
+    so two identical-byte structures at different paths never bleed confidence sidecars and in-place
+    edits to sibling `*_confidence.json` files take effect immediately on the next `load()`.
+    """
+
+    base_complex: CanonicalComplex
+    raw_struct_title: str | None
+    raw_exptl: str
+    has_ma_qa: bool
+    observed_complex: CanonicalComplex | None = None
 
 
 class StructureStore:
@@ -590,7 +700,7 @@ class StructureStore:
         self.cache_dir = cache_dir or (Path.home() / ".figmol" / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.offline = bool(offline) if offline is not None else (os.environ.get("FIGMOL_OFFLINE", "0") == "1")
-        self._mem: OrderedDict[str, CanonicalComplex] = OrderedDict()
+        self._mem: OrderedDict[str, _GeomCacheEntry] = OrderedDict()
         self._max_mem = 8
 
     def resolve_source(self, path_or_id: str) -> Path:
@@ -649,24 +759,83 @@ class StructureStore:
             return cached
         raise FileNotFoundError(f"Structure not found locally and not a recognized PDB/AF ID: {path_or_id}")
 
+    def _attach_path_sidecar_metadata(self, entry: _GeomCacheEntry, path: Path) -> CanonicalComplex:
+        """Bind path-specific title, classification, and freshly read sidecar confidence/PAE onto cached geometry."""
+        from figmol.science.metrics import compute_ipsae_and_pdockq2
+
+        title = entry.raw_struct_title if entry.raw_struct_title is not None else path.stem
+        conf_metrics, pae_matrix = _detect_sidecar_confidence(path)
+        pae_val = validate_pae_matrix(pae_matrix)
+
+        # Strict experimental vs predicted classification (never misclassify unannotated crystals by B-factor alone!)
+        has_pred_keywords = any(
+            k in title.lower() or k in path.name.lower()
+            for k in ("alphafold", "boltz", "protenix", "af3", "openfold", "predicted", "_pred")
+        )
+        explicit_predicted = bool(conf_metrics or pae_matrix is not None or entry.has_ma_qa or has_pred_keywords)
+        exptl = entry.raw_exptl
+        if explicit_predicted:
+            source_kind = "predicted"
+            plddt_detected = True
+            if not exptl or has_pred_keywords:
+                exptl = str(conf_metrics.get("model_name") or "AI structure prediction")
+        else:
+            source_kind = "experimental"
+            plddt_detected = False
+            if not exptl:
+                exptl = "Experimental / Unannotated"
+
+        cpx = replace(
+            entry.observed_complex if explicit_predicted and entry.observed_complex else entry.base_complex,
+            source_path=path,
+            default_receptor_chains=list(entry.base_complex.default_receptor_chains),
+            default_partner_chains=list(entry.base_complex.default_partner_chains),
+            title=title,
+            source_kind=source_kind,
+            experimental_method=exptl,
+            plddt_detected=plddt_detected,
+            confidence_metrics=dict(conf_metrics),
+            pae_matrix=pae_matrix if pae_val.get("valid") else None,
+            pae_validation=pae_val,
+        )
+        # Auto-compute Dunbrack 2025 ipSAE, LIS, and pDockQ2 directly from valid PAE matrix!
+        if cpx.pae_matrix is not None:
+            computed = compute_ipsae_and_pdockq2(cpx)
+            if computed:
+                cpx.confidence_metrics.setdefault("ipsae", computed["ipsae"])
+                cpx.confidence_metrics["ipsae_computed"] = computed["ipsae"]
+                cpx.confidence_metrics["lis"] = computed["lis"]
+                if "pdockq2" in computed:
+                    cpx.confidence_metrics["pdockq2"] = computed["pdockq2"]
+        return cpx
+
     def load(self, path_or_id: str, assembly_mode: str = "asu") -> CanonicalComplex:
         mode_norm = "bioassembly" if str(assembly_mode).strip().lower() in ("bioassembly", "bio", "assembly", "1") else "asu"
         path = self.resolve_source(path_or_id)
         data = path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
-        cache_key = f"{sha}:{mode_norm}"
+        name_hint = any(k in path.stem.lower() for k in ("nanobody", "sybody", "vhh"))
+        cache_key = f"{sha}:{mode_norm}:{int(name_hint)}"
         if cache_key in self._mem:
             self._mem.move_to_end(cache_key)
-            return self._mem[cache_key]
+            return self._attach_path_sidecar_metadata(self._mem[cache_key], path)
 
-        st = gemmi.read_structure(str(path))
+        doc = gemmi.cif.Document()
+        st = gemmi.read_structure(str(path), save_doc=doc)
+        if st.input_format == gemmi.CoorFormat.Pdb:
+            # Gemmi derives the PDB block name from the filename. The served CIF is shared by SHA.
+            st.name = sha[:16]
         if len(st) == 0:
             raise ValueError(f"Structure '{path.name}' contains zero atomic models.")
+        has_ma_qa = bool(len(doc) and len(doc[0].find_loop("_ma_qa_metric_local.metric_value")))
+        missing_b = _mark_missing_b(st, doc, data)
         model_count = len(st)
         # Trim multi-model NMR ensembles to Model 1 for deterministic display & 20x lower RAM/serve size
         while len(st) > 1:
             del st[1]
         st.setup_entities()
+        if st.input_format == gemmi.CoorFormat.Pdb:
+            _ensure_blank_chain_entity(st)
 
         # Inspect crystallographic Biological Assembly 1 metadata before optional expansion
         has_bioassembly = False
@@ -724,26 +893,15 @@ class StructureStore:
 
         model = st[0]
 
-        title = st.info["_struct.title"] if "_struct.title" in st.info else path.stem  # noqa: SIM401
-        exptl = st.info["_exptl.method"] if "_exptl.method" in st.info else ""  # noqa: SIM401
-        conf_metrics, pae_matrix = _detect_sidecar_confidence(path)
-        pae_val = validate_pae_matrix(pae_matrix)
-
-        # Check explicit mmCIF ModelCIF QA metric presence (gemmi find_loop returns empty Column when absent!)
-        has_ma_qa = False
-        try:
-            doc = gemmi.cif.read_file(str(path))
-            blk = doc.sole_block()
-            col = blk.find_loop("_ma_qa_metric_local.metric_value")
-            has_ma_qa = len(col) > 0
-        except Exception:
-            has_ma_qa = False
+        raw_struct_title: str | None = st.info["_struct.title"] if "_struct.title" in st.info else None  # noqa: SIM401
+        title = raw_struct_title if raw_struct_title is not None else path.stem
+        raw_exptl = st.info["_exptl.method"] if "_exptl.method" in st.info else ""  # noqa: SIM401
 
         residues: list[ResidueRecord] = []
+        observed_residues: list[ResidueRecord] = []
         label_map: dict[tuple[str, int, str], int] = {}
         chirality_warnings: list[str] = []
         glycosylation_sequons: list[dict[str, Any]] = []
-        bfactors_all: list[float] = []
 
         for ch in model:
             poly = list(ch.get_polymer())
@@ -778,8 +936,6 @@ class StructureStore:
                 ca_coord = [round(ca.pos.x, 3), round(ca.pos.y, 3), round(ca.pos.z, 3)] if ca else None
                 bfs = [a.b_iso for a in prim_atoms]
                 bf_mean = float(np.mean(bfs)) if bfs else 0.0
-                if is_poly:
-                    bfactors_all.append(bf_mean)
                 lbl_seq = label_map.get((ch.name, r.seqid.num, ic), r.label_seq or r.seqid.num)
                 chir = _check_chirality(r) if (is_poly and r.name not in NUCLEIC_RESNAMES) else "unknown"
                 if is_poly and r.name in STANDARD_AA and chir == "D":
@@ -800,6 +956,12 @@ class StructureStore:
                         chirality=chir,
                     )
                 )
+                if missing_b:
+                    values = [a.b_iso for a in prim_atoms if a.flag != "?"]
+                    record = residues[-1]
+                    if len(values) != len(prim_atoms):
+                        record = replace(record, b_factor_mean=float(np.mean(values)) if values else None)
+                    observed_residues.append(record)
 
         # Parse existing covalent/disulfide connections
         covalent_bonds: list[CovalentBondRecord] = []
@@ -843,6 +1005,8 @@ class StructureStore:
                     distance=dist,
                     repaired=False,
                     confidence="annotated",
+                    icode1=ic1,
+                    icode2=ic2,
                 )
             )
 
@@ -856,10 +1020,10 @@ class StructureStore:
         repaired_all = repaired_cyclic + repaired_warheads
         if repaired_all:
             repaired_st = _inject_repaired_connections(st, repaired_all)
-            repaired_st.make_mmcif_document().write_file(str(served_cif))
+            _write_display_cif(repaired_st, served_cif)
             st_for_use = repaired_st
         elif active_assembly_mode == "bioassembly" or path.suffix.lower() not in {".cif", ".mmcif"} or model_count > 1:
-            st.make_mmcif_document().write_file(str(served_cif))
+            _write_display_cif(st, served_cif)
             st_for_use = st
         else:
             if not served_cif.exists():
@@ -868,11 +1032,12 @@ class StructureStore:
 
         # Build chain summaries (with CDR annotation & compact 1D sequence strip entries)
         from figmol.science.ccd_chemistry import extract_embedded_chem_comp_bonds
-        from figmol.science.metrics import compute_ipsae_and_pdockq2, detect_antibody_cdrs
+        from figmol.science.metrics import detect_antibody_cdrs
 
         embedded_ccd = extract_embedded_chem_comp_bonds(path)
 
         chains: list[ChainSummary] = []
+        observed_chains: list[ChainSummary] = []
         chain_poly_coords: dict[str, np.ndarray] = {}
         lig_coords_map: dict[tuple[str, str, int, str], np.ndarray] = {}
         for ch in model:
@@ -939,6 +1104,8 @@ class StructureStore:
 
             # Collect polymer heavy-atom coordinates once for both mean B-factor, sequence strip, and proximity matrix
             ch_bfs: list[float] = []
+            observed_bfs: list[float] = []
+            observed_seq = []
             poly_pts: list[list[float]] = []
             seq_res_entries = []
             for r in poly:
@@ -958,6 +1125,12 @@ class StructureStore:
                         "bfactor": round(bf, 1),
                     }
                 )
+                if missing_b:
+                    values = [a.b_iso for a in pa if a.flag != "?"]
+                    observed_bfs.extend(values)
+                    observed_seq.append({
+                        **seq_res_entries[-1], "bfactor": round(float(np.mean(values)), 1) if values else None,
+                    })
             if poly_pts:
                 chain_poly_coords[ch.name] = np.array(poly_pts, dtype=float)
             chains.append(
@@ -974,8 +1147,8 @@ class StructureStore:
                     is_cyclic=is_cyclic,
                     cyclic_bonds=[
                         {
-                            "res1": f"{b.resname1}{b.auth_seq1}.{b.atom1}",
-                            "res2": f"{b.resname2}{b.auth_seq2}.{b.atom2}",
+                            "res1": f"{b.resname1}{b.auth_seq1}{b.icode1}.{b.atom1}",
+                            "res2": f"{b.resname2}{b.auth_seq2}{b.icode2}.{b.atom2}",
                             "type": b.bond_type,
                             "distance": round(b.distance, 2),
                             "repaired": b.repaired,
@@ -989,24 +1162,12 @@ class StructureStore:
                     sequence_residues=seq_res_entries,
                 )
             )
-
-        # Strict experimental vs predicted classification (never misclassify unannotated crystals by B-factor alone!)
-        has_pred_keywords = any(
-            k in title.lower() or k in path.name.lower()
-            for k in ("alphafold", "boltz", "protenix", "af3", "openfold", "predicted", "_pred")
-        )
-        explicit_predicted = bool(conf_metrics or pae_matrix is not None or has_ma_qa or has_pred_keywords)
-        if explicit_predicted:
-            source_kind = "predicted"
-            plddt_detected = True
-            if not exptl or has_pred_keywords:
-                exptl = str(conf_metrics.get("model_name") or "AI structure prediction")
-        else:
-            source_kind = "experimental"
-            plddt_detected = False
-            if not exptl:
-                exptl = "Experimental / Unannotated"
-        plddt_scale_100 = bool(bfactors_all and max(bfactors_all) > 1.5)
+            if missing_b:
+                observed_chains.append(replace(
+                    chains[-1],
+                    mean_bfactor=float(np.mean(observed_bfs)) if observed_bfs else None,
+                    sequence_residues=observed_seq,
+                ))
 
         # Proximity-verified smart biological default receptor & partner selection (Fab H+L, PROTAC, DNA/RNA, PPI, Peptide)
         poly_chains = [c for c in chains if c.polymer_length > 0]
@@ -1196,13 +1357,13 @@ class StructureStore:
         default_receptor = default_receptor_chains[0] if default_receptor_chains else None
         default_partner_chain = default_partner_chains[0] if default_partner_chains else None
 
-        cpx = CanonicalComplex(
+        base_cpx = CanonicalComplex(
             sha256=sha,
-            source_path=path,
+            source_path=served_cif,
             served_cif_path=served_cif,
-            title=title,
-            source_kind=source_kind,
-            experimental_method=exptl,
+            title=raw_struct_title or st.name,
+            source_kind="experimental",
+            experimental_method=raw_exptl,
             chains=chains,
             residues=residues,
             covalent_bonds=all_covalent,
@@ -1222,26 +1383,32 @@ class StructureStore:
             bioassembly_chain_count=bioassembly_chain_count,
             active_assembly_mode=active_assembly_mode,
             partner_kind=partner_kind,
-            plddt_detected=plddt_detected,
-            plddt_scale_100=plddt_scale_100,
-            confidence_metrics=conf_metrics,
-            pae_matrix=pae_matrix if pae_val.get("valid") else None,
-            pae_validation=pae_val,
+            plddt_detected=False,
+            plddt_scale_100=_uses_100_scale(residues),
+            confidence_metrics={},
+            pae_matrix=None,
+            pae_validation={"valid": False, "reason": "absent"},
             embedded_ccd_bonds=embedded_ccd,
             _gemmi_structure=st_for_use,
         )
-        # Auto-compute Dunbrack 2025 ipSAE, LIS, and pDockQ2 directly from valid PAE matrix!
-        if cpx.pae_matrix is not None:
-            computed = compute_ipsae_and_pdockq2(cpx)
-            if computed:
-                cpx.confidence_metrics.setdefault("ipsae", computed["ipsae"])
-                cpx.confidence_metrics["ipsae_computed"] = computed["ipsae"]
-                cpx.confidence_metrics["lis"] = computed["lis"]
-                cpx.confidence_metrics["pdockq2"] = computed["pdockq2"]
-        self._mem[cache_key] = cpx
+        entry = _GeomCacheEntry(
+            base_complex=base_cpx,
+            raw_struct_title=raw_struct_title,
+            raw_exptl=raw_exptl,
+            has_ma_qa=has_ma_qa,
+        )
+        if missing_b:
+            # Same bytes may be reopened with or without a prediction sidecar.
+            # Keep experimental summaries intact and rebuild both indexes for the observed subset.
+            entry.observed_complex = replace(
+                base_cpx, residues=observed_residues, chains=observed_chains,
+                plddt_scale_100=_uses_100_scale(observed_residues),
+                _residue_index={}, _residue_index_no_icode={},
+            )
+        self._mem[cache_key] = entry
         while len(self._mem) > self._max_mem:
             self._mem.popitem(last=False)
-        return cpx
+        return self._attach_path_sidecar_metadata(entry, path)
 
     def superpose_onto_primary(
         self,
@@ -1288,7 +1455,7 @@ class StructureStore:
 
         out_key = hashlib.sha256(f"{primary.sha256}:{mobile.sha256}:{rc.name}:{mc.name}".encode()).hexdigest()[:16]
         aligned_cif = self.cache_dir / f"aligned_{out_key}.cif"
-        st_mob.make_mmcif_document().write_file(str(aligned_cif))
+        _write_display_cif(st_mob, aligned_cif)
 
         # Standardized vdW overlap clash criterion: overlap = (vdw_i + vdw_j - d) > 0.4 Å (MolProbity / ChimeraX standard)
         ref_partner_chains = [ch for ch in st_ref[0] if ch.name != rc.name and len(ch.get_polymer()) > 0]

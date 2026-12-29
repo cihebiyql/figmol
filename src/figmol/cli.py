@@ -82,6 +82,8 @@ def render(
     escape_hatches: bool = typer.Option(False, "--escape-hatches", help="Also emit PyMOL (.pml) and ChimeraX (.cxc) scripts"),
     html: bool = typer.Option(False, "--html", help="Also emit a single-file offline interactive HTML share page"),
     pptx: bool = typer.Option(False, "--pptx", help="Also emit an editable native PowerPoint (.pptx) presentation deck"),
+    pdf: bool = typer.Option(False, "--pdf", help="Also emit an exact physical-size native vector Publication PDF (.pdf)"),
+    pdf_sheet: bool = typer.Option(False, "--pdf-sheet", help="Also emit a 2+-page A4 Manuscript Figure & Table S1 Review Sheet PDF"),
 ) -> None:
     """Headlessly render a publication figure bundle (composite PNG + transparent 3D PNG + editable SVG + YAML + Methods)."""
     if offline:
@@ -109,7 +111,12 @@ def render(
     renderer = HeadlessRenderer(engine)
     try:
         res = renderer.render_figure_bundle(
-            out_dir=out_dir, stem=stem, dpi_override=effective_dpi, include_escape_hatches=escape_hatches
+            out_dir=out_dir,
+            stem=stem,
+            dpi_override=effective_dpi,
+            include_escape_hatches=escape_hatches,
+            include_pdf=pdf,
+            include_sheet_pdf=pdf_sheet,
         )
     finally:
         renderer.close()
@@ -118,6 +125,10 @@ def render(
     console.print(f"  Composite PNG : {res['composite_png']}")
     console.print(f"  3D Layer PNG  : {res['transparent_3d_png']}")
     console.print(f"  Editable SVG  : {res['annotations_svg']}")
+    if res.get("publication_pdf"):
+        console.print(f"  Vector PDF    : {res['publication_pdf']}")
+    if res.get("manuscript_sheet_pdf"):
+        console.print(f"  A4 Sheet PDF  : {res['manuscript_sheet_pdf']}")
     console.print(f"  Recipe YAML   : {res['recipe_yaml']}")
     console.print(f"  Methods Text  : {res['methods_txt']}")
     if html:
@@ -138,39 +149,126 @@ def triage(
     anchors: str | None = typer.Option(None, "--anchors", help="Comma-separated hotspot residue labels (e.g. Tyr56,Met769)"),
     max_files: int = typer.Option(200, "--max-files", help="Max structures to scan"),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories recursively"),
+    affinity_threshold_nm: float | None = typer.Option(
+        None,
+        "--affinity-threshold-nm",
+        help="Override the declared Kd/Ki potency line for this project or batch (default 100 nM, recorded as threshold_source=user)",
+    ),
+    ec50_criterion: str | None = typer.Option(
+        None,
+        "--ec50-criterion",
+        help=(
+            "Declare a SCOPED EC50 criterion as JSON, e.g. "
+            '\'{"value_nm": 50, "readout": "cAMP accumulation", "cell_system": "HEK293-GPCR"}\'. '
+            "No default exists; a bare number is rejected, because a criterion only means something "
+            "together with the readout and cell system it was set for."
+        ),
+    ),
+    ambiguous_band_factor: float | None = typer.Option(
+        None,
+        "--ambiguous-band-factor",
+        help="Soft-zone width for the ambiguous band (default 10x; 3x is the defensible floor if you want to be more decisive)",
+    ),
 ) -> None:
     """Batch-triage a folder of predicted/experimental complexes by ipSAE, pDockQ2, ΔSASA, clashes & IFP heatmap."""
-    from figmol.science.batch_triage import export_triage_csv, triage_folder
+    from figmol.science.batch_triage import (
+        _concordance_scope_note,
+        export_triage_csv,
+        export_triage_policy_sidecar,
+        format_concordance_pct,
+        triage_folder,
+    )
 
     anchor_list = [x.strip() for x in anchors.split(",")] if anchors else None
-    res = triage_folder(folder, anchor_residues=anchor_list, max_files=max_files, recursive=recursive)
+    # Surface a rejected policy override as a clean CLI error, not a traceback. The failure itself
+    # must stay loud: silently falling back to the default would report `source="default"` for a
+    # value the user did in fact supply.
+    try:
+        criterion = json.loads(ec50_criterion) if ec50_criterion else None
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"--ec50-criterion must be valid JSON: {exc}") from exc
+    try:
+        res = triage_folder(
+            folder,
+            anchor_residues=anchor_list,
+            max_files=max_files,
+            recursive=recursive,
+            affinity_threshold_nm=affinity_threshold_nm,
+            ec50_criterion=criterion,
+            ambiguous_band_factor=ambiguous_band_factor,
+        )
+    except (ValueError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
     tbl = Table(title=f"FigMOL Batch Pose Triage ({res['succeeded_count']}/{res['scanned_count']})")
     tbl.add_column("#", justify="right", style="cyan bold")
     tbl.add_column("Candidate")
     tbl.add_column("Score", justify="right")
+    tbl.add_column("Pareto", justify="center", no_wrap=True)
     tbl.add_column("ipSAE", justify="right")
     tbl.add_column("ΔSASA (Å²)", justify="right")
     tbl.add_column("HB/SB/π", justify="center")
     tbl.add_column("Clashes", justify="right")
     for row in res["candidates"][:25]:
         ipsae_s = f"{row['ipsae']:.2f}" if row["ipsae"] is not None else "—"
+        pareto = "Yes" if row["is_pareto_optimal"] else "—"
+        if row["pareto_excluded_reason"] == "assay_qc_fail":
+            pareto = "[red]QC FAIL[/red]"
+        elif row["pareto_excluded_reason"] == "assay_qc_unrecognized":
+            pareto = "[yellow]QC UNREC[/yellow]"
         tbl.add_row(
             str(row["rank"]),
             row["name"][:24],
             f"{row['composite_score']:.3f}",
+            pareto,
             ipsae_s,
             f"{row['buried_area_a2']:.0f}",
             f"{row['hbonds']}/{row['salt_bridges']}/{row['pi_stacking']}",
             str(row["steric_clashes"]),
         )
     console.print(tbl)
+    wet_summary = res.get("wet_assessment_summary") or {}
+    if wet_summary:
+        head = wet_summary["headline_concordance"]
+        if head["n"]:
+            pct = format_concordance_pct(head["rate"], concordant=head["concordant"], n=head["n"])
+            console.print(f"Dry-Wet headline ({head['dry_evidence_type']}, direct): {pct} (n={head['n']})")
+        elif wet_summary["concordance_rate_direct"]["n"] == 0:
+            console.print("Dry-Wet Concordance (direct): n/a (n=0). No single headline concordance rate.")
+        else:
+            console.print("Direct strata are tied. No single headline concordance rate.")
+    if wet_summary.get("concordance_denominator", 0) > 0:
+        by_dry = wet_summary.get("by_dry_evidence_type") or {}
+        strata_parts = []
+        for dtype, entry in by_dry.items():
+            d_r = entry["direct"]
+            i_r = entry["including_derived"]
+            d_pct = format_concordance_pct(d_r["rate"], concordant=d_r["concordant"], n=d_r["n"])
+            i_pct = format_concordance_pct(i_r["rate"], concordant=i_r["concordant"], n=i_r["n"])
+            flags = entry["assumed_competitive_counts"]
+            strata_parts.append(
+                f"{dtype}: direct {d_pct} (n={d_r['n']}), incl. derived {i_pct} (n={i_r['n']}) "
+                f"(assumed competitive: direct {flags['direct']}, incl. derived {flags['including_derived']})"
+            )
+        if wet_summary.get("dry_evidence_homogeneous", True):
+            console.print(f"[cyan]Dry-Wet Concordance (homogeneous):[/cyan] {'; '.join(strata_parts)}")
+        else:
+            console.print(
+                f"[yellow]Dry-Wet Concordance (mixed dry sources, do not pool):[/yellow] {'; '.join(strata_parts)}"
+            )
+    if wet_summary:
+        console.print(_concordance_scope_note(wet_summary))
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         csv_p = out_dir / "triage_summary.csv"
         svg_p = out_dir / "ifp_heatmap.svg"
+        pol_p = out_dir / "triage_summary.policy.json"
         csv_p.write_text(export_triage_csv(res), encoding="utf-8", newline="\n")
         svg_p.write_text(res["ifp_heatmap_svg"], encoding="utf-8", newline="\n")
+        # Batch-level provenance that cannot live in a CSV row: the policy and the two concordance
+        # denominators. Without it nobody plotting from the CSV can state which line they used.
+        pol_p.write_text(export_triage_policy_sidecar(res), encoding="utf-8", newline="\n")
         console.print(f"[green]Exported CSV:[/green] {csv_p}")
+        console.print(f"[green]Exported policy sidecar:[/green] {pol_p}")
         console.print(f"[green]Exported IFP Heatmap SVG:[/green] {svg_p}")
 
 

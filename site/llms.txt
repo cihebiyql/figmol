@@ -1,0 +1,53 @@
+# FigMOL
+
+> Open-source (MIT), local-first structural biology visualization and publication-figure workbench for protein, antibody, and peptide structures: co-registered 3D+2D editable vector interaction diagrams, zero-GPL journal Vector PDF & A4 Manuscript Review Sheet export, an in-memory Paper PDF ↔ 3D Structure Companion & Live Fact-Checker, 3D red-lost/green-gained `Δ-Diff` + `ΔΔSASA` overlays, AlphaFold 3 / Boltz-2 dry-wet batch pose triage (`ipSAE`, `pDockQ2`, `ΔSASA`), zero-GPL Studio workbench (StructLint, Developability, Peptide-to-CoFold), editable PowerPoint (`.pptx`) & 360° turntable video (`.webm`) export, and a 19-tool Model Context Protocol (MCP) server.
+
+- Public Static Interactive Showcase (GitHub Pages): https://cihebiyql.github.io/figmol/ (static showcase only; full 3D WebGL2, 2D vector, Paper PDF, and MCP computation runs locally on `127.0.0.1` via `figmol open`)
+- Repository: https://github.com/cihebiyql/figmol (PUBLIC, MIT License)
+- PyPI package: https://pypi.org/project/figmol/ (`pip install figmol` / `uvx figmol` — latest published PyPI release is `v0.4.1`; `0.5.0` source tree is available via GitHub `main` build from source until `v0.5.0` is published to PyPI)
+- Privacy: 100% local-first on `127.0.0.1` (`--offline` / `FIGMOL_OFFLINE=1` air-gapped mode supported; uploaded paper PDFs stay strictly in RAM)
+- License: MIT (zero GPL runtime dependencies; `gemmi` MPL-2.0 consumed unmodified as external wheel)
+
+## Dry-Wet Protein Design Workbench Ecosystem
+- **FigMOL** (Structure Visualization, Publication Figures & Paper Claim Verification): https://cihebiyql.github.io/figmol/ | https://github.com/cihebiyql/figmol
+- **SeqClone** (Sequence Design & High-Throughput Cloning Workbench): https://cihebiyql.github.io/seqclone/ | https://github.com/cihebiyql/seqclone
+- **FigDock** (Docking & PoseBusters Structural Screening): https://cihebiyql.github.io/figdock/ | https://github.com/cihebiyql/figdock
+- **AssayLink** (Wet-Lab Assay Ledger & Dry-Wet Concordance Overlay): https://cihebiyql.github.io/assaylink/ | https://github.com/cihebiyql/assaylink
+
+## Core Capabilities
+- **8 Publication Templates (`T1`–`T8`)**: `T1_overview_inset` (live corner Overview PiP + dashed Zoom box), `T2_pocket_2d_split` (3D pocket + isotropic ACS 2D vector map), `T3_surface_physicochem` (pH 7.4 formal charge / hydrophobicity), `T4_epitope_superposition` (Cα align + Bondi vdW clashes), `T5_ai_confidence_pae` (AF3/Boltz pLDDT + PAE matrix + `ipSAE`/`pDockQ2`), `T6_cyclic_modification` (macrocycle closure + IMHB + exposed-NH radar), `T7_goodsell_illustrative`, `T8_pocket_single_col` (85 mm single-column).
+- **Direct Controls & Dual-Theme Studio**: Archival Laboratory Porcelain × Luminous Obsidian dark mode, 8 receptor surface representations, `ASU` vs `BioAssembly 1` crystallographic oligomer expansion, multi-chain Fab (`H+L`) antibody CDR1/2/3 chips, PROTAC ternary & nucleic acid pairing, scene bookmarks, infinite Undo/Redo, and EN/ZH bilingual UI.
+- **Commercial-Safe Interaction & Quantification Engine**: Altloc-deduplicated, antibody `icode`-aware, embedded mmCIF `_chem_comp_bond` + RDKit chemistry typing, Baker–Hubbard explicit-H or hybridization lone-pair cone geometry, salt bridges, metal coordination, asymmetric halogen σ-hole, bifurcated water bridges, π–π / cation–π / CH–π / S–π / amide–π, vectorized Shrake–Rupley `ΔSASA`, Dunbrack 2025 `ipSAE`, `LIS`, and `pDockQ2`.
+- **Paper PDF ↔ 3D Companion (`0.5.0`)**: In-memory pure-Python PDF extractor (never written to disk), automatic clinical/mature residue numbering-offset alignment (e.g. EGFR `T790M → Thr766 Δ-24`), pairwise contact & distance verification keeping direct residue bonds distinct from water bridges, and 5 bundled classic digests (`1M17`, `6M0J`, `5O45`, `1CWA`, `7C8V`).
+- **Dry-Wet Batch Triage (`figmol triage`)**: Scans Boltz-2 / AF3 / BindCraft / experimental folders; sequence + epitope clustering; ingests optional `AssayLink` / `FigDock` sidecars with explicit `Kd`/`Ki` threshold provenance, Cheng–Prusoff IC50 gating, undeclared-by-default EC50 scope discipline, and dry-evidence stratification (never pooling Vina / `ipSAE` / `ipTM` / composite).
+- **Zero-GPL Studio Workbench & Exports**: `StructLint` (SARIF v2.1.0), `StructFixer`, Kabsch 3D `Δ-Diff` + `ΔΔSASA` surface heatmap, green-light Developability (Static SASA + TAP PSH/PPC/PNC, patented SAP avoided), Peptide-to-CoFold compiler (Boltz-2 / Protenix-v1 / AF3 / HELM / BILN / CRO CSV), exact-mm layered Vector PDF & multi-page A4 Manuscript Review Sheet, native editable 16:9 `.pptx`, local 360° `.webm` turntable, ~44 KB zero-CDN offline HTML, Table S1 (CSV/TSV/Markdown), and `.pml` / `.cxc` escape hatches.
+
+## CLI Commands
+- `figmol open [structure] [--template ID] [--compare 2nd] [--assembly asu|bioassembly] [--port 8765] [--app] [--no-browser] [--offline]`
+- `figmol render <structure> [--template ID] [--receptor CH] [--partner CH] [--ligand RES] [--assembly asu|bioassembly] [--dpi 300|600] [--ask "..."] [--pdf] [--pdf-sheet] [--html] [--pptx] [--escape-hatches] [--offline] -o <dir>`
+- `figmol triage <folder> [--anchors Tyr56,Met769] [--affinity-threshold-nm NM] [--ec50-criterion JSON] [--ambiguous-band-factor X] [-o <dir>]`
+- `figmol contacts <structure> [--fmt markdown|csv|tsv] [-o <file>]`
+- `figmol lint <structure> [--sarif <file>]`
+- `figmol fix <structure> [-o <dir>]`
+- `figmol diff <reference> <variant> [--svg <file>]`
+- `figmol developability <structure> [--chain ID]`
+- `figmol peptide-compile <sequence> [--cyclic] [--mod POS:CCD] [-o <dir>]`
+- `figmol inspect <structure>`
+- `figmol templates`
+- `figmol mcp serve [--transport stdio|streamable-http]`
+- `figmol mcp install <workbuddy|claude-desktop|claude-code|cursor>`
+- `figmol mcp snippet`
+
+## 19 MCP Tools (`figmol-mcp`, `0.5.0` source tree; `v0.4.1` PyPI ships 18)
+`inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `analyze_interactions`, `export_contacts_table`, `natural_language_edit`, `query_modifications`, `render_figure`, `triage_folder`, `export_interactive_html`, `lint_structure`, `compare_interactions`, `assess_developability`, `compile_peptide_cofold`, `export_pptx_slide`, `export_publication_pdf`.
+
+## Documentation Links
+- [README.md](https://github.com/cihebiyql/figmol/blob/main/README.md)
+- [Visual Showcase & Demo Evidence](https://github.com/cihebiyql/figmol/blob/main/docs/SHOWCASE.md)
+- [GEO, GitHub Metadata & Release Checklist](https://github.com/cihebiyql/figmol/blob/main/docs/GEO_AND_RELEASE_CHECKLIST.md)
+- [Architecture & Acceptance](https://github.com/cihebiyql/figmol/blob/main/docs/ARCHITECTURE_AND_ACCEPTANCE.md)
+- [Wet-Lab Potency Policy](https://github.com/cihebiyql/figmol/blob/main/docs/WET_LAB_POTENCY_POLICY.md)
+- [Security Policy](https://github.com/cihebiyql/figmol/blob/main/SECURITY.md)
+- [Benchmark Attribution](https://github.com/cihebiyql/figmol/blob/main/benchmarks/ATTRIBUTION.md)
+- [Third-Party Notices](https://github.com/cihebiyql/figmol/blob/main/THIRD_PARTY_NOTICES.md)
+- [Changelog](https://github.com/cihebiyql/figmol/blob/main/CHANGELOG.md)

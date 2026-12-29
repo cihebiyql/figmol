@@ -20,6 +20,11 @@ from figmol.spec.models import PLDDT_BANDS, CameraPose, FigureSpec
 _RES_TOKEN_RE = re.compile(r"^([A-Za-z0-9]+):(-?\d+)([A-Za-z]?)(?:-(-?\d+)([A-Za-z]?))?$")
 
 
+def _bridge_atom_label(numbering: str, resname: str, auth_seq: int, icode: str, label_seq: int, atom: str) -> str:
+    number = f"{auth_seq}{icode}" if numbering == "auth" else str(label_seq)
+    return f"{resname}{number}.{atom}"
+
+
 def _res_sel(chain: str, auth_seq: int, icode: str = "") -> dict[str, Any]:
     d: dict[str, Any] = {"auth_asym_id": chain, "auth_seq_id": int(auth_seq)}
     ic = icode.strip()
@@ -65,15 +70,20 @@ def _plddt_color_nodes(cpx: CanonicalComplex, chains: list[str] | None = None) -
     """Build exact 4-band AF3/Boltz-2 pLDDT color selector arrays (never inverted!)."""
     buckets: dict[str, list[dict[str, Any]]] = {color: [] for _, _, color, _ in PLDDT_BANDS}
     scale = 1.0 if cpx.plddt_scale_100 else 100.0
+    inserted = {(r.chain_auth, r.auth_seq_id) for r in cpx.residues if r.icode}
     for r in cpx.residues:
-        if not r.is_polymer:
+        if not r.is_polymer or r.b_factor_mean is None:
             continue
         if chains is not None and r.chain_auth not in chains:
             continue
         val = r.b_factor_mean * scale
         for lo, hi, color, _ in PLDDT_BANDS:
             if lo <= val < hi:
-                buckets[color].append(_res_sel(r.chain_auth, r.auth_seq_id, r.icode))
+                sel = _res_sel(r.chain_auth, r.auth_seq_id, r.icode)
+                if not r.icode and (r.chain_auth, r.auth_seq_id) in inserted:
+                    # Omitting this field also matches the inserted residue, which may have no score.
+                    sel["pdbx_PDB_ins_code"] = ""
+                buckets[color].append(sel)
                 break
     nodes: list[dict[str, Any]] = [{"kind": "color", "params": {"color": "#CBD5E1"}}]
     for _, _, color, _ in PLDDT_BANDS:
@@ -179,7 +189,7 @@ def _bfactor_color_nodes(cpx: CanonicalComplex, chains: list[str]) -> list[dict[
         return _plddt_color_nodes(cpx, chains)
 
     ch_set = set(chains)
-    values = [r.b_factor_mean for r in cpx.residues if r.is_polymer and r.chain_auth in ch_set]
+    values = [r.b_factor_mean for r in cpx.residues if r.is_polymer and r.chain_auth in ch_set and r.b_factor_mean is not None]
     if not values:
         return [{"kind": "color", "params": {"color": "#E2E8F0"}}]
     lo, hi = min(values), max(values)
@@ -187,7 +197,7 @@ def _bfactor_color_nodes(cpx: CanonicalComplex, chains: list[str]) -> list[dict[
     buckets: dict[str, list[dict[str, Any]]] = {c: [] for c in BFACTOR_BANDS}
     n = len(BFACTOR_BANDS)
     for r in cpx.residues:
-        if not r.is_polymer or r.chain_auth not in ch_set:
+        if not r.is_polymer or r.chain_auth not in ch_set or r.b_factor_mean is None:
             continue
         frac = 0.5 if span <= 1e-6 else (r.b_factor_mean - lo) / span
         idx = min(n - 1, max(0, int(frac * n)))
@@ -763,6 +773,12 @@ def compile_mvs(
                 continue
             col = type_to_color.get(c.kind, pal["hbond"])
             if c.kind == "CovalentBridge":
+                partner = _bridge_atom_label(
+                    spec.numbering, c.partner_resname, c.partner_auth_seq, c.partner_icode, c.partner_label_seq, c.partner_atom
+                )
+                receptor = _bridge_atom_label(
+                    spec.numbering, c.receptor_resname, c.receptor_auth_seq, c.receptor_icode, c.receptor_label_seq, c.receptor_atom
+                )
                 prim_children.append(
                     {
                         "kind": "primitive",
@@ -772,7 +788,7 @@ def compile_mvs(
                             "end": c.receptor_coord,
                             "radius": 0.14,
                             "color": col,
-                            "tooltip": f"Covalent Bridge: {c.partner_resname}{c.partner_auth_seq}.{c.partner_atom} — {c.receptor_resname}{c.receptor_auth_seq}.{c.receptor_atom} ({c.distance:.2f} Å)",
+                            "tooltip": f"Covalent Bridge: {partner} — {receptor} ({c.distance:.2f} Å)",
                         },
                     }
                 )
@@ -1015,10 +1031,12 @@ def generate_methods_snippet(
         )
 
     if cpx.repaired_cyclic_bonds:
-        rep_str = ", ".join(
-            f"{b.chain1}:{b.resname1}{b.auth_seq1}.{b.atom1}–{b.resname2}{b.auth_seq2}.{b.atom2} ({b.distance:.2f} Å)"
-            for b in cpx.repaired_cyclic_bonds
-        )
+        repairs = []
+        for b in cpx.repaired_cyclic_bonds:
+            left = _bridge_atom_label(spec.numbering, b.resname1, b.auth_seq1, b.icode1, b.label_seq1, b.atom1)
+            right = _bridge_atom_label(spec.numbering, b.resname2, b.auth_seq2, b.icode2, b.label_seq2, b.atom2)
+            repairs.append(f"{b.chain1}:{left}–{right} ({b.distance:.2f} Å)")
+        rep_str = ", ".join(repairs)
         parts.append(
             f"Missing covalent macrocycle closure record(s) absent from _struct_conn were geometrically restored in an internal display copy without modifying the source file: {rep_str}."
         )
