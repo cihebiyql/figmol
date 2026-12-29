@@ -578,21 +578,34 @@ _NEGATED_REPORT = (
     rf"\b(?:{_REPORT_FRAME}\s?{_DENIED_OBJECT}|{_REPORT_SLOT}no{_CONTACT_WORD}\b)"
     r"(?=\s+(?:between|with|from|to|involving)\b)"
 )
-_GLUED_ABSENT_LEAD = r"(?:(?:with|while|whereas|although|though|despite|the|an?|any)\s?)?"
+_NAMED_WATER_ID = r"(?:(?-i:(?:W(?:AT)?|Wat|HOH|H2O|OW?))[- ]?\d+|(?-i:(?:WAT|Wat|HOH))[- ]?(?-i:[A-Z]))"
+_GLUED_ABSENT_LEAD = (
+    r"(?:(?:with|while|whereas|although|though|despite)\s?)?"
+    r"(?:(?:the|an?|any|its|this|that)\s?)?"
+)
 _GLUED_ABSENT_MOD = (
     r"(?:(?:well[-\u2010-\u2015\u2212 ]?ordered|ordered|conserved|crystallographic|structural|bound"
     r"|bridging|interfacial|resolved|visible|detectable|bulk|free|discrete|additional"
     r"|nearby|adjacent|neighbou?ring|local|direct|polar|hinge|backbone|water[-\u2010-\u2015\u2212 ]?mediated)\s?){0,2}"
 )
 _GLUED_ABSENT_SUBJ = (
-    r"(?:water|solvent"
+    rf"(?:water|solvent|{_NAMED_WATER_ID}"
     r"|(?:hydrogen|h|salt|water)[-\u2010-\u2015\u2212 ]?(?:bond|bridge)"
     r"|bond|bridge|contact|interaction)s?(?:\s?molecules?)?"
 )
 _GLUED_ABSENT_AUX = r"(?:is|are|was|were|been|being|remains?|remained|remaining)"
 _GLUED_ABSENT_FOLLOW = (
     r"(?:\b|(?=(?:from|in|within|inside|between|at|near|of)\b"
-    r"|(?:from|in|within|inside|between)(?:the|an?|its|this|that|adjacent|neighbou?ring|nearby)))"
+    r"|(?:from|in|within|inside|between)(?:the|an?|its|this|that|binding|active|adjacent|neighbou?ring|nearby)))"
+)
+_GLUED_NO_WATER_NEXT = (
+    r"(?:is|are|was|were|being|in|within|inside|between"
+    r"|present|observed|detected|resolved|seen|found|located)"
+    r"(?:\b|(?=(?:the|an?|its|this|that|in|within|inside|from|at|binding|active|adjacent|neighbou?ring|nearby)))"
+)
+_GLUED_CAVITY_SUBJ = (
+    r"(?:(?:binding|active|catalytic|allosteric|adjacent|neighbou?ring|nearby|hydrophobic|polar|solvent|back|side)\s?){0,2}"
+    r"(?:cavit(?:y|ies)|(?:sub[-\u2010-\u2015\u2212 ]?)?pockets?|sites?|channels?|regions?|clefts?|grooves?|chambers?|interfaces?)"
 )
 _NEGATION_RULES = _rules(
     # "have no technical evidence" is more specific than a PDF reading of "have not".
@@ -625,11 +638,11 @@ _NEGATION_RULES = _rules(
     (
         "glued words",
         r"\b(?:(?:also|still|yet)?not(?:form|mak|establish|participat|engag|interact|show|exhibit|display|mediat|maintain|retain|preserv|sustain|keep|kept|shar|donat|accept|bind|bound|contact|involved|observed|detected|present|seen|report(?:s|ed|ing)?)"
-        rf"|{_GLUED_ABSENT_LEAD}no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer|water(?:{_HYPHEN}?(?:bridge|mediated)|\b|(?=(?:is|are|was|were|being|in|within|inside|between|present|observed|detected|resolved|seen|found)\b))|bridging\s?water|interfacial\s?water)|without\w+|(?:{_REPORT_SUBJECT}|it|{_AUX}|(?:has|have|had)\s?been)?never(?!theless)\w+"
-        rf"|fail(?:s|ed|ing)?to|unableto|absenceof|{_GLUED_ABSENT_AUX}(?:absent|missing){_GLUED_ABSENT_FOLLOW}"
+        rf"|{_GLUED_ABSENT_LEAD}(?:there(?:is|are|was|were)\s?)?no(?:contact|hydrogen|h{_HYPHEN}bond|salt|interaction|polar|direct|longer|(?:{_GLUED_ABSENT_MOD})?water(?:{_HYPHEN}?(?:bridge|mediated)|\b|(?={_GLUED_NO_WATER_NEXT}))|bridging\s?water|interfacial\s?water)|without\w+|(?:{_REPORT_SUBJECT}|it|{_AUX}|(?:has|have|had)\s?been)?never(?!theless)\w+"
+        rf"|fail(?:s|ed|ing)?to|unableto|{_GLUED_ABSENT_LEAD}absenceof|{_GLUED_ABSENT_AUX}(?:absent|missing){_GLUED_ABSENT_FOLLOW}"
         rf"|{_GLUED_ABSENT_LEAD}{_GLUED_ABSENT_MOD}{_GLUED_ABSENT_SUBJ}(?:{_GLUED_ABSENT_AUX}\s?|\s?{_GLUED_ABSENT_AUX})?(?:absent|missing){_GLUED_ABSENT_FOLLOW}"
-        rf"|(?:absent|missing)(?:from|in|within|inside|between)(?:\b|(?=(?:the|an?|its|this|that|adjacent|neighbou?ring|nearby)))"
-        rf"|lackof|lacksa|devoidof|lossof"
+        rf"|(?:absent|missing)(?:from|in|within|inside|between)(?:\b|(?=(?:the|an?|its|this|that|binding|active|adjacent|neighbou?ring|nearby)))"
+        rf"|lackof|lacksa|{_GLUED_ABSENT_LEAD}(?:{_GLUED_CAVITY_SUBJ}\s?)?(?:{_GLUED_ABSENT_AUX}\s?)?devoidof|{_GLUED_ABSENT_LEAD}{_GLUED_CAVITY_SUBJ}lack(?:s|ed|ing)?(?:water|solvent)|lossof"
         rf"|lost(?:the|an?|its|this|that|all|water|hydrogen|h{_HYPHEN}bond|salt|contact|interaction)|(?:is|are|was|were|been)lost)",
     ),
     ("lacks", r"\black(?:s|ed|ing)?\b"),
@@ -640,12 +653,18 @@ _NEGATION_RULES = _rules(
 # Exempt only an explicit note that plain, non-bridging water is absent from an
 # adjacent/neighboring cavity; never exempt water-bridge claims, contact negations,
 # or bridging/interfacial water absence. Length-preserving so offsets never shift.
+_WATER_PATH_MOD = (
+    r"(?:an?|the|one|single|ordered|well[-\u2010-\u2015\u2212 ]?ordered|conserved|bound"
+    r"|structural|crystallographic|bridging|nearby|intervening|adjacent|neighbou?ring"
+    r"|interfacial|local|discrete|resolved|shared)"
+)
 _WATER_MEDIATED_SENTENCE_RE = re.compile(
     rf"{_WATER_BRIDGE_WORD}"
-    r"|\b(?:water|solvent)(?:\s?molecules?)?\s?(?:mediat\w*|bridg(?:e[ds]?|ing))"
-    r"|\b(?:through|via|by\s?way\s?of|(?:mediated|bridged)\s?by)\s?"
-    r"(?:(?:an?|the|one|ordered|conserved|bound|structural|crystallographic|bridging)\s?){0,3}"
-    r"(?:water|solvent)(?:\s?molecules?)?\b",
+    r"|\b(?:water|solvent)(?:[-\u2010-\u2015\u2212 ]?molecules?)?[-\u2010-\u2015\u2212 ]?(?:mediat\w*|bridg(?:e[ds]?|ing|es?))"
+    r"|(?:\b|(?:is|are|was|were|been|being))(?:mediated|bridged)\s?by\s?"
+    rf"(?:{_WATER_PATH_MOD}\s?){{0,3}}(?:(?:water|solvent)(?:\s?molecules?)?|{_NAMED_WATER_ID})\b"
+    rf"|\b(?:through|via|by\s?way\s?of)\s?(?:{_WATER_PATH_MOD}\s?){{0,3}}"
+    rf"(?:(?:water|solvent)(?:\s?molecules?)?|{_NAMED_WATER_ID})\b",
     re.IGNORECASE,
 )
 _ADJ_WATER_MOD = (
@@ -701,8 +720,43 @@ _ADJACENT_WATER_ABSENT_RE = re.compile(
     rf"|(?:\A{_ADJ_FINITE_ABSENT})(?=\s*(?:;|,\s*and\b))",
     re.IGNORECASE,
 )
+_CLAUSE_SPLIT_RE = re.compile(r";|(?<!\d)\.(?!\d)")
+_LEFT_CLAUSE_FINITE_VERB_RE = re.compile(
+    r"\b(?:(?P<strict>is|are|was|were|has|have|had|does|did|do|remains?"
+    r"|makes?|establish(?:es)?|interacts?|exhibits?|maintains?|binds?"
+    r"|donates?|accepts?|retains?|preserves?|sustains?|keeps?|engages?|participates?|lies?|sits?|exists?"
+    r"|interacted|showed|exhibited|displayed|contacted|engaged|participated|packed|stacked|coordinated"
+    r"|(?:formed|made|established|maintained|bound|donated|accepted|retained|shared|preserved|sustained|kept)"
+    r"(?!\s+(?:by|between|with|to|from|involving|linking|connecting)\b))"
+    r"|(?P<ambig>forms?|contacts?|shows?|displays?|shares?|packs?|stacks?|coordinates?)"
+    r"(?!\s+(?:of|between|linking|connecting|involving|formed|made|observed|detected)\b))\b",
+    re.IGNORECASE,
+)
+_PRE_NOMINAL_MOD_RE = re.compile(
+    r"(?:\b(?:the|an?|this|that|its|their|our|direct|polar|hydrophobic|apolar|aromatic"
+    r"|close|short|strong|weak|intermolecular|noncovalent|vdw|waals|active|inactive"
+    r"|bound|open|closed|structure|crystal|atomic)\s+|[-\u2010-\u2015\u2212])$",
+    re.IGNORECASE,
+)
+
+
+def _has_finite_left_clause(clause_prefix: str) -> bool:
+    for m in _LEFT_CLAUSE_FINITE_VERB_RE.finditer(clause_prefix):
+        if m["strict"] or not _PRE_NOMINAL_MOD_RE.search(clause_prefix, 0, m.start()):
+            return True
+    return False
 _OPEN_BETWEEN_RE = re.compile(
-    r"\bbetween\b(?![^.;]*\b(?:is|are|was|were|forms?|formed|makes?|made|retains?|retained|maintains?|maintained|establishes|established|observed|detected|found)\b)[^.;]*$",
+    r"\b(?:between|linking|connecting|involving)\b"
+    r"(?!(?:[^;.]|\d\.\d)*\b(?:is|are|was|were|has|have|had|does|did|do|remains?"
+    r"|forms?|makes?|establish(?:es)?|interacts?|shows?|exhibits?|displays?"
+    r"|maintains?|contacts?|binds?|donates?|accepts?|retains?|shares?"
+    r"|preserves?|sustains?|keeps?|engages?|participates?)\b)"
+    r"(?:[^;.]|\d\.\d)*$",
+    re.IGNORECASE,
+)
+_SINGULAR_WATER_PLURAL_VERB_RE = re.compile(
+    rf"\b(?:(?:the|an?|any)\s?)?(?:{_ADJ_WATER_MOD}\s?){{0,2}}"
+    r"(?:water|solvent)(?:\s?molecule)?\s?(?:are|were|remain|have\s?been)\b",
     re.IGNORECASE,
 )
 
@@ -713,9 +767,14 @@ def mask_adjacent_water_absence(text: str) -> str:
         return text
 
     def _replace(m: re.Match[str]) -> str:
-        # Never detach ", and water is absent ..." from an unclosed "between X, Y, and water" subject.
-        if m["coord"] and _OPEN_BETWEEN_RE.search(text[:m.start()]):
+        # Reject singular water/solvent paired with a plural verb (compound-subject negation).
+        if _SINGULAR_WATER_PLURAL_VERB_RE.search(m[0]):
             return m[0]
+        # Never detach ", and water is/are absent ..." unless the left clause has its own finite predicate.
+        if m["coord"]:
+            clause_prefix = _CLAUSE_SPLIT_RE.split(text[:m.start()])[-1]
+            if _OPEN_BETWEEN_RE.search(clause_prefix) or not _has_finite_left_clause(clause_prefix):
+                return m[0]
         return " " * len(m[0])
 
     return _ADJACENT_WATER_ABSENT_RE.sub(_replace, text)
@@ -1263,7 +1322,9 @@ def _water_after_pair(tail: str) -> bool | None:
         rest = tail[obj.end():]
         if not obj["link"] or obj["link"].lower() != "with":
             return True
-        if re.search(r"\beach\b", obj["aux"], re.IGNORECASE) or re.search(r"bonds\b", obj["contact"], re.IGNORECASE):
+        if re.search(r"\beach\b", obj["aux"], re.IGNORECASE) or re.search(
+            r"(?:bonds|bridges|contacts|interactions)\b", obj["contact"], re.IGNORECASE
+        ):
             return True
         # "Water that was present" still names an object. In "with water
         # also present", water is the subject of a separate state.

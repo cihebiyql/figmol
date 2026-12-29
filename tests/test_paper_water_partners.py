@@ -344,6 +344,9 @@ def test_adjacent_cavity_water_absence_preserves_direct_pair_in_pdf_and_text(
     ("phrase", "residue"),
     [
         ("Met769 and erlotinib each form a direct hydrogen bond with water absent from the adjacent cavity{d}", "Met769"),
+        ("Met769 and erlotinib form hydrogen bonds{d} with water absent from the adjacent cavity", "Met769"),
+        ("Met769 and erlotinib form contacts{d} with water absent from the adjacent cavity", "Met769"),
+        ("Met769 and erlotinib form polar interactions{d} with water absent from the adjacent cavity", "Met769"),
         ("Met769 and erlotinib form a direct hydrogen bond{d} with water absent from the binding pocket", "Met769"),
         ("Thr766 forms a water-mediated hydrogen bond with erlotinib{d}, with water absent from the adjacent cavity", "Thr766"),
         ("The bridging water between Thr766 and erlotinib is absent in the adjacent cavity{d}", "Thr766"),
@@ -357,3 +360,17 @@ def test_adjacent_water_absence_preserves_water_partner_and_bridge_guards(
     assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
     for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
         assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}
+
+
+def test_adjacent_water_absence_plural_bridges_and_compound_subject_on_6m0j(tmp_path: Path):
+    eng = StudioEngine(cache_dir=tmp_path)
+    eng.open_structure(str(Path(__file__).resolve().parents[1] / "benchmarks" / "6M0J.cif"))
+    for sentence in (
+        "Lys417 and Asp30 form salt bridges (2.90 Å) with water absent from the adjacent cavity.",
+        "The salt bridge between Lys417 and Asp30 (2.90 Å), and water are absent from the adjacent cavity.",
+    ):
+        card, summary = _both_inputs(eng, sentence, "Lys417", "Asp30")
+        assert card["verdict"] == "not_checked"
+        assert not card["matched_contacts"] and card["distance_check"] is None and card["scope_check"] is None
+        for key in ("confirmed_rate", "confirmed_rate_including_kind_only"):
+            assert summary[key] == {"n": 0, "of": 1, "rate": 0.0}
