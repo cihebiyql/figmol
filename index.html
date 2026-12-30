@@ -1,0 +1,1844 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FigMOL — Local-First Structural Biology Figure, Paper Companion &amp; MCP Workbench</title>
+  <meta
+    name="description"
+    content="Open-source MIT local-first structural biology workbench for 3D+2D vector figures, zero-GPL Vector PDF, Paper PDF 3D verification, AF3/Boltz-2 triage &amp; MCP."
+  />
+  <meta name="application-name" content="FigMOL" />
+  <meta name="author" content="Qiule Yu" />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" content="#F8F8F6" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)" />
+  <link rel="canonical" href="https://cihebiyql.github.io/figmol/" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314191F'/%3E%3Cpolygon points='16,4.5 26,10.2 26,21.8 16,27.5 6,21.8 6,10.2' fill='none' stroke='%235B9BD5' stroke-width='1.6'/%3E%3Ccircle cx='26' cy='10.2' r='2.1' fill='%234BA89F'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-size='16' font-weight='800' fill='%23FFFFFF'%3EF%3C/text%3E%3C/svg%3E" />
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="FigMOL" />
+  <meta property="og:title" content="FigMOL — Local-First Structural Biology Figure &amp; Paper Companion Workbench" />
+  <meta
+    property="og:description"
+    content="Open-source MIT local-first workbench for co-registered 3D+2D vector interaction diagrams, zero-GPL Vector PDF export, Paper PDF 3D claim verification, AF3/Boltz-2 triage, and a 19-tool MCP server."
+  />
+  <meta property="og:url" content="https://cihebiyql.github.io/figmol/" />
+  <meta property="og:locale" content="en_US" />
+  <meta property="og:locale:alternate" content="zh_CN" />
+  <meta property="og:image" content="https://cihebiyql.github.io/figmol/og-card.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta
+    property="og:image:alt"
+    content="FigMOL structural biology workbench showing EGFR 1M17 3D WebGL2 pocket and co-registered 2D vector interaction map"
+  />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="FigMOL — Local-First Structural Biology Figure &amp; Paper Companion Workbench" />
+  <meta
+    name="twitter:description"
+    content="Open-source MIT local-first workbench for 3D+2D vector figures, zero-GPL Vector PDF, Paper PDF 3D claim verification, AF3/Boltz-2 triage, and 19 MCP tools."
+  />
+  <meta name="twitter:image" content="https://cihebiyql.github.io/figmol/og-card.png" />
+  <meta
+    name="twitter:image:alt"
+    content="FigMOL structural biology workbench showing EGFR 1M17 3D WebGL2 pocket and co-registered 2D vector interaction map"
+  />
+
+  <!-- Schema.org JSON-LD @graph (Zero fabricated ratings) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://cihebiyql.github.io/figmol/#website",
+        "url": "https://cihebiyql.github.io/figmol/",
+        "name": "FigMOL",
+        "description": "Static interactive project showcase for FigMOL, an open-source MIT local-first structural biology visualization and publication-figure workbench.",
+        "inLanguage": ["en", "zh-CN"]
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://cihebiyql.github.io/figmol/#software",
+        "name": "FigMOL",
+        "alternateName": "FigMOL Studio",
+        "applicationCategory": "ScientificApplication",
+        "operatingSystem": "Windows, Linux, macOS",
+        "softwareVersion": "0.5.0",
+        "description": "Open-source (MIT) local-first protein, antibody, and peptide visualization workbench for co-registered 3D+2D editable vector interaction diagrams, zero-GPL Vector PDF and A4 Manuscript Review Sheet export, in-memory Paper PDF 3D claim verification, AF3/Boltz-2 dry-wet batch triage, and a 19-tool Model Context Protocol (MCP) server.",
+        "url": "https://cihebiyql.github.io/figmol/",
+        "downloadUrl": "https://pypi.org/project/figmol/",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "screenshot": [
+          "https://cihebiyql.github.io/figmol/assets/demo_v05_main_3d_2d.png",
+          "https://cihebiyql.github.io/figmol/assets/demo_v05_t5_pae.png",
+          "https://cihebiyql.github.io/figmol/assets/demo_v05_paper_companion.png",
+          "https://cihebiyql.github.io/figmol/assets/demo_v05_batch_triage.png",
+          "https://cihebiyql.github.io/figmol/assets/demo_v05_export_obsidian.png"
+        ],
+        "author": {
+          "@type": "Person",
+          "name": "Qiule Yu"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": "https://cihebiyql.github.io/figmol/#source",
+        "name": "FigMOL Source Repository",
+        "version": "0.5.0",
+        "codeRepository": "https://github.com/cihebiyql/figmol",
+        "url": "https://cihebiyql.github.io/figmol/",
+        "programmingLanguage": ["Python", "TypeScript"],
+        "runtimePlatform": "Python 3.11+, WebGL2 (Local 127.0.0.1)",
+        "license": "https://opensource.org/licenses/MIT",
+        "targetProduct": {
+          "@id": "https://cihebiyql.github.io/figmol/#software"
+        }
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --canvas: #F8F8F6;
+      --surface: #FFFFFF;
+      --surface-subtle: #F2F3F5;
+      --border: #DFE3E8;
+      --border-strong: #C4CCD4;
+
+      --ink: #14191F;
+      --ink-secondary: #344054;
+      --ink-muted: #5A6472;
+      --ink-faint: #78828E;
+
+      --cobalt: #164E87;
+      --cobalt-dark: #103A66;
+      --cobalt-soft: #EDF3F9;
+      --cobalt-border: #C5D6E8;
+      --teal: #146C65;
+      --teal-soft: #ECF5F4;
+
+      --amber: #854D0E;
+      --amber-soft: #FDF8EE;
+      --amber-border: #E5CD96;
+
+      --skel-a: #E9ECEF;
+      --skel-b: #F4F5F7;
+
+      --font-serif: "Source Serif 4", Georgia, "Times New Roman", "Noto Serif SC", serif;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "IBM Plex Mono", Consolas, "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+
+      --radius: 8px;
+      --radius-sm: 6px;
+      --max-w: 1180px;
+    }
+
+    [data-theme="dark"] {
+      --canvas: #111317;
+      --surface: #181B20;
+      --surface-subtle: #1F242B;
+      --border: #2B313B;
+      --border-strong: #3A4250;
+
+      --ink: #ECEDF0;
+      --ink-secondary: #C5CBD4;
+      --ink-muted: #939CA9;
+      --ink-faint: #747D8A;
+
+      --cobalt: #6AA8E2;
+      --cobalt-dark: #84BAEA;
+      --cobalt-soft: rgba(91, 155, 213, 0.14);
+      --cobalt-border: rgba(91, 155, 213, 0.34);
+      --teal: #57B7AD;
+      --teal-soft: rgba(75, 168, 159, 0.14);
+
+      --amber: #E5BA67;
+      --amber-soft: rgba(217, 164, 65, 0.13);
+      --amber-border: rgba(217, 164, 65, 0.32);
+
+      --skel-a: #222730;
+      --skel-b: #2A303B;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--canvas);
+      color: var(--ink);
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.6;
+      background: var(--canvas);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    a {
+      color: var(--cobalt);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Unified skeleton token */
+    .skel {
+      background: linear-gradient(90deg, var(--skel-a) 25%, var(--skel-b) 50%, var(--skel-a) 75%);
+      background-size: 220% 100%;
+      animation: skelShimmer 1.55s ease-in-out infinite;
+    }
+    @keyframes skelShimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .skel { animation: none; }
+      html { scroll-behavior: auto; }
+    }
+
+    /* Sticky Editorial Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      min-height: 56px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      min-height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-top: 8px;
+      padding-bottom: 8px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+      text-decoration: none;
+      flex-shrink: 0;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: #14191F;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      padding: 4px 0;
+      border-bottom: 2px solid transparent;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+      text-decoration: none;
+      border-bottom-color: var(--cobalt);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .suite-strip {
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .suite-strip-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 7px;
+      padding-bottom: 7px;
+    }
+
+    .suite-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .suite-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-secondary);
+      font-weight: 500;
+      font-size: 12px;
+      text-decoration: none;
+    }
+
+    .suite-pill:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .suite-pill.active {
+      background: var(--cobalt-soft);
+      border-color: var(--cobalt-border);
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      text-decoration: none;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn:hover {
+      background: var(--surface-subtle);
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #FFFFFF;
+    }
+
+    .btn-primary:hover {
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
+      color: #FFFFFF;
+    }
+
+    [data-theme="dark"] .btn-primary {
+      color: #0D1117;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12.5px;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 40px 0 28px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--cobalt);
+      margin: 0 0 10px;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: clamp(30px, 4.2vw, 44px);
+      font-weight: 700;
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      max-width: 900px;
+    }
+
+    .hero-lead {
+      margin: 14px 0 0;
+      font-size: 16px;
+      line-height: 1.62;
+      color: var(--ink-secondary);
+      max-width: 860px;
+    }
+
+    .hero-zh {
+      margin: 10px 0 0;
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--ink-muted);
+      max-width: 860px;
+    }
+
+    .hero-actions {
+      margin-top: 22px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Flat hairline KPI ribbon */
+    .kpi-ribbon {
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .kpi-item {
+      min-width: 0;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .kpi-label {
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Sections */
+    .section {
+      padding: 40px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+
+    .section h2 {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 25px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .section-note {
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    /* Uniform 1px hairline alert banner (Constraint #1 & #6) */
+    .notice-banner {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 12px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--amber-border);
+      background: var(--amber-soft);
+      color: var(--ink);
+      font-size: 13.5px;
+      margin-bottom: 18px;
+    }
+
+    .notice-tag {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--amber-border);
+      background: var(--surface);
+      color: var(--amber);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    /* Interactive Static Showcase */
+    .showcase-shell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .scene-tabs {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      padding: 8px 12px 0;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+
+    .scene-tab {
+      appearance: none;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: 2px solid transparent;
+      border-radius: 6px 6px 0 0;
+      padding: 9px 14px;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .scene-tab:hover {
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .scene-tab[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--cobalt);
+      border-color: var(--border);
+      border-bottom-color: var(--cobalt);
+      margin-bottom: -1px;
+    }
+
+    .showcase-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+      gap: 24px;
+      padding: 20px;
+      align-items: start;
+    }
+
+    .plate-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      background: var(--surface-subtle);
+    }
+
+    .plate-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+      flex-wrap: wrap;
+    }
+
+    .plate-btn {
+      display: block;
+      width: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: zoom-in;
+      aspect-ratio: 16 / 10;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .plate-btn img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .plate-caption {
+      padding: 9px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .scene-panel-info {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .scene-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 21px;
+      font-weight: 700;
+      line-height: 1.25;
+      color: var(--ink);
+    }
+
+    .scene-summary {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ink-secondary);
+    }
+
+    .disclosure-inline {
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--amber-border);
+      background: var(--amber-soft);
+      font-size: 12.5px;
+      color: var(--amber);
+    }
+
+    .highlights-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .metric-cell {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--canvas);
+      min-width: 0;
+    }
+
+    .metric-k {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .metric-v {
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
+    /* Code blocks */
+    .cmd-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--canvas);
+      overflow: hidden;
+    }
+
+    .cmd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .cmd-pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--ink);
+      white-space: pre;
+    }
+
+    /* Grids & Cards */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      min-width: 0;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+
+    .mono-tag {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    /* Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    th {
+      background: var(--surface-subtle);
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+    }
+
+    td code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* Ecosystem cards (whole-card clickable via clean link header + repo anchor) */
+    .eco-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .eco-card.current {
+      border-color: var(--cobalt-border);
+      background: var(--surface);
+    }
+
+    .eco-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .eco-name {
+      font-weight: 700;
+      font-size: 15.5px;
+      color: var(--ink);
+    }
+
+    .eco-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+      background: var(--canvas);
+    }
+
+    .eco-badge.current {
+      border-color: var(--cobalt-border);
+      background: var(--cobalt-soft);
+      color: var(--cobalt);
+    }
+
+    .eco-links {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      flex-wrap: wrap;
+    }
+
+    /* Lightbox (Single-layer modal, Constraint #3) */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(17, 19, 23, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .lightbox.open {
+      display: flex;
+    }
+
+    .lightbox-dialog {
+      width: 100%;
+      max-width: 1140px;
+      max-height: 92vh;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .lightbox-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+
+    .lightbox-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      min-width: 0;
+    }
+
+    .lightbox-body {
+      padding: 12px;
+      overflow: auto;
+      background: var(--canvas);
+      display: flex;
+      justify-content: center;
+    }
+
+    .lightbox-body img {
+      max-width: 100%;
+      height: auto;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      display: block;
+    }
+
+    /* Footer */
+    .footer {
+      padding: 32px 0 44px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .footer-grid {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Responsive breakpoints */
+    @media (max-width: 960px) {
+      .showcase-body {
+        grid-template-columns: 1fr;
+      }
+      .grid-4 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .grid-3 {
+        grid-template-columns: 1fr;
+      }
+      .kpi-ribbon {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .container {
+        padding: 0 16px;
+      }
+      .nav-links {
+        display: none;
+      }
+      .grid-2, .grid-4, .metrics-grid {
+        grid-template-columns: 1fr;
+      }
+      .hero {
+        padding: 28px 0 22px;
+      }
+      .section {
+        padding: 28px 0;
+      }
+      .showcase-body {
+        padding: 14px;
+      }
+      .notice-banner {
+        flex-direction: column;
+        gap: 6px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Dry-Wet Protein Design Suite Bar -->
+  <div class="suite-strip" aria-label="Protein Design Workbench Ecosystem">
+    <div class="container suite-strip-inner">
+      <span>Dry-Wet Protein Design Suite</span>
+      <nav class="suite-links" aria-label="Suite repositories">
+        <a class="suite-pill active" href="https://cihebiyql.github.io/figmol/" aria-current="page">FigMOL · Figures &amp; Evidence</a>
+        <a class="suite-pill" href="https://cihebiyql.github.io/seqclone/">SeqClone · Cloning</a>
+        <a class="suite-pill" href="https://cihebiyql.github.io/figdock/">FigDock · Docking</a>
+        <a class="suite-pill" href="https://cihebiyql.github.io/assaylink/">AssayLink · Wet-Lab</a>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Sticky Editorial Header -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+            <polygon points="16,4.5 26,10.2 26,21.8 16,27.5 6,21.8 6,10.2" fill="none" stroke="#5B9BD5" stroke-width="1.8" />
+            <circle cx="26" cy="10.2" r="2.2" fill="#4BA89F" />
+            <text x="16" y="21.5" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="800" fill="#FFFFFF">F</text>
+          </svg>
+        </span>
+        <span>FigMOL</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Page sections">
+        <a href="#showcase">Showcase</a>
+        <a href="#mcp-cli">MCP &amp; CLI</a>
+        <a href="#install">Install</a>
+        <a href="#privacy">Privacy &amp; Scope</a>
+        <a href="#suite">Suite</a>
+        <a href="#cite">Citation</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="theme-toggle" class="btn btn-sm" type="button" aria-pressed="false">Dark Theme</button>
+        <a class="btn btn-primary btn-sm" href="https://github.com/cihebiyql/figmol">GitHub Repo</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <p class="hero-eyebrow">MIT License · Zero-GPL · Local-First on 127.0.0.1</p>
+        <h1>Publication-Grade 3D+2D Structural Biology &amp; Paper Evidence Workbench</h1>
+        <p class="hero-lead">
+          FigMOL pairs a Mol* v5.14 WebGL2 and MolViewSpec v1.8 local Studio with co-registered 2D editable vector interaction diagrams, zero-GPL journal Vector PDF &amp; A4 Manuscript Review Sheet export, an in-memory Paper PDF ↔ 3D claim verifier, AlphaFold 3 / Boltz-2 dry-wet batch pose triage, and a 19-tool Model Context Protocol (MCP) server.
+        </p>
+        <p class="hero-zh">
+          中文定位：开源（MIT）、零 GPL 运行依赖的本地优先结构生物学出图与论文核验工作台——覆盖 T1–T8 期刊母版、3D+2D 联动矢量互作图、矢量 PDF / A4 审稿单、内存级论文 PDF ↔ 3D 伴读与编号偏移自动对齐、干湿融合选片台及 19 工具标准 MCP 接口。
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#showcase">Explore 5 Verified Views</a>
+          <a class="btn" href="#install">Run Locally on 127.0.0.1</a>
+          <a class="btn" href="https://github.com/cihebiyql/figmol/blob/main/docs/SHOWCASE.md">Read Showcase Evidence</a>
+          <a class="btn" href="./llms.txt">Inspect llms.txt</a>
+        </div>
+
+        <div class="kpi-ribbon" aria-label="Core capabilities summary">
+          <div class="kpi-item">
+            <div class="kpi-value">T1 – T8</div>
+            <div class="kpi-label">Journal templates · 600 DPI PNG, SVG, Vector PDF</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-value">19 MCP Tools</div>
+            <div class="kpi-label">Stdio MCP server + Python CLI &amp; SDK (v0.5.0)</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-value">127.0.0.1 Only</div>
+            <div class="kpi-label">Air-gapped --offline mode · RAM-only PDF reader</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-value">Zero GPL</div>
+            <div class="kpi-label">MIT license · commercial-safe pharma &amp; biotech</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Static Showcase -->
+    <section id="showcase" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Interactive Static Showcase</h2>
+          <span class="section-note">5 real 1280×800 captures from local Chromium WebGL2 (<code>v0.5.0</code>)</span>
+        </div>
+
+        <div class="notice-banner" role="note">
+          <span class="notice-tag">STATIC SHOWCASE</span>
+          <div>
+            <strong>Static Interactive Showcase — full 3D/2D/MCP computation runs locally on <code>127.0.0.1</code>.</strong>
+            This GitHub Pages site contains no cloud backend, no simulated inference, and never uploads user structures or paper PDFs. Switch tabs below to inspect verified captures, metrics, and copyable PowerShell 5.1 commands.
+          </div>
+        </div>
+
+        <div class="showcase-shell">
+          <div class="scene-tabs" role="tablist" aria-label="FigMOL workspace scenes">
+            <button id="tab-main" class="scene-tab" type="button" role="tab" aria-selected="true" aria-controls="showcase-panel" data-scene="main">Main 3D+2D Workspace</button>
+            <button id="tab-pae" class="scene-tab" type="button" role="tab" aria-selected="false" aria-controls="showcase-panel" data-scene="pae" tabindex="-1">PAE &amp; Confidence</button>
+            <button id="tab-paper" class="scene-tab" type="button" role="tab" aria-selected="false" aria-controls="showcase-panel" data-scene="paper" tabindex="-1">Paper Companion</button>
+            <button id="tab-triage" class="scene-tab" type="button" role="tab" aria-selected="false" aria-controls="showcase-panel" data-scene="triage" tabindex="-1">Batch Triage</button>
+            <button id="tab-export" class="scene-tab" type="button" role="tab" aria-selected="false" aria-controls="showcase-panel" data-scene="export" tabindex="-1">Export &amp; Obsidian</button>
+          </div>
+
+          <div id="showcase-panel" class="showcase-body" role="tabpanel" aria-labelledby="tab-main">
+            <div class="plate-card">
+              <div class="plate-toolbar">
+                <span id="plate-file">1M17.cif · T2_pocket_2d_split · Archival Porcelain</span>
+                <button id="open-lightbox-btn" class="btn btn-sm" type="button">Inspect Full-Res Screenshot</button>
+              </div>
+              <button id="plate-image-trigger" class="plate-btn skel" type="button" aria-label="Open full-resolution screenshot in lightbox">
+                <img
+                  id="scene-img"
+                  src="./assets/demo_v05_main_3d_2d.png"
+                  alt="FigMOL Main Studio UI showing 3D EGFR 1M17 pocket, 2D vector interaction map, and 1D sequence strip"
+                  width="1280"
+                  height="800"
+                  decoding="async"
+                />
+              </button>
+              <div class="plate-caption">
+                <span id="plate-caption-text">Real local 127.0.0.1 capture (1280×800 PNG, zero EXIF/text metadata). Click image to zoom.</span>
+                <span id="plate-size" style="font-family: var(--font-mono);">1280×800</span>
+              </div>
+            </div>
+
+            <div class="scene-panel-info">
+              <h3 id="scene-title" class="scene-title">Main 3D+2D Workspace — Co-Registered Pocket &amp; Vector Map</h3>
+              <p id="scene-summary" class="scene-summary">
+                Synchronizes a live Mol* v5.14 WebGL2 binding pocket with an isotropic ACS-style 2D vector interaction diagram and a 1D clickable sequence ruler on bundled CC0 benchmark EGFR–Erlotinib (1M17).
+              </p>
+
+              <div id="scene-disclosure" class="disclosure-inline" hidden></div>
+
+              <ul id="scene-highlights" class="highlights-list">
+                <li>Detects hinge H-bond (AQ4.N2 ↔ Met769.N, 2.7 Å) and gatekeeper water bridge (Thr766, 2.8/3.1 Å) with altloc-deduplicated geometry.</li>
+                <li>Click any 2D ligand badge or 1D sequence residue to fly the 3D camera directly onto the contact site.</li>
+                <li>Supports 8 receptor surface modes, ASU ↔ BioAssembly 1 expansion, and infinite Undo/Redo.</li>
+              </ul>
+
+              <div id="scene-metrics" class="metrics-grid" aria-label="Verified scene metrics">
+                <div class="metric-cell"><div class="metric-k">Benchmark Structure</div><div class="metric-v">1M17 (Chain A · 312 aa)</div></div>
+                <div class="metric-cell"><div class="metric-k">Direct Hinge H-Bond</div><div class="metric-v">Met769 · 2.7 Å</div></div>
+                <div class="metric-cell"><div class="metric-k">Gatekeeper Bridge</div><div class="metric-v">Thr766 · H₂O 2.8/3.1 Å</div></div>
+                <div class="metric-cell"><div class="metric-k">Detected Contacts</div><div class="metric-v">2 CH-π · 1 H-bond · 1 H₂O · 3 Hydrophob.</div></div>
+              </div>
+
+              <div class="cmd-box">
+                <div class="cmd-head">
+                  <span>Local Command (PowerShell 5.1)</span>
+                  <button id="copy-scene-cmd" class="btn btn-sm" type="button">Copy Command</button>
+                </div>
+                <pre id="scene-cmd" class="cmd-pre">figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 19 MCP Tools & CLI Overview -->
+    <section id="mcp-cli" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>19-Tool MCP Server, CLI &amp; Local Studio Entry Points</h2>
+          <span class="section-note">Thread-safe stdio MCP (<code>figmol-mcp</code>) for WorkBuddy, Claude, and Cursor</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Visualization &amp; Publication Exports (11 MCP Tools)</h3>
+            <p>Declarative YAML/MolViewSpec figure state, templates, natural-language edits, and zero-GPL publication bundle generation.</p>
+            <div class="tag-row">
+              <span class="mono-tag">inspect_structure</span>
+              <span class="mono-tag">list_templates</span>
+              <span class="mono-tag">get_state</span>
+              <span class="mono-tag">undo</span>
+              <span class="mono-tag">apply_template</span>
+              <span class="mono-tag">write_template</span>
+              <span class="mono-tag">natural_language_edit</span>
+              <span class="mono-tag">render_figure</span>
+              <span class="mono-tag">export_interactive_html</span>
+              <span class="mono-tag">export_pptx_slide</span>
+              <span class="mono-tag">export_publication_pdf</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Interactions, Triage &amp; Workbench (8 MCP Tools)</h3>
+            <p>Altloc/icode-aware contact analysis, Kabsch 3D Δ-Diff, dry-wet folder triage, SARIF linting, developability, and peptide CoFold compilation.</p>
+            <div class="tag-row">
+              <span class="mono-tag">analyze_interactions</span>
+              <span class="mono-tag">export_contacts_table</span>
+              <span class="mono-tag">compare_interactions</span>
+              <span class="mono-tag">triage_folder</span>
+              <span class="mono-tag">lint_structure</span>
+              <span class="mono-tag">assess_developability</span>
+              <span class="mono-tag">query_modifications</span>
+              <span class="mono-tag">compile_peptide_cofold</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 18px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Entry Point</th>
+                <th>Command</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Local Studio UI</strong></td>
+                <td><code>figmol open benchmarks/1M17.cif --offline</code></td>
+                <td>Starts local <code>http://127.0.0.1:8765</code> WebGL2 3D+2D Studio with per-session token protection.</td>
+              </tr>
+              <tr>
+                <td><strong>Headless Publication Export</strong></td>
+                <td><code>figmol render 1M17 --template T2_pocket_2d_split --dpi 600 --pdf --pdf-sheet --pptx -o figures</code></td>
+                <td>Writes 600 DPI PNG, editable SVG, layered exact-mm Vector PDF, A4 Review Sheet, PPTX, YAML, and Methods.</td>
+              </tr>
+              <tr>
+                <td><strong>Dry-Wet Batch Triage</strong></td>
+                <td><code>figmol triage ./boltz_outputs --anchors Tyr56,Met769 -o triage_report</code></td>
+                <td>Ranks AF3/Boltz-2/FigDock/AssayLink batches with stratified dry-wet concordance and formula-safe CSV.</td>
+              </tr>
+              <tr>
+                <td><strong>Zero-GPL Workbench CLI</strong></td>
+                <td><code>figmol lint</code> · <code>figmol diff</code> · <code>figmol developability</code> · <code>figmol peptide-compile</code></td>
+                <td>SARIF v2.1.0 hygiene audit, Kabsch Δ-Diff SVG, TAP SASA developability, and Boltz-2/Protenix/AF3/HELM compiler.</td>
+              </tr>
+              <tr>
+                <td><strong>Agent MCP Server</strong></td>
+                <td><code>figmol mcp serve</code> · <code>figmol mcp install claude-code</code></td>
+                <td>Exposes all 19 tools over local <code>stdio</code> (included in PyPI <code>v0.5.0</code> and source builds).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation & Local Launch -->
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Installation &amp; Local Launch</h2>
+          <span class="section-note">Python 3.11–3.13 · Windows, Linux, macOS</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Install <code>v0.5.0</code> From PyPI (Recommended)</h3>
+            <p style="margin-bottom: 12px;">PyPI distributes <strong><code>v0.5.0</code></strong> with the pre-compiled Studio UI, Paper PDF ↔ 3D Companion, Zero-GPL Vector PDF / A4 Review Sheet, and all 19 MCP tools (no Node.js required).</p>
+            <div class="cmd-box">
+              <div class="cmd-head">
+                <span>pip / uvx (v0.5.0)</span>
+                <button class="btn btn-sm copy-btn" type="button" data-copy-target="install-pypi">Copy PyPI Command</button>
+              </div>
+              <pre id="install-pypi" class="cmd-pre">pip install figmol
+figmol open 1M17
+
+# Or zero-install run via uv:
+uvx figmol open 1M17</pre>
+            </div>
+            <p style="margin-top: 10px; font-size: 12.5px; color: var(--ink-muted);">
+              Local Studio serves browser UI at <code>http://127.0.0.1:8765</code> and health status at <code>/api/health</code>. Add <code>--no-browser</code> or <code>--app</code> for headless or frameless window launch.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3>Build From GitHub <code>main</code> Source (Dev &amp; Benchmarks)</h3>
+            <p style="margin-bottom: 12px;">Build the frontend and install editable dev dependencies from source (includes bundled <code>benchmarks/</code> fixtures and full test suite). Commands below are PowerShell 5.1 compatible (no <code>&amp;&amp;</code>).</p>
+            <div class="cmd-box">
+              <div class="cmd-head">
+                <span>Windows PowerShell 5.1</span>
+                <button class="btn btn-sm copy-btn" type="button" data-copy-target="install-ps">Copy PowerShell Steps</button>
+              </div>
+              <pre id="install-ps" class="cmd-pre">git clone https://github.com/cihebiyql/figmol.git
+Set-Location figmol
+Push-Location web
+npm ci
+npm run build
+Pop-Location
+pip install -e ".[dev]"
+figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Privacy, Compliance & Scientific Scope -->
+    <section id="privacy" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Offline Privacy Boundaries &amp; Honest Scientific Scope</h2>
+          <span class="section-note">Built for unpublished biotech/pharma &amp; academic structures</span>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>100% Local-First (127.0.0.1)</h3>
+            <p>Binds strictly to loopback <code>127.0.0.1</code> with <code>TrustedHostMiddleware</code>, empty cross-origin CORS allowlist, and per-process constant-time <code>X-FigMOL-Token</code> authentication. Uploaded Paper PDFs stay strictly in RAM and are never written to disk.</p>
+          </div>
+          <div class="card">
+            <h3>Air-Gapped &amp; Commercial-Safe</h3>
+            <p>Pass <code>--offline</code> or <code>FIGMOL_OFFLINE=1</code> to block all outbound RCSB/AlphaFold DB fetches. Licensed under permissive <strong>MIT</strong> with zero GPL runtime dependencies (<code>gemmi</code> MPL-2.0 consumed unmodified as an external wheel; patented SAP avoided).</p>
+          </div>
+          <div class="card">
+            <h3>Clear Scientific Boundaries</h3>
+            <p><code>T3</code> Charge Surface maps pH 7.4 formal charges (not APBS Poisson–Boltzmann). AI-predicted contacts are geometric hypotheses, not experimental K<sub>d</sub>/IC<sub>50</sub>. Dry-wet potency thresholds are explicit conventions with EC<sub>50</sub> undeclared by default.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Suite Ecosystem -->
+    <section id="suite" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Dry-Wet Closed-Loop Protein Design Workbench Suite</h2>
+          <span class="section-note">4 interoperable open-source tools sharing unified schemas &amp; editorial craft</span>
+        </div>
+
+        <div class="grid-4">
+          <article class="eco-card current">
+            <div>
+              <div class="eco-head">
+                <span class="eco-name">FigMOL</span>
+                <span class="eco-badge current">Current</span>
+              </div>
+              <p style="margin-top: 8px; font-size: 13px; color: var(--ink-secondary);">3D+2D publication figures, zero-GPL Vector PDF, Paper PDF ↔ 3D evidence verification, and dry-wet pose triage.</p>
+            </div>
+            <div class="eco-links">
+              <a href="https://cihebiyql.github.io/figmol/">Showcase</a>
+              <a href="https://github.com/cihebiyql/figmol">GitHub</a>
+            </div>
+          </article>
+
+          <article class="eco-card">
+            <div>
+              <div class="eco-head">
+                <span class="eco-name">SeqClone</span>
+                <span class="eco-badge">Cloning</span>
+              </div>
+              <p style="margin-top: 8px; font-size: 13px; color: var(--ink-secondary);">Sequence optimization, primer/Gibson/Golden Gate cloning design, and 96-well plate preparation (receives FigMOL shortlist FASTA).</p>
+            </div>
+            <div class="eco-links">
+              <a href="https://cihebiyql.github.io/seqclone/">Showcase</a>
+              <a href="https://github.com/cihebiyql/seqclone">GitHub</a>
+            </div>
+          </article>
+
+          <article class="eco-card">
+            <div>
+              <div class="eco-head">
+                <span class="eco-name">FigDock</span>
+                <span class="eco-badge">Docking</span>
+              </div>
+              <p style="margin-top: 8px; font-size: 13px; color: var(--ink-secondary);">Local molecular docking and PoseBusters physical validity screening feeding structured sidecars into FigMOL Batch Triage.</p>
+            </div>
+            <div class="eco-links">
+              <a href="https://cihebiyql.github.io/figdock/">Showcase</a>
+              <a href="https://github.com/cihebiyql/figdock">GitHub</a>
+            </div>
+          </article>
+
+          <article class="eco-card">
+            <div>
+              <div class="eco-head">
+                <span class="eco-name">AssayLink</span>
+                <span class="eco-badge">Wet-Lab</span>
+              </div>
+              <p style="margin-top: 8px; font-size: 13px; color: var(--ink-secondary);">Wet-lab assay ledger (K<sub>d</sub>, K<sub>i</sub>, IC<sub>50</sub>, T<sub>m</sub>, QC) emitting versioned overlay sidecars for stratified dry-wet concordance in FigMOL.</p>
+            </div>
+            <div class="eco-links">
+              <a href="https://cihebiyql.github.io/assaylink/">Showcase</a>
+              <a href="https://github.com/cihebiyql/assaylink">GitHub</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- License & Citation -->
+    <section id="cite" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>License &amp; Citation</h2>
+          <span class="section-note">MIT License · CITATION.cff 1.2.0</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>MIT License &amp; Third-Party Compliance</h3>
+            <p style="margin-bottom: 10px;">
+              FigMOL is released under the permissive <a href="https://github.com/cihebiyql/figmol/blob/main/LICENSE">MIT License</a>. All runtime Python and bundled frontend dependencies are audited via CI against an explicit zero-GPL / commercial-safe license policy documented verbatim in <a href="https://github.com/cihebiyql/figmol/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
+            </p>
+            <div class="tag-row">
+              <span class="mono-tag">MIT License</span>
+              <span class="mono-tag">Zero GPL Runtime</span>
+              <span class="mono-tag">CC0 1.0 Benchmarks</span>
+              <span class="mono-tag">Zero-CDN Static Page</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>BibTeX Citation</h3>
+            <div class="cmd-box">
+              <div class="cmd-head">
+                <span>BibTeX (from CITATION.cff)</span>
+                <button class="btn btn-sm copy-btn" type="button" data-copy-target="bibtex-block">Copy BibTeX Entry</button>
+              </div>
+              <pre id="bibtex-block" class="cmd-pre">@software{figmol_contributors_figmol,
+  author  = {{FigMOL Contributors}},
+  title   = {{FigMOL}: AI-First Publication-Grade Protein Visualization and MCP Studio},
+  version = {0.5.0},
+  year    = {2026},
+  license = {MIT},
+  url     = {https://github.com/cihebiyql/figmol},
+  note    = {Static showcase: https://cihebiyql.github.io/figmol/}
+}</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-grid">
+      <div>
+        <strong style="color: var(--ink);">FigMOL</strong> — Open-Source (MIT) Local-First Structural Biology Workbench.<br />
+        <span>Static showcase hosted on GitHub Pages; full interactive computation runs locally on <code>127.0.0.1</code>.</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/cihebiyql/figmol">GitHub</a>
+        <a href="https://pypi.org/project/figmol/">PyPI (v0.5.0)</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://cihebiyql.github.io/seqclone/">SeqClone</a>
+        <a href="https://cihebiyql.github.io/figdock/">FigDock</a>
+        <a href="https://cihebiyql.github.io/assaylink/">AssayLink</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Single-Layer Lightbox Modal (Constraint #3) -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title" aria-hidden="true">
+    <div class="lightbox-dialog">
+      <div class="lightbox-header">
+        <span id="lightbox-title" class="lightbox-title">Screenshot Preview</span>
+        <button id="lightbox-close" class="btn btn-sm" type="button">Close (Esc)</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" src="./assets/demo_v05_main_3d_2d.png" alt="Full-resolution FigMOL screenshot preview" width="1280" height="800" />
+      </div>
+    </div>
+  </div>
+
+  <div id="live-status" class="sr-only" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var SCENES = {
+        main: {
+          tabId: 'tab-main',
+          fileLabel: '1M17.cif · T2_pocket_2d_split · Archival Porcelain',
+          imgSrc: './assets/demo_v05_main_3d_2d.png',
+          imgAlt: 'FigMOL Main Studio UI showing 3D EGFR 1M17 pocket, 2D vector interaction map, and 1D sequence strip',
+          caption: 'Real local 127.0.0.1 capture (1280×800 PNG, zero EXIF/text metadata). Click image to zoom.',
+          title: 'Main 3D+2D Workspace — Co-Registered Pocket & Vector Map',
+          summary: 'Synchronizes a live Mol* v5.14 WebGL2 binding pocket with an isotropic ACS-style 2D vector interaction diagram and a 1D clickable sequence ruler on bundled CC0 benchmark EGFR–Erlotinib (1M17).',
+          disclosure: '',
+          highlights: [
+            'Detects hinge H-bond (AQ4.N2 ↔ Met769.N, 2.7 Å) and gatekeeper water bridge (Thr766, 2.8/3.1 Å) with altloc-deduplicated geometry.',
+            'Click any 2D ligand badge or 1D sequence residue to fly the 3D camera directly onto the contact site.',
+            'Supports 8 receptor surface modes, ASU ↔ BioAssembly 1 expansion, and infinite Undo/Redo.'
+          ],
+          metrics: [
+            ['Benchmark Structure', '1M17 (Chain A · 312 aa)'],
+            ['Direct Hinge H-Bond', 'Met769 · 2.7 Å'],
+            ['Gatekeeper Bridge', 'Thr766 · H₂O 2.8/3.1 Å'],
+            ['Detected Contacts', '2 CH-π · 1 H-bond · 1 H₂O · 3 Hydrophob.']
+          ],
+          cmd: 'figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline'
+        },
+        pae: {
+          tabId: 'tab-pae',
+          fileLabel: 'synthetic_predicted_demo.cif · T5_ai_confidence_pae',
+          imgSrc: './assets/demo_v05_t5_pae.png',
+          imgAlt: 'FigMOL T5 AI confidence pLDDT 3D structure and 2D PAE matrix heatmap on synthetic_predicted_demo fixture',
+          caption: 'Real local 127.0.0.1 capture on bundled synthetic_predicted_demo fixture (1280×800 PNG). Click image to zoom.',
+          title: 'PAE & AI Confidence — 4-Band pLDDT + Vector PAE Matrix',
+          summary: 'Renders standard AlphaFold 3 / Boltz-2 4-band pLDDT coloring beside a block-averaged vector PAE heatmap with chain dividers and locally computed Dunbrack 2025 ipSAE and pDockQ2 interface confidence metrics.',
+          disclosure: 'Fixture Disclosure: This view uses benchmarks/synthetic_predicted_demo.cif and synthetic_predicted_demo_confidence.json, deterministic software test fixtures derived from public PDB 5O45 coordinates (not an actual AF3/Boltz-2 prediction).',
+          highlights: [
+            'Computes ipTM, ipSAE, and pDockQ2 locally from PAE matrices without external API calls.',
+            'Displays cyclic peptide chain B (15 residues) alongside receptor chain A (129 residues) on the synchronized 1D strip.',
+            'Flags low-confidence regions (pLDDT < 70) transparently as geometric hypotheses rather than experimental affinities.'
+          ],
+          metrics: [
+            ['Fixture Chains', 'Chain A (129) + Chain B (15 cyclic)'],
+            ['Interface ipTM', '0.86'],
+            ['Interface ipSAE', '0.79'],
+            ['pDockQ2 Score', '0.37']
+          ],
+          cmd: 'figmol open benchmarks/synthetic_predicted_demo.cif --template T5_ai_confidence_pae --offline'
+        },
+        paper: {
+          tabId: 'tab-paper',
+          fileLabel: '1M17.cif · Paper PDF ↔ 3D Companion (In-Memory)',
+          imgSrc: './assets/demo_v05_paper_companion.png',
+          imgAlt: 'FigMOL Paper PDF Companion verifying EGFR 1M17 residue mentions and interaction claims alongside 3D structure',
+          caption: 'Real local 127.0.0.1 capture verifying Stamos et al. (2002) EGFR 1M17 claims (1280×800 PNG). Click image to zoom.',
+          title: 'Paper Companion — In-Memory PDF ↔ 3D Claim Verification',
+          summary: 'Reads uploaded paper PDFs strictly in RAM (or 5 bundled classic structural biology digests), automatically aligns mature/clinical residue numbering offsets, and checks stated contacts and distances against the live 3D structure.',
+          disclosure: '',
+          highlights: [
+            'Automatic consensus numbering-offset alignment (EGFR Δ-24 maps clinical T790M → Thr766 and L858R → 834).',
+            'Separates direct residue-pair bonds from water-mediated bridges (Met769 HBond 2.70 Å exact match; Thr766 WaterBridge 2.78 Å exact match).',
+            '1-click 3D fly-to buttons and sticky mutation quick-actions into StructLint, Developability, and Modification Advisor.'
+          ],
+          metrics: [
+            ['Numbering Alignment', 'Auto Δ-24 (T790M → Thr766)'],
+            ['Residues Verified', '8 / 10 in 3D structure'],
+            ['Direct H-Bond Check', 'Met769 · 2.70 Å (exact match)'],
+            ['Water Bridge Check', 'Thr766 · 2.78 Å (exact match)']
+          ],
+          cmd: 'figmol open benchmarks/1M17.cif --offline'
+        },
+        triage: {
+          tabId: 'tab-triage',
+          fileLabel: 'benchmarks/ · Dry-Wet Batch Triage Workbench',
+          imgSrc: './assets/demo_v05_batch_triage.png',
+          imgAlt: 'FigMOL Batch Triage drawer ranking structures in benchmarks with Pareto, cluster, and potency policy status',
+          caption: 'Real local 127.0.0.1 capture scanning benchmarks/ with sequence/epitope clustering (1280×800 PNG). Click image to zoom.',
+          title: 'Batch Triage — Dry-Wet Pose Ranking & Clustering',
+          summary: 'Scans Boltz-2, AlphaFold 3, FigDock, AssayLink, BindCraft, and experimental folders with sequence + epitope clustering, Pareto filtering, explicit Kd/Ki policy provenance, and formula-safe CSV / FASTA→SeqClone export.',
+          disclosure: '',
+          highlights: [
+            'Ranks candidates by ipSAE, pDockQ2, Shrake–Rupley ΔSASA, anchor hits, and steric clash gating with J/K keyboard flipping.',
+            'Stratifies dry evidence by metric family (never pooling Vina, ipSAE, ipTM, or composite) and keeps EC50 undeclared by default.',
+            'Exports shortlisted sequences directly as FASTA for SeqClone 96-well cloning or formula-neutralized CSV.'
+          ],
+          metrics: [
+            ['Scanned Set', '7 / 7 structures · 5 seq / 5 epitope clusters'],
+            ['Declared Policy', 'Kd / Ki 100 nM default convention'],
+            ['Top Experimental', '6M0J · S 0.85 · ΔSASA 835 Å² · 0 Clash'],
+            ['Downstream Handoff', 'FASTA → SeqClone · OWASP-safe CSV']
+          ],
+          cmd: 'figmol triage benchmarks --anchors Tyr56,Met769 -o triage_report'
+        },
+        export: {
+          tabId: 'tab-export',
+          fileLabel: '1M17.cif · Luminous Obsidian + Publication Export Drawer',
+          imgSrc: './assets/demo_v05_export_obsidian.png',
+          imgAlt: 'FigMOL Luminous Obsidian dark studio with Export Drawer for PNG, SVG, Vector PDF, A4 Sheet, PPTX, WebM, and HTML',
+          caption: 'Real local 127.0.0.1 capture in Luminous Obsidian theme with Export Drawer open (1280×800 PNG). Click image to zoom.',
+          title: 'Export & Obsidian — Zero-GPL Vector PDF, PPTX & 360° Video',
+          summary: 'Pairs a cohesive Luminous Obsidian dark studio (with 1-click Print-Ready White export override) and pure-Python zero-GPL exporters for exact-mm layered Vector PDFs, multi-page A4 Review Sheets, native editable PPTX, 360° WebM, and ~44 KB offline HTML.',
+          disclosure: '',
+          highlights: [
+            'Pure-Python ISO PDF 1.4 compiler exports 85 mm / 175 mm layered Vector PDFs and paginated A4 Review Sheets with selectable Table S1 & Methods.',
+            '1-click Print-Ready White override exports clean journal figures without leaving Obsidian dark mode.',
+            'Generates native editable 16:9 PowerPoint (.pptx), 6s/10s 360° turntable .webm video, and ~44 KB zero-CDN HTML.'
+          ],
+          metrics: [
+            ['Raster & Vector', '300/600 DPI PNG + Editable SVG'],
+            ['Journal PDF', 'Zero-GPL 85/175 mm + A4 Sheet'],
+            ['Slides & Motion', 'Native 16:9 .pptx + 360° .webm'],
+            ['Offline Share', '~44 KB zero-CDN interactive .html']
+          ],
+          cmd: 'figmol render benchmarks/1M17.cif --template T2_pocket_2d_split --dpi 600 --pdf --pdf-sheet --html --pptx --offline -o figures --stem fig2_egfr'
+        }
+      };
+
+      var currentSceneKey = 'main';
+      var lastTriggerEl = null;
+
+      var tabs = Array.prototype.slice.call(document.querySelectorAll('.scene-tab'));
+      var panel = document.getElementById('showcase-panel');
+      var plateFile = document.getElementById('plate-file');
+      var sceneImg = document.getElementById('scene-img');
+      var plateCaption = document.getElementById('plate-caption-text');
+      var sceneTitle = document.getElementById('scene-title');
+      var sceneSummary = document.getElementById('scene-summary');
+      var sceneDisclosure = document.getElementById('scene-disclosure');
+      var sceneHighlights = document.getElementById('scene-highlights');
+      var sceneMetrics = document.getElementById('scene-metrics');
+      var sceneCmd = document.getElementById('scene-cmd');
+      var copySceneBtn = document.getElementById('copy-scene-cmd');
+      var liveStatus = document.getElementById('live-status');
+
+      var lightbox = document.getElementById('lightbox');
+      var lightboxImg = document.getElementById('lightbox-img');
+      var lightboxTitle = document.getElementById('lightbox-title');
+      var lightboxClose = document.getElementById('lightbox-close');
+      var openLightboxBtn = document.getElementById('open-lightbox-btn');
+      var plateImageTrigger = document.getElementById('plate-image-trigger');
+
+      function announce(msg) {
+        if (liveStatus) {
+          liveStatus.textContent = msg;
+        }
+      }
+
+      function renderScene(key) {
+        var s = SCENES[key];
+        if (!s) return;
+        currentSceneKey = key;
+
+        tabs.forEach(function (t) {
+          var isSelected = t.getAttribute('data-scene') === key;
+          t.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+          t.setAttribute('tabindex', isSelected ? '0' : '-1');
+        });
+
+        panel.setAttribute('aria-labelledby', s.tabId);
+        plateFile.textContent = s.fileLabel;
+        sceneImg.src = s.imgSrc;
+        sceneImg.alt = s.imgAlt;
+        plateCaption.textContent = s.caption;
+        sceneTitle.textContent = s.title;
+        sceneSummary.textContent = s.summary;
+
+        if (s.disclosure) {
+          sceneDisclosure.textContent = s.disclosure;
+          sceneDisclosure.hidden = false;
+        } else {
+          sceneDisclosure.textContent = '';
+          sceneDisclosure.hidden = true;
+        }
+
+        sceneHighlights.innerHTML = '';
+        s.highlights.forEach(function (item) {
+          var li = document.createElement('li');
+          li.textContent = item;
+          sceneHighlights.appendChild(li);
+        });
+
+        sceneMetrics.innerHTML = '';
+        s.metrics.forEach(function (pair) {
+          var cell = document.createElement('div');
+          cell.className = 'metric-cell';
+          var k = document.createElement('div');
+          k.className = 'metric-k';
+          k.textContent = pair[0];
+          var v = document.createElement('div');
+          v.className = 'metric-v';
+          v.textContent = pair[1];
+          cell.appendChild(k);
+          cell.appendChild(v);
+          sceneMetrics.appendChild(cell);
+        });
+
+        sceneCmd.textContent = s.cmd;
+        copySceneBtn.textContent = 'Copy Command';
+        announce('Showing ' + s.title);
+      }
+
+      tabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () {
+          renderScene(tab.getAttribute('data-scene'));
+        });
+        tab.addEventListener('keydown', function (ev) {
+          var nextIdx = idx;
+          if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+          else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (ev.key === 'Home') nextIdx = 0;
+          else if (ev.key === 'End') nextIdx = tabs.length - 1;
+          else return;
+          ev.preventDefault();
+          tabs[nextIdx].focus();
+          renderScene(tabs[nextIdx].getAttribute('data-scene'));
+        });
+      });
+
+      function copyText(text, btn, defaultLabel) {
+        function onSuccess() {
+          btn.textContent = 'Copied';
+          announce('Copied to clipboard');
+          window.setTimeout(function () {
+            btn.textContent = defaultLabel;
+          }, 1600);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(onSuccess, function () {
+            fallbackCopy(text, onSuccess);
+          });
+        } else {
+          fallbackCopy(text, onSuccess);
+        }
+      }
+
+      function fallbackCopy(text, done) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          done();
+        } catch (e) {
+          /* clipboard unavailable */
+        }
+        document.body.removeChild(ta);
+      }
+
+      copySceneBtn.addEventListener('click', function () {
+        copyText(sceneCmd.textContent || '', copySceneBtn, 'Copy Command');
+      });
+
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        var origLabel = btn.textContent || 'Copy';
+        btn.addEventListener('click', function () {
+          var targetId = btn.getAttribute('data-copy-target');
+          var el = targetId ? document.getElementById(targetId) : null;
+          if (el) {
+            copyText(el.textContent || '', btn, origLabel);
+          }
+        });
+      });
+
+      function openLightbox(triggerEl) {
+        var s = SCENES[currentSceneKey];
+        if (!s) return;
+        lastTriggerEl = triggerEl || document.activeElement;
+        lightboxTitle.textContent = s.title + ' — ' + s.fileLabel;
+        lightboxImg.src = s.imgSrc;
+        lightboxImg.alt = s.imgAlt;
+        lightbox.classList.add('open');
+        lightbox.setAttribute('aria-hidden', 'false');
+        lightboxClose.focus();
+      }
+
+      function closeLightbox() {
+        if (!lightbox.classList.contains('open')) return;
+        lightbox.classList.remove('open');
+        lightbox.setAttribute('aria-hidden', 'true');
+        if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') {
+          lastTriggerEl.focus();
+        }
+      }
+
+      openLightboxBtn.addEventListener('click', function () { openLightbox(openLightboxBtn); });
+      plateImageTrigger.addEventListener('click', function () { openLightbox(plateImageTrigger); });
+      lightboxClose.addEventListener('click', closeLightbox);
+      lightbox.addEventListener('click', function (ev) {
+        if (ev.target === lightbox) closeLightbox();
+      });
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && lightbox.classList.contains('open')) {
+          ev.preventDefault();
+          closeLightbox();
+        }
+      });
+
+      /* Theme toggle */
+      var themeToggle = document.getElementById('theme-toggle');
+      var htmlEl = document.documentElement;
+      function applyTheme(mode) {
+        var isDark = mode === 'dark';
+        htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+        themeToggle.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+        themeToggle.textContent = isDark ? 'Light Theme' : 'Dark Theme';
+      }
+      try {
+        var saved = window.localStorage.getItem('figmol-showcase-theme');
+        if (saved === 'dark' || saved === 'light') applyTheme(saved);
+      } catch (e) { /* storage disabled */ }
+
+      themeToggle.addEventListener('click', function () {
+        var next = htmlEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+        try {
+          window.localStorage.setItem('figmol-showcase-theme', next);
+        } catch (e) { /* storage disabled */ }
+      });
+    })();
+  </script>
+</body>
+</html>
