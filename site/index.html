@@ -95,6 +95,7 @@
         "@type": "SoftwareSourceCode",
         "@id": "https://cihebiyql.github.io/figmol/#source",
         "name": "FigMOL Source Repository",
+        "version": "0.5.0",
         "codeRepository": "https://github.com/cihebiyql/figmol",
         "url": "https://cihebiyql.github.io/figmol/",
         "programmingLanguage": ["Python", "TypeScript"],
@@ -1116,7 +1117,7 @@
           </div>
           <div class="kpi-item">
             <div class="kpi-value">19 MCP Tools</div>
-            <div class="kpi-label">Stdio MCP server + Python CLI &amp; SDK (0.5.0 source)</div>
+            <div class="kpi-label">Stdio MCP server + Python CLI &amp; SDK (v0.5.0)</div>
           </div>
           <div class="kpi-item">
             <div class="kpi-value">127.0.0.1 Only</div>
@@ -1135,7 +1136,7 @@
       <div class="container">
         <div class="section-header">
           <h2>Interactive Static Showcase</h2>
-          <span class="section-note">5 real 1280×800 captures from local Chromium WebGL2 (<code>0.5.0</code>)</span>
+          <span class="section-note">5 real 1280×800 captures from local Chromium WebGL2 (<code>v0.5.0</code>)</span>
         </div>
 
         <div class="notice-banner" role="note">
@@ -1287,7 +1288,7 @@
               <tr>
                 <td><strong>Agent MCP Server</strong></td>
                 <td><code>figmol mcp serve</code> · <code>figmol mcp install claude-code</code></td>
-                <td>Exposes all 19 tools over local <code>stdio</code> (18 tools in PyPI <code>v0.4.1</code>).</td>
+                <td>Exposes all 19 tools over local <code>stdio</code> (included in PyPI <code>v0.5.0</code> and source builds).</td>
               </tr>
             </tbody>
           </table>
@@ -1305,8 +1306,27 @@
 
         <div class="grid-2">
           <div class="card">
-            <h3>Build 0.5.0 From GitHub <code>main</code> (Full 19-Tool &amp; Paper Companion Tree)</h3>
-            <p style="margin-bottom: 12px;">Includes Paper PDF ↔ 3D Companion, Zero-GPL Vector PDF / A4 Review Sheet, Porcelain × Obsidian UI, and dry-wet potency policy. Commands below are PowerShell 5.1 compatible (no <code>&amp;&amp;</code>).</p>
+            <h3>Install <code>v0.5.0</code> From PyPI (Recommended)</h3>
+            <p style="margin-bottom: 12px;">PyPI distributes <strong><code>v0.5.0</code></strong> with the pre-compiled Studio UI, Paper PDF ↔ 3D Companion, Zero-GPL Vector PDF / A4 Review Sheet, and all 19 MCP tools (no Node.js required).</p>
+            <div class="cmd-box">
+              <div class="cmd-head">
+                <span>pip / uvx (v0.5.0)</span>
+                <button class="btn btn-sm copy-btn" type="button" data-copy-target="install-pypi">Copy PyPI Command</button>
+              </div>
+              <pre id="install-pypi" class="cmd-pre">pip install figmol
+figmol open 1M17
+
+# Or zero-install run via uv:
+uvx figmol open 1M17</pre>
+            </div>
+            <p style="margin-top: 10px; font-size: 12.5px; color: var(--ink-muted);">
+              Local Studio serves browser UI at <code>http://127.0.0.1:8765</code> and health status at <code>/api/health</code>. Add <code>--no-browser</code> or <code>--app</code> for headless or frameless window launch.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3>Build From GitHub <code>main</code> Source (Dev &amp; Benchmarks)</h3>
+            <p style="margin-bottom: 12px;">Build the frontend and install editable dev dependencies from source (includes bundled <code>benchmarks/</code> fixtures and full test suite). Commands below are PowerShell 5.1 compatible (no <code>&amp;&amp;</code>).</p>
             <div class="cmd-box">
               <div class="cmd-head">
                 <span>Windows PowerShell 5.1</span>
@@ -1321,25 +1341,6 @@ Pop-Location
 pip install -e ".[dev]"
 figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline</pre>
             </div>
-          </div>
-
-          <div class="card">
-            <h3>Published PyPI Wheel (<code>v0.4.1</code> Currently Live)</h3>
-            <p style="margin-bottom: 12px;">PyPI currently distributes <strong><code>v0.4.1</code></strong> (18 MCP tools, no Node.js required; <code>0.5.0</code> is not yet published to PyPI). Ideal for quick zero-build trials.</p>
-            <div class="cmd-box">
-              <div class="cmd-head">
-                <span>pip / uvx (v0.4.1)</span>
-                <button class="btn btn-sm copy-btn" type="button" data-copy-target="install-pypi">Copy PyPI Command</button>
-              </div>
-              <pre id="install-pypi" class="cmd-pre">pip install figmol
-figmol open 1M17
-
-# Or zero-install trial via uv:
-uvx figmol open 1M17</pre>
-            </div>
-            <p style="margin-top: 10px; font-size: 12.5px; color: var(--ink-muted);">
-              Local Studio serves browser UI at <code>http://127.0.0.1:8765</code> and health status at <code>/api/health</code>. Add <code>--no-browser</code> or <code>--app</code> for headless or frameless window launch.
-            </p>
           </div>
         </div>
       </div>
@@ -1470,6 +1471,8 @@ uvx figmol open 1M17</pre>
               <pre id="bibtex-block" class="cmd-pre">@software{figmol_contributors_figmol,
   author  = {{FigMOL Contributors}},
   title   = {{FigMOL}: AI-First Publication-Grade Protein Visualization and MCP Studio},
+  version = {0.5.0},
+  year    = {2026},
   license = {MIT},
   url     = {https://github.com/cihebiyql/figmol},
   note    = {Static showcase: https://cihebiyql.github.io/figmol/}
@@ -1489,7 +1492,7 @@ uvx figmol open 1M17</pre>
       </div>
       <div class="footer-links">
         <a href="https://github.com/cihebiyql/figmol">GitHub</a>
-        <a href="https://pypi.org/project/figmol/">PyPI (v0.4.1)</a>
+        <a href="https://pypi.org/project/figmol/">PyPI (v0.5.0)</a>
         <a href="./llms.txt">llms.txt</a>
         <a href="https://cihebiyql.github.io/seqclone/">SeqClone</a>
         <a href="https://cihebiyql.github.io/figdock/">FigDock</a>

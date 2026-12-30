@@ -6,9 +6,9 @@ This document catalogs the real, verified screenshots stored in [`docs/assets/`]
 
 ---
 
-## 1. Current `0.5.0` Live-Demo Captures
+## 1. Current `v0.5.0` Live-Demo Captures
 
-> **Reproducibility Scope**: All 5 screenshots below were captured directly from the `0.5.0` source tree. Note that PyPI currently remains on **`v0.4.1`** (`pip install figmol` / `uvx figmol`); to reproduce these `0.5.0` views locally from GitHub `main`, clone and build using PowerShell 5.1-compatible commands (no `&&`):
+> **Reproducibility Scope**: All 5 screenshots below were captured directly from FigMOL **`v0.5.0`**. You can install `v0.5.0` directly from PyPI (`pip install figmol` or `uvx figmol open 1M17`, no Node.js required), or clone GitHub `main` (which includes the local `benchmarks/` fixtures) and build from source using PowerShell 5.1-compatible commands (no `&&`):
 > ```powershell
 > git clone https://github.com/cihebiyql/figmol.git
 > Set-Location figmol
@@ -21,13 +21,13 @@ This document catalogs the real, verified screenshots stored in [`docs/assets/`]
 
 Captured via `http://127.0.0.1` in headless Chromium WebGL2 at `1280×800` (`0` console errors, `0` uncaught page errors), compressed as lightweight PNGs totaling **596.0 KiB**:
 
-| File | Dimensions | Size | Visible Page / Feature Covered | Local `0.5.0` Command (After Local Build) | README Link |
+| File | Dimensions | Size | Visible Page / Feature Covered | Local `v0.5.0` Command | README Link |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| [`docs/assets/demo_v05_main_3d_2d.png`](assets/demo_v05_main_3d_2d.png) | `1280×800` | `120.4 KiB` | **Main Studio UI (Porcelain)**: 3D WebGL2 EGFR–Erlotinib (`1M17`) pocket + co-registered 2D vector interaction map + 1D sequence strip | `figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline` → open `http://127.0.0.1:8765` | [Visual Showcase](../README.md#live-local-studio-views-050-source) |
-| [`docs/assets/demo_v05_t5_pae.png`](assets/demo_v05_t5_pae.png) | `1280×800` | `88.3 KiB` | **2D / PAE & AI Confidence (`T5`)**: 4-band pLDDT 3D structure + interactive 2D PAE matrix heatmap + `ipTM` / `ipSAE` / `pDockQ2` badges *(uses `synthetic_predicted_demo.cif` software test fixture derived from `5O45`, see [`benchmarks/ATTRIBUTION.md`](../benchmarks/ATTRIBUTION.md))* | `figmol open benchmarks/synthetic_predicted_demo.cif --template T5_ai_confidence_pae --offline` → open `http://127.0.0.1:8765` | [Visual Showcase](../README.md#live-local-studio-views-050-source) |
-| [`docs/assets/demo_v05_paper_companion.png`](assets/demo_v05_paper_companion.png) | `1280×800` | `132.9 KiB` | **Paper Companion**: EGFR `1M17` curated digest with automatic numbering-offset alignment (`Δ-24`), residue verification chips, and claim distance checks beside the 3D view | Launch `figmol open benchmarks/1M17.cif --offline` → click **论文伴读 / Paper** → open curated `1M17` digest | [Visual Showcase](../README.md#live-local-studio-views-050-source) |
-| [`docs/assets/demo_v05_batch_triage.png`](assets/demo_v05_batch_triage.png) | `1280×800` | `118.7 KiB` | **Batch Triage (`选片台`)**: folder scan on `benchmarks/` showing candidate ranking, Pareto/cluster filters, explicit `Kd/Ki 100 nM` default policy line, and 3D+2D workspace | Launch `figmol open benchmarks/1M17.cif --offline` → click **选片 / Triage** → enter `benchmarks` → click **扫描聚类 / Scan** | [Visual Showcase](../README.md#live-local-studio-views-050-source) |
-| [`docs/assets/demo_v05_export_obsidian.png`](assets/demo_v05_export_obsidian.png) | `1280×800` | `135.7 KiB` | **Obsidian Dark Studio & Export Drawer**: Luminous Obsidian 3D+2D canvas + Export Drawer (300/600 DPI PNG, Editable SVG, Vector PDF, A4 Sheet, `.pptx`, 360° `.webm`, offline HTML, Table S1) | Launch `figmol open benchmarks/1M17.cif --offline` → toggle dark theme → click **导出 / Export** | [Visual Showcase](../README.md#live-local-studio-views-050-source) |
+| [`docs/assets/demo_v05_main_3d_2d.png`](assets/demo_v05_main_3d_2d.png) | `1280×800` | `120.4 KiB` | **Main Studio UI (Porcelain)**: 3D WebGL2 EGFR–Erlotinib (`1M17`) pocket + co-registered 2D vector interaction map + 1D sequence strip | `figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline` → open `http://127.0.0.1:8765` | [Visual Showcase](../README.md#live-local-studio-views-v050) |
+| [`docs/assets/demo_v05_t5_pae.png`](assets/demo_v05_t5_pae.png) | `1280×800` | `88.3 KiB` | **2D / PAE & AI Confidence (`T5`)**: 4-band pLDDT 3D structure + interactive 2D PAE matrix heatmap + `ipTM` / `ipSAE` / `pDockQ2` badges *(uses `synthetic_predicted_demo.cif` software test fixture derived from `5O45`, see [`benchmarks/ATTRIBUTION.md`](../benchmarks/ATTRIBUTION.md))* | `figmol open benchmarks/synthetic_predicted_demo.cif --template T5_ai_confidence_pae --offline` → open `http://127.0.0.1:8765` | [Visual Showcase](../README.md#live-local-studio-views-v050) |
+| [`docs/assets/demo_v05_paper_companion.png`](assets/demo_v05_paper_companion.png) | `1280×800` | `132.9 KiB` | **Paper Companion**: EGFR `1M17` curated digest with automatic numbering-offset alignment (`Δ-24`), residue verification chips, and claim distance checks beside the 3D view | Launch `figmol open benchmarks/1M17.cif --offline` → click **论文伴读 / Paper** → open curated `1M17` digest | [Visual Showcase](../README.md#live-local-studio-views-v050) |
+| [`docs/assets/demo_v05_batch_triage.png`](assets/demo_v05_batch_triage.png) | `1280×800` | `118.7 KiB` | **Batch Triage (`选片台`)**: folder scan on `benchmarks/` showing candidate ranking, Pareto/cluster filters, explicit `Kd/Ki 100 nM` default policy line, and 3D+2D workspace | Launch `figmol open benchmarks/1M17.cif --offline` → click **选片 / Triage** → enter `benchmarks` → click **扫描聚类 / Scan** | [Visual Showcase](../README.md#live-local-studio-views-v050) |
+| [`docs/assets/demo_v05_export_obsidian.png`](assets/demo_v05_export_obsidian.png) | `1280×800` | `135.7 KiB` | **Obsidian Dark Studio & Export Drawer**: Luminous Obsidian 3D+2D canvas + Export Drawer (300/600 DPI PNG, Editable SVG, Vector PDF, A4 Sheet, `.pptx`, 360° `.webm`, offline HTML, Table S1) | Launch `figmol open benchmarks/1M17.cif --offline` → toggle dark theme → click **导出 / Export** | [Visual Showcase](../README.md#live-local-studio-views-v050) |
 
 ---
 

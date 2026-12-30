@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 import figmol.server.app as server_app
@@ -66,6 +68,10 @@ def test_fastapi_serves_robots_and_sitemap_from_static_ui(
     assert ld_data["@type"] == "SoftwareApplication"
     assert ld_data["name"] == "FigMOL"
     assert ld_data["url"] == CANONICAL_URL
+    expected_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert ld_data["softwareVersion"] == expected_version
+    assert "aggregateRating" not in ld_data
+    assert "review" not in ld_data
 
     # Host-header and same-origin protections still apply to metadata routes
     assert client.get("/robots.txt", headers={"Host": "evil.example.com"}).status_code == 400
@@ -116,8 +122,31 @@ def test_github_pages_static_showcase_metadata_when_present() -> None:
     ld_match = re.search(r'<script type="application/ld\+json">(.*?)</script>', html, re.S)
     assert ld_match is not None
     ld_data = json.loads(ld_match.group(1))
-    graph_types = {node.get("@type") for node in ld_data.get("@graph", [])}
-    assert {"WebSite", "SoftwareApplication", "SoftwareSourceCode"}.issubset(graph_types)
+    graph = ld_data.get("@graph", [])
+    graph_by_type = {node.get("@type"): node for node in graph}
+    assert {"WebSite", "SoftwareApplication", "SoftwareSourceCode"}.issubset(graph_by_type)
+
+    expected_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert graph_by_type["SoftwareApplication"]["softwareVersion"] == expected_version
+    assert graph_by_type["SoftwareSourceCode"]["version"] == expected_version
+    for node in graph:
+        assert "aggregateRating" not in node
+        assert "review" not in node
+
+    cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+    assert str(cff["version"]) == expected_version
+    date_released = str(cff["date-released"])
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_released)
+    bib_match = re.search(r'<pre id="bibtex-block"[^>]*>(.*?)</pre>', html, re.S)
+    assert bib_match is not None
+    bib_text = bib_match.group(1)
+    assert f"author  = {{{{{cff['authors'][0]['name']}}}}}," in bib_text
+    assert f"version = {{{expected_version}}}," in bib_text
+    assert f"year    = {{{date_released[:4]}}}," in bib_text
+    bib_title_match = re.search(r"title\s*=\s*\{(.+)\},", bib_text)
+    assert bib_title_match is not None
+    bib_title_plain = bib_title_match.group(1).replace("{", "").replace("}", "")
+    assert bib_title_plain == cff["title"]
 
     robots = (site_dir / "robots.txt").read_text(encoding="utf-8")
     assert f"Sitemap: {CANONICAL_URL}sitemap.xml" in robots
@@ -129,3 +158,4 @@ def test_github_pages_static_showcase_metadata_when_present() -> None:
     assert (site_dir / ".nojekyll").exists()
     assert (site_dir / "og-card.png").exists()
     assert (site_dir / "llms.txt").exists()
+    assert (site_dir / "llms.txt").read_text(encoding="utf-8") == (ROOT / "llms.txt").read_text(encoding="utf-8")

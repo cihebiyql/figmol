@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/cihebiyql/figmol/actions/workflows/ci.yml/badge.svg)](https://github.com/cihebiyql/figmol/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
-[![PyPI](https://img.shields.io/badge/PyPI-figmol%20v0.4.1-3776AB.svg)](https://pypi.org/project/figmol/)
+[![PyPI](https://img.shields.io/badge/PyPI-figmol%20v0.5.0-3776AB.svg)](https://pypi.org/project/figmol/)
 [![Static Showcase](https://img.shields.io/badge/GitHub%20Pages-Static%20Showcase-164E87.svg)](https://cihebiyql.github.io/figmol/)
 [![MCP 19 Tools](https://img.shields.io/badge/MCP-19%20Tools%20%7C%20WorkBuddy%20%7C%20Claude%20%7C%20Cursor-0EA5E9.svg)](https://modelcontextprotocol.io/)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20Local--First%20127.0.0.1-10B981.svg)](SECURITY.md)
@@ -12,10 +12,10 @@
 
 > **中文简介**：**FigMOL** 是一款开源（MIT）、本地优先的结构生物学可视化与论文出图工作台（基于 Mol\* v5.14 WebGL2 与 MolViewSpec v1.8）。核心能力覆盖：瓷白（Porcelain）× 曜石黑（Obsidian）双主题本地工作台、8 套期刊论文母版（`T1`–`T8`）、3D + 2D 联动矢量互作图、纯 Python 零 GPL 期刊矢量 PDF 与 A4 审稿单导出、内存级**论文 PDF ↔ 3D 伴读与论断核验**（支持成熟蛋白/临床突变编号偏移自动对齐）、3D 红减绿增 `Δ-Diff` 差分与 `ΔΔSASA` 热图、`ASU / BioAssembly 1` 一键切换、可编辑 `.pptx` 与 360° `.webm` 导出、干湿融合批量分诊选片台（`ipSAE` / `pDockQ2` / `ΔSASA` 与分层干湿一致率）、零 GPL 科学工具箱（StructLint / Developability / Peptide-to-CoFold）以及 **19 工具标准 MCP 服务**。
 
-> **Version, Showcase & Local Computation Status / 版本、静态展示页与本地计算说明**
+> **Release, Showcase & Local Computation Status / 版本、静态展示页与本地计算说明**
 > - **GitHub Pages Static Interactive Showcase / 公开静态交互展示页**: **[`https://cihebiyql.github.io/figmol/`](https://cihebiyql.github.io/figmol/)** — browse 5 verified interactive views, structured outputs, 19-tool MCP reference, and copyable local commands. **Strictly a static showcase (no cloud backend)**: full 3D WebGL2 rendering, 2D vector synthesis, Paper PDF extraction, and MCP server execution run locally on `127.0.0.1` by design.
-> - **Source Tree (`0.5.0` on `main`)**: includes Paper PDF ↔ 3D Companion & claim-verification hardening, Zero-GPL Vector PDF / A4 Manuscript Review Sheet, 19th MCP tool `export_publication_pdf`, dual-theme Porcelain × Obsidian UI, and dry-wet potency policy (build from source below).
-> - **PyPI Package (`v0.4.1`)**: PyPI currently remains on **`v0.4.1`** (`pip install figmol` / `uvx figmol`, 18 MCP tools); `v0.5.0` is **not published to PyPI yet**. See [`docs/GEO_AND_RELEASE_CHECKLIST.md`](docs/GEO_AND_RELEASE_CHECKLIST.md) for release tracking.
+> - **PyPI & GitHub Release (`v0.5.0`)**: `pip install figmol` / `uvx figmol` installs **`v0.5.0`** (with pre-compiled Studio UI, Paper PDF ↔ 3D Companion & claim-verification hardening, Zero-GPL Vector PDF / A4 Manuscript Review Sheet, 19-tool MCP server including `export_publication_pdf`, Porcelain × Obsidian dual-theme UI, and dry-wet potency policy; no Node.js required).
+> - **Build From Source (`main`)**: Contributors and users who want local `benchmarks/` fixtures and the full test suite can build from GitHub `main` using the PowerShell 5.1-compatible commands below. See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/GEO_AND_RELEASE_CHECKLIST.md`](docs/GEO_AND_RELEASE_CHECKLIST.md) for release notes and metadata tracking.
 
 ---
 
@@ -24,14 +24,20 @@
 | Mode | Current Availability | What You Can Access | Entry Point |
 | :--- | :---: | :--- | :--- |
 | **GitHub Pages Static Interactive Showcase** | **Public static page** | Interactive 5-scene screenshot viewer (with full-res Lightbox), verified metrics, 19-tool MCP/CLI quick reference, 4-suite interlinks, and copyable commands *(static page only — no cloud backend)* | [`https://cihebiyql.github.io/figmol/`](https://cihebiyql.github.io/figmol/) |
-| **Local Interactive Studio (`0.5.0` from GitHub `main`)** | **Build from source** | Full local web/desktop Studio UI (3D WebGL2 + 2D vector map, `T1`–`T8`, PAE heatmap, Paper Companion, Batch Triage, Export Drawer, Obsidian dark mode), local HTTP API, CLI, and 19-tool MCP server | `figmol open benchmarks/1M17.cif --offline` → `http://127.0.0.1:8765` |
-| **Published PyPI Wheel (`v0.4.1`)** | **Available now on PyPI** | Released `v0.4.1` Studio UI, `T1`–`T8`, Kabsch 3D `Δ-Diff`, BioAssembly 1, editable `.pptx`, 360° `.webm`, Batch Triage, and 18-tool MCP server *(PyPI not yet updated to `0.5.0`)* | `pip install figmol` or `uvx figmol open 1M17` |
+| **Published PyPI Release (`v0.5.0`)** | **Recommended (`pip` / `uvx`)** | Full `v0.5.0` Studio UI (3D WebGL2 + 2D vector map, `T1`–`T8`, PAE heatmap, Paper Companion, Zero-GPL Vector PDF / A4 Sheet, Kabsch 3D `Δ-Diff`, BioAssembly 1, editable `.pptx`, 360° `.webm`, dry-wet Batch Triage, Obsidian dark mode) and **19-tool MCP server** *(no Node.js required)* | `pip install figmol` or `uvx figmol open 1M17` |
+| **Local Source Build (`main`)** | **Source & dev editable install** | Same `v0.5.0` local Studio UI, API, CLI, and 19-tool MCP server plus bundled `benchmarks/` fixtures and full regression suite | `figmol open benchmarks/1M17.cif --offline` → `http://127.0.0.1:8765` |
 
-### Try the Local Studio (`0.5.0` Source Build vs. PyPI `v0.4.1`)
+### Try the Local Studio (`v0.5.0` PyPI or Source Build)
 
-> **Important Version Note**: PyPI (`pip install figmol` / `uvx figmol`) currently serves **`v0.4.1`** (18 MCP tools). To run the full **`0.5.0`** feature set (Paper PDF ↔ 3D Companion, Zero-GPL Vector PDF / A4 Review Sheet, 19-tool MCP server, and Porcelain × Obsidian Studio), build from GitHub `main` using the PowerShell 5.1-compatible commands below (no `&&`).
+1. **Quickest start via PyPI (`v0.5.0`, no Node.js required)**:
+   ```powershell
+   pip install figmol
+   figmol open 1M17
 
-1. **Clone, build the frontend (`web/` → `src/figmol/static_ui/`), and install the Python package** (Windows PowerShell 5.1 & POSIX compatible):
+   # Or zero-install launch via uv:
+   uvx figmol open 1M17
+   ```
+2. **Or clone and build from GitHub `main` source** (includes `benchmarks/` fixtures and dev tools; Windows PowerShell 5.1 & POSIX compatible, no `&&`):
    ```powershell
    git clone https://github.com/cihebiyql/figmol.git
    Set-Location figmol
@@ -41,7 +47,7 @@
    Pop-Location
    pip install -e ".[dev]"
    ```
-2. **Launch the local Studio server and browser UI** (binds strictly to `127.0.0.1:8765`, auto-opens your default browser; add `--no-browser` to open `http://127.0.0.1:8765` manually, or `--app` for a frameless Chrome/Edge window):
+3. **Launch the local Studio server and browser UI** (binds strictly to `127.0.0.1:8765`, auto-opens your default browser; add `--no-browser` to open `http://127.0.0.1:8765` manually, or `--app` for a frameless Chrome/Edge window):
    ```powershell
    # Air-gapped local demo using the bundled CC0 EGFR-Erlotinib benchmark (1M17)
    figmol open benchmarks/1M17.cif --template T2_pocket_2d_split --offline
@@ -49,7 +55,7 @@
    # Or start on a custom port without auto-launching a browser
    figmol open benchmarks/1M17.cif --port 8765 --no-browser --offline
    ```
-3. **Browser, API, and MCP entry points**:
+4. **Browser, API, and MCP entry points**:
    - **Frontend UI (Browser)**: `http://127.0.0.1:8765` (built from `web/index.html` + `web/src/` into `src/figmol/static_ui/`; static metadata also served at `/robots.txt` and `/sitemap.xml`)
    - **Local HTTP Health & API**: `GET http://127.0.0.1:8765/api/health` (public health check); all `/api/*` data/mutation routes and `/ws` require the per-process `X-FigMOL-Token` injected into `/`
    - **19-Tool MCP Server**: `figmol mcp serve` (or `figmol-mcp`, default `stdio` transport; print config with `figmol mcp snippet`)
@@ -60,7 +66,7 @@
 
 All screenshots below are real captures from the running local FigMOL build (stored in [`docs/assets/`](docs/assets/)). Exact filenames, pixel dimensions, file sizes, and reproducible capture commands are documented in [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
-### Live Local Studio Views (`0.5.0` Source)
+### Live Local Studio Views (`v0.5.0`)
 
 | Main Studio UI — 3D Structure + 2D Vector Map (`1M17`, Porcelain) | `T5` AI Confidence (pLDDT) + Interactive 2D PAE Matrix *(synthetic test fixture)* |
 | :---: | :---: |
@@ -138,7 +144,7 @@ All screenshots below are real captures from the running local FigMOL build (sto
 
 ### 3. Dry-Wet Batch Triage, Paper Companion, Studio Workbench & Exports
 - **Dry-Wet Batch Pose Triage (`figmol triage`)**: scans Boltz-2 / AlphaFold 3 / BindCraft / RFdiffusion / experimental folders; ranks by `ipSAE` / `pDockQ2` / `ΔSASA` / hotspot `anchor_hits` / clashes; clusters by sequence & epitope; ingests optional `AssayLink` / `FigDock` sidecars with explicit `Kd`/`Ki` threshold provenance, Cheng–Prusoff IC50 conversion gating, undeclared-by-default EC50 discipline, and dry-evidence stratification (never pooling Vina / `ipSAE` / `ipTM` / composite; see [`docs/WET_LAB_POTENCY_POLICY.md`](docs/WET_LAB_POTENCY_POLICY.md)).
-- **Paper PDF ↔ 3D Companion (`0.5.0` candidate)**: drops local paper PDFs strictly in RAM (never written to disk) or opens 5 bundled classic structural biology paper digests (`1M17`, `6M0J`, `5O45`, `1CWA`, `7C8V`), extracts PDB IDs / residue mentions / clinical mutations (with consensus numbering-offset alignment such as EGFR `T790M → Thr766 Δ-24`), and checks stated residue-pair contacts against the active 3D structure while keeping direct residue bonds distinct from water-mediated paths and respecting scope/negation/pending-confirmation safeguards.
+- **Paper PDF ↔ 3D Companion (`v0.5.0`)**: drops local paper PDFs strictly in RAM (never written to disk) or opens 5 bundled classic structural biology paper digests (`1M17`, `6M0J`, `5O45`, `1CWA`, `7C8V`), extracts PDB IDs / residue mentions / clinical mutations (with consensus numbering-offset alignment such as EGFR `T790M → Thr766 Δ-24`), and checks stated residue-pair contacts against the active 3D structure while keeping direct residue bonds distinct from water-mediated paths and respecting scope/negation/pending-confirmation safeguards.
 - **Zero-GPL Studio Workbench**:
   - `StructLint` & `StructFixer` (`figmol lint` / `figmol fix`): SARIF v2.1.0 hygiene audit (clashes, Ramachandran, right-handed CORN-rule L/D chirality, altlocs, backbone breaks) with deterministic cleanup.
   - `Δ-Diff` (`figmol diff`): Kabsch-aligned 3D/2D differential contacts (`+Gained`, `−Lost`, `ΔMutated`, `↑Stronger`, `↓Weaker`) + diverging `ΔΔSASA` surface heatmap.
@@ -162,9 +168,19 @@ All screenshots below are real captures from the running local FigMOL build (sto
 
 ## Installation
 
-### Option A: Build `0.5.0` From GitHub `main` (Full 19-Tool & Paper Companion Tree)
+### Option A: Install `v0.5.0` From PyPI (Recommended, No Node.js Required)
+PyPI distributes **`v0.5.0`** with the pre-compiled Studio UI, Paper PDF ↔ 3D Companion, Zero-GPL Vector PDF / A4 Review Sheet, dry-wet Batch Triage, and all 19 MCP tools bundled in the wheel:
 ```powershell
-# Node.js 20+ required when building the web/ frontend from source (PowerShell 5.1 compatible)
+pip install figmol
+```
+Or zero-install run via [`uv`](https://docs.astral.sh/uv/):
+```powershell
+uvx figmol open 1M17
+```
+
+### Option B: Build `v0.5.0` From GitHub `main` Source (Dev & Local Benchmarks)
+```powershell
+# Node.js 20+ required when building the web/ frontend from source (PowerShell 5.1 compatible, no &&)
 git clone https://github.com/cihebiyql/figmol.git
 Set-Location figmol
 Push-Location web
@@ -172,16 +188,6 @@ npm ci
 npm run build
 Pop-Location
 pip install -e ".[dev]"
-```
-
-### Option B: Published PyPI Release (`v0.4.1`, Currently Live on PyPI)
-PyPI currently distributes **`v0.4.1`** (18 MCP tools, pre-compiled frontend bundled in the wheel; `0.5.0` is not yet published to PyPI):
-```powershell
-pip install figmol
-```
-Or zero-install run via [`uv`](https://docs.astral.sh/uv/):
-```powershell
-uvx figmol open 1M17
 ```
 - **Supported OS**: Windows 10/11, Linux (x86_64/arm64), macOS 13+
 - **Python**: `3.11`, `3.12`, or `3.13`
@@ -255,7 +261,7 @@ triage = figmol.triage_folder("./benchmarks", anchor_residues=["Tyr56"])
 
 ## AI Agent MCP Integration (19-Tool Standard Server)
 
-The `0.5.0` source tree ships a session-isolated, thread-safe (`RLock`) **19-tool `stdio` MCP server** (`v0.4.1` on PyPI ships 18 tools, before `export_publication_pdf` was added):
+FigMOL `v0.5.0` ships a session-isolated, thread-safe (`RLock`) **19-tool `stdio` MCP server** (including `export_publication_pdf`):
 - **Visualization & Figures (11)**: `inspect_structure`, `list_templates`, `get_state`, `undo`, `apply_template`, `write_template`, `natural_language_edit`, `render_figure`, `export_interactive_html`, `export_pptx_slide`, `export_publication_pdf`
 - **Interactions, Triage & Workbench (8)**: `analyze_interactions`, `export_contacts_table`, `compare_interactions` (with optional `overlay_3d=True`), `triage_folder`, `lint_structure`, `assess_developability`, `query_modifications`, `compile_peptide_cofold`
 
@@ -295,14 +301,14 @@ Or zero-install for the published PyPI release via `uvx`:
 
 ## Verified Scope vs. Unverified Scope (已验证与未验证范围)
 
-### Verified Locally on the `0.5.0` Development Candidate
+### Verified for `v0.5.0`
 - **Bundled Experimental Benchmarks (CC0 1.0 Public Domain, see [`benchmarks/ATTRIBUTION.md`](benchmarks/ATTRIBUTION.md))**: automated regression suites cover `1M17` (EGFR + Erlotinib, hinge H-bond `AQ4.N2 ↔ Met769.N`, gatekeeper water bridge `AQ4.N3 ↔ H₂O ↔ Thr766.OG1`), `6M0J` (SARS-CoV-2 RBD + ACE2), `5O45` (PD-L1 + macrocyclic Peptide-57), `1CWA` (Cyclophilin A + Cyclosporin A), and `7C8V` + `6M0J` (Sybody SR4 vs ACE2 epitope superposition), plus 2 clearly disclosed synthetic software test fixtures (`synthetic_predicted_demo.cif` and `synthetic_missing_conn_cyclic.cif`).
-- **Automated Regression & Static Gates**: local verification on Windows covers the Python regression suite (`tests/` covering 4-Gate acceptance, 19-tool MCP stdio/concurrency, ISO PDF 1.4 export & Paper PDF Companion claim/water/NONMRD/layout checks, dry-wet batch triage potency policy & sidecar identity/QC gating, and license/IP compliance), frontend `tsc` + Vite production build (`web/` → `src/figmol/static_ui/`), live `127.0.0.1` local demo startup with Chromium/Edge WebGL2 verification, `ruff`, and `mypy`.
-- **Historical Stress Testing**: [`CHANGELOG.md`](CHANGELOG.md) records a `v0.3.0` 121-structure RCSB PDB stress pass (archived as historical milestone context, not re-run in this documentation pass).
+- **Automated Regression & Static Gates**: verification covers the Python regression suite (`tests/` covering 4-Gate acceptance, 19-tool MCP stdio/concurrency, ISO PDF 1.4 export & Paper PDF Companion claim/water/`reported`/negation/layout checks, dry-wet batch triage potency policy & sidecar identity/QC gating, and full-stack license/IP compliance), frontend `tsc` + Vite production build (`web/` → `src/figmol/static_ui/`), live `127.0.0.1` local demo startup with Chromium/Edge WebGL2 verification, `ruff`, `mypy`, `python -m build --sdist --wheel`, and `twine check --strict`.
+- **Historical Stress Testing**: [`CHANGELOG.md`](CHANGELOG.md) records a `v0.3.0` 121-structure RCSB PDB stress pass (archived as historical milestone context, not re-run in this release pass).
 
 ### Not Verified / Known Boundaries (未验证范围与科学边界)
 - **Paper PDF Extraction & Claim Verification**: natural full-paper corpus accuracy across arbitrary third-party PDF producers/fonts, scanned-PDF OCR, cross-sentence coreference, and complex multi-object/multi-distance prose outside the supplied regression suites are **not verified**.
-- **Platforms, Browsers & Remote CI**: macOS and Linux runtime behavior for the latest local `0.5.0` candidate commits, non-Chromium browsers (Firefox/Safari), remote GitHub Actions CI runs on this unreleased branch, and PyPI `0.5.0` wheel/sdist publishing are **not yet verified** until branch merge and release CI run.
+- **Browsers & Platform Coverage**: non-Chromium browsers (Firefox/Safari) are not continuously E2E-tested; cross-platform Python matrix checks (Linux 3.11–3.13, Windows 3.11–3.12, macOS 3.12) and sdist/wheel publishing run via GitHub Actions CI and `release.yml`.
 - **Scientific Interpretation Boundaries**:
   - `T3` Charge Surface maps **pH 7.4 residue formal charge** (not continuous Poisson–Boltzmann APBS electrostatics).
   - Contacts and scores on AI-predicted models (AF3/Boltz-2) are **geometric structural hypotheses**, not experimental $K_D$ or $\text{IC}_{50}$; residues with `pLDDT < 70` are flagged with dashed amber callouts.
@@ -339,7 +345,7 @@ FigMOL is part of an interoperable 4-tool open-source dry-wet protein design sui
 - **Static Interactive Showcase (GitHub Pages)**: [`https://cihebiyql.github.io/figmol/`](https://cihebiyql.github.io/figmol/)
 
 - **Visual Showcase & Demo Evidence**: [`docs/SHOWCASE.md`](docs/SHOWCASE.md)
-- **GEO, GitHub Metadata & `v0.5.0` Pre-Release Checklist**: [`docs/GEO_AND_RELEASE_CHECKLIST.md`](docs/GEO_AND_RELEASE_CHECKLIST.md)
+- **GEO, GitHub Metadata & `v0.5.0` Release Checklist**: [`docs/GEO_AND_RELEASE_CHECKLIST.md`](docs/GEO_AND_RELEASE_CHECKLIST.md)
 - **Architecture & 4-Gate Acceptance Specification**: [`docs/ARCHITECTURE_AND_ACCEPTANCE.md`](docs/ARCHITECTURE_AND_ACCEPTANCE.md)
 - **Wet-Lab Potency & Dry-Wet Concordance Policy**: [`docs/WET_LAB_POTENCY_POLICY.md`](docs/WET_LAB_POTENCY_POLICY.md)
 - **Security Policy**: [`SECURITY.md`](SECURITY.md)
